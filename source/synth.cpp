@@ -118,4 +118,131 @@ float synth::waveform(synth_param &params)
     return 0.0f;
 }
 
+// Fixed-point mirror of rand_float(): a xorshift32 PRNG returning a Q16.16
+// value in roughly [-1, 1). Only used by INST_NOISE below. Not seeded from
+// the same stream as rand_float(), so noise-instrument output won't diff
+// sample-for-sample against the float path -- expected and fine, since raw
+// noise has no "correct" waveform to match, only a statistical envelope.
+static uint32_t noise_rng_state = 0x1234567u;
+
+static fixed16_t rand_fixed()
+{
+    noise_rng_state ^= noise_rng_state << 13;
+    noise_rng_state ^= noise_rng_state >> 17;
+    noise_rng_state ^= noise_rng_state << 5;
+    return (fixed16_t)((int32_t)noise_rng_state >> 15);
+}
+
+fixed16_t synth::waveform_fixed(fixed_synth_param &params)
+{
+    fixed16_t advance = params.phi;
+    fixed16_t t = fixed16_frac(advance);
+    fixed16_t ret = 0;
+
+    bool noiz = params.filters & 0x2;
+    bool buzz = params.filters & 0x4;
+
+    fixed16_t const half = fixed16_from_float(0.5f);
+
+    switch (params.instrument)
+    {
+        case INST_TRIANGLE:
+        {
+            ret = FIXED16_ONE - fixed16_abs(fixed16_mul(fixed16_from_int(4), t) - fixed16_from_int(2));
+            if (buzz) {
+                static fixed16_t const a = fixed16_from_float(0.875f);
+                fixed16_t bret = t < a
+                    ? fixed16_div(fixed16_mul(fixed16_from_int(2), t), a) - FIXED16_ONE
+                    : fixed16_div(fixed16_mul(fixed16_from_int(2), FIXED16_ONE - t), FIXED16_ONE - a) - FIXED16_ONE;
+                ret = fixed16_mul(ret, fixed16_from_float(0.75f)) + fixed16_mul(bret, fixed16_from_float(0.25f));
+            }
+            return fixed16_mul(ret, half);
+        }
+        case INST_TILTED_SAW:
+        {
+            fixed16_t a = fixed16_from_float(buzz ? 0.975f : 0.875f);
+            ret = t < a
+                ? fixed16_div(fixed16_mul(fixed16_from_int(2), t), a) - FIXED16_ONE
+                : fixed16_div(fixed16_mul(fixed16_from_int(2), FIXED16_ONE - t), FIXED16_ONE - a) - FIXED16_ONE;
+            return fixed16_mul(ret, half);
+        }
+        case INST_SAW:
+        {
+            ret = t < half ? t : t - FIXED16_ONE;
+            // slight offset looping on 2x period
+            if (buzz) {
+                // fmod(advance, 2.f): 2.0 is a power-of-two multiple of the
+                // Q16.16 grid, so masking is an exact modulo, not just frac.
+                fixed16_t advance_mod2 = advance & ((FIXED16_ONE << 1) - 1);
+                ret = fixed16_mul(ret, fixed16_from_float(0.83f));
+                if (fixed16_abs(advance_mod2 - FIXED16_ONE) < half) ret -= fixed16_from_float(0.085f);
+            }
+            return fixed16_mul(fixed16_from_float(0.653f), ret);
+        }
+        case INST_SQUARE:
+            return t < fixed16_from_float(buzz ? 0.4f : 0.5f) ? fixed16_from_float(0.25f) : fixed16_from_float(-0.25f);
+        case INST_PULSE:
+            return t < fixed16_from_float(buzz ? 0.255f : 0.316f) ? fixed16_from_float(0.25f) : fixed16_from_float(-0.25f);
+        case INST_ORGAN:
+        {
+            bool first_half = t < half;
+            ret = first_half
+                ? fixed16_from_int(3) - fixed16_abs(fixed16_mul(fixed16_from_int(24), t) - fixed16_from_int(6))
+                : FIXED16_ONE - fixed16_abs(fixed16_mul(fixed16_from_int(16), t) - fixed16_from_int(12));
+            if (buzz)
+            {
+                // add a cut on the first of the two triangles
+                ret = first_half ? fixed16_mul(ret, fixed16_from_int(2)) + fixed16_from_int(3) : ret;
+                bool cut = first_half && ret > fixed16_from_float(-1.875f);
+                ret = cut ? fixed16_mul(ret, fixed16_from_float(0.2f)) - FIXED16_ONE : ret + half;
+            }
+            return fixed16_div(ret, fixed16_from_int(9));
+        }
+        case INST_NOISE:
+        {
+            //const float tscale = 22050 / key_to_freq(63);
+            static fixed16_t const tscale = fixed16_from_float(8.858923f);
+            fixed16_t scale = fixed16_mul(advance - params.last_advance, tscale);
+            fixed16_t new_sample = fixed16_div(params.last_sample + fixed16_mul(scale, rand_fixed()), FIXED16_ONE + scale);
+
+            fixed16_t factor = FIXED16_ONE - fixed16_div(fixed16_from_int(params.key), fixed16_from_int(63));
+            ret = fixed16_mul(fixed16_mul(new_sample, fixed16_from_float(1.5f)), FIXED16_ONE + fixed16_mul(factor, factor));
+
+            if (noiz)
+            {
+                // sound a bit like a saw tooth but not quite
+                fixed16_t saw = t < half ? t : t - FIXED16_ONE;
+                ret = fixed16_mul(ret, fixed16_mul(fixed16_from_int(2), saw));
+            }
+
+            params.last_advance = advance;
+            params.last_sample = new_sample;
+
+            return ret;
+        }
+        case INST_PHASER:
+        {   // sum of two triangle waves with a slightly different frequency
+            ret = fixed16_from_int(2) - fixed16_abs(fixed16_mul(fixed16_from_int(8), t) - fixed16_from_int(4));
+
+            static fixed16_t const ratio = fixed16_from_float(109.f / 110.f);
+            fixed16_t t2 = fixed16_frac(fixed16_mul(advance, ratio));
+            ret += FIXED16_ONE - fixed16_abs(fixed16_mul(fixed16_from_int(4), t2) - fixed16_from_int(2));
+
+            if (buzz)
+            {
+                // original triangle has freq 1, 3, 5, 7, 9 ...
+                // add waves at 2, 6, 10, 14
+                fixed16_t t3 = fixed16_frac(fixed16_mul(advance, fixed16_from_int(2)) + half);
+                ret += fixed16_from_float(0.25f) - fixed16_abs(t3 - half);
+                // add waves at 4, 12, 20, 28
+                fixed16_t t4 = fixed16_frac(fixed16_mul(advance, fixed16_from_int(4)));
+                ret += fixed16_from_float(0.125f) - fixed16_abs(fixed16_mul(half, t4) - fixed16_from_float(0.25f));
+            }
+            return fixed16_div(ret, fixed16_from_int(6));
+        }
+    }
+
+    return 0;
+}
+
 } // namespace z8

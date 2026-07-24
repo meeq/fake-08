@@ -2,6 +2,7 @@
 
 #include "PicoRam.h"
 #include "synth.h"
+#include "fixedpoint.h"
 
 #include <string>
 
@@ -87,23 +88,95 @@ enum
 };
 
 
+// Fixed-point mirrors of the playback-state structs in PicoRam.h, used to
+// drive a parallel fixed-point audio engine (an RSP-oracle path -- see
+// fixedpoint.h) in lockstep with the existing float engine. State is fully
+// duplicated here rather than only fixed-pointing the numeric fields,
+// because the two engines' offset/time values drift independently near
+// note/sfx boundaries (rounding differences shift exactly when an sfx is
+// considered "ended"), so bookkeeping like `sfx`/`is_music`/`can_loop` can't
+// safely be shared between them. damp1/damp2 filters ARE shared with the
+// float sfxChannel though: z8::filter keeps float and fixed coefficients/
+// history as separate fields on the same object (see filter.h), so reusing
+// the existing float channel's filter instances for run_fixed() calls needs
+// no duplication.
+struct musicChannel_fixed {
+    int16_t count = -1;
+    int16_t pattern = -1;
+    uint8_t mask = 0;
+    fixed16_t volume_music = fixed16_from_float(0.5f);
+    fixed16_t volume_sfx = fixed16_from_float(0.5f);
+    fixed16_t fade_volume = 0;
+    fixed16_t fade_volume_step = 0;
+    fixed16_t offset = -FIXED16_ONE;
+    fixed16_t length = 0;
+};
+
+struct sfx_state_fixed {
+    int16_t sfx = -1;
+    fixed16_t offset = 0;
+    fixed16_t time = 0;
+    int8_t prev_key = 0;
+    fixed16_t prev_vol = 0;
+};
+
+struct sfxChannel_fixed {
+    sfx_state_fixed main_sfx;
+    sfx_state_fixed custom_sfx;
+
+    int16_t sfx_music = -1;
+    fixed16_t length = 0;
+    bool can_loop = true;
+    bool is_music = false;
+
+    z8::fixed_synth_param last_synth;
+    z8::fixed_synth_param fade_synth;
+    fixed16_t fade = 0;
+    uint8_t last_main_instrument = 0;
+    uint8_t last_main_key = 0;
+
+    int reverb_index = 0;
+    fixed16_t reverb_2[366] = {};
+    fixed16_t reverb_4[732] = {};
+};
+
+struct audioState_fixed_t {
+    musicChannel_fixed _musicChannel;
+    sfxChannel_fixed _sfxChannels[4];
+};
+
 class Audio {
     PicoRam* _memory;
     audioState_t _audioState;
+    audioState_fixed_t _audioStateFixed;
     bool _paused;
 
     void set_music_pattern(int pattern);
-    void update_sfx_state(sfx_state& cur_sfx, z8::synth_param& new_synth, 
-                          float freq_factor, float length, bool is_music, 
+    void update_sfx_state(sfx_state& cur_sfx, z8::synth_param& new_synth,
+                          float freq_factor, float length, bool is_music,
                           bool can_loop, bool half_rate, double inv_frames_per_second);
     float get_synth_sample(z8::synth_param& params);
     void launch_sfx(int16_t sfx, int16_t chan, float offset, float length, bool is_music);
-    
+
+    // Fixed-point mirrors of the above (the RSP-oracle path -- see
+    // fixedpoint.h). rate_denom replaces the float path's
+    // inv_frames_per_second: it's the plain-integer sample rate (22050, or
+    // 44100 when the channel's half_rate bit is set) to divide by, rather
+    // than a pre-computed Q16.16 reciprocal, which can't represent 1/22050
+    // with enough precision (see fixed16_div_int in fixedpoint.h).
+    void set_music_pattern_fixed(int pattern);
+    void update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
+                                fixed16_t freq_factor, fixed16_t length, bool is_music,
+                                bool can_loop, bool half_rate, int32_t rate_denom);
+    fixed16_t get_synth_sample_fixed(z8::fixed_synth_param& params);
+    void launch_sfx_fixed(int16_t sfx, int16_t chan, fixed16_t offset, fixed16_t length, bool is_music);
+
     public:
     Audio(PicoRam* memory);
 
     void resetAudioState();
     audioState_t* getAudioState();
+    audioState_fixed_t* getAudioStateFixed();
 
     int api_sfx(int sfx, int channel, int offset, int length);
     void api_music(int pattern, int16_t fade_len, int16_t mask);
@@ -116,6 +189,11 @@ class Audio {
 
     void FillAudioBuffer(void *audioBuffer,size_t offset, size_t size);
     void FillMonoAudioBuffer(void *audioBuffer,size_t offset, size_t size);
+    // Fixed-point mirror of FillAudioBuffer, driven by the same trigger calls
+    // (api_sfx/api_music) via _audioStateFixed. Exists so a test can diff its
+    // output against FillAudioBuffer's (see test/audiotests.cpp) -- not
+    // wired into any real playback path.
+    void FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size);
 
     void setPaused(bool paused);
 };

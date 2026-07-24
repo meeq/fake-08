@@ -62,10 +62,49 @@ void Audio::resetAudioState() {
         _audioState._sfxChannels[i].damp1 = z8::filter(z8::filter::type::highshelf, 2400.0f, 1.0f, -6.0f);
         _audioState._sfxChannels[i].damp2 = z8::filter(z8::filter::type::highshelf, 1000.0f, 1.0f, -12.0f);
     }
+
+    _audioStateFixed._musicChannel.count = -1;
+    _audioStateFixed._musicChannel.pattern = -1;
+    _audioStateFixed._musicChannel.mask = 0;
+    _audioStateFixed._musicChannel.volume_music = fixed16_from_float(0.5f);
+    _audioStateFixed._musicChannel.volume_sfx = fixed16_from_float(0.5f);
+    _audioStateFixed._musicChannel.fade_volume = 0;
+    _audioStateFixed._musicChannel.fade_volume_step = 0;
+    _audioStateFixed._musicChannel.offset = -FIXED16_ONE;
+    _audioStateFixed._musicChannel.length = 0;
+
+    for (int i = 0; i < 4; i++) {
+        _audioStateFixed._sfxChannels[i].main_sfx.sfx = -1;
+        _audioStateFixed._sfxChannels[i].main_sfx.offset = 0;
+        _audioStateFixed._sfxChannels[i].main_sfx.time = 0;
+        _audioStateFixed._sfxChannels[i].main_sfx.prev_key = 24;
+        _audioStateFixed._sfxChannels[i].main_sfx.prev_vol = 0;
+
+        _audioStateFixed._sfxChannels[i].custom_sfx.sfx = -1;
+        _audioStateFixed._sfxChannels[i].sfx_music = -1;
+        _audioStateFixed._sfxChannels[i].length = 0;
+        _audioStateFixed._sfxChannels[i].can_loop = true;
+        _audioStateFixed._sfxChannels[i].is_music = false;
+        _audioStateFixed._sfxChannels[i].fade = 0;
+        _audioStateFixed._sfxChannels[i].last_main_instrument = 0;
+        _audioStateFixed._sfxChannels[i].last_main_key = 0;
+        _audioStateFixed._sfxChannels[i].reverb_index = 0;
+
+        // Reset reverb buffers
+        std::memset(_audioStateFixed._sfxChannels[i].reverb_2, 0, sizeof(_audioStateFixed._sfxChannels[i].reverb_2));
+        std::memset(_audioStateFixed._sfxChannels[i].reverb_4, 0, sizeof(_audioStateFixed._sfxChannels[i].reverb_4));
+
+        // damp1/damp2 are shared with _audioState._sfxChannels[i] (see
+        // Audio.h) and were already reset above.
+    }
 }
 
 audioState_t* Audio::getAudioState() {
     return &_audioState;
+}
+
+audioState_fixed_t* Audio::getAudioStateFixed() {
+    return &_audioStateFixed;
 }
 
 int Audio::api_sfx(int sfx, int channel, int offset, int length){
@@ -81,6 +120,7 @@ int Audio::api_sfx(int sfx, int channel, int offset, int length){
         for (int i = 0; i < 4; ++i) {
             if (_audioState._sfxChannels[i].main_sfx.sfx == sfx) {
                 _audioState._sfxChannels[i].main_sfx.sfx = -1;
+                _audioStateFixed._sfxChannels[i].main_sfx.sfx = -1;
             }
         }
         return 0;
@@ -91,16 +131,20 @@ int Audio::api_sfx(int sfx, int channel, int offset, int length){
         // Stop playing if sfx is a non musical channel
         if (channel != -1)
         {
-            if (!_audioState._sfxChannels[channel].is_music)
+            if (!_audioState._sfxChannels[channel].is_music) {
                 _audioState._sfxChannels[channel].main_sfx.sfx = -1;
+                _audioStateFixed._sfxChannels[channel].main_sfx.sfx = -1;
+            }
         }
         else
         {
             // stop playing all non musical channels
             for (int i = 0; i < 4; ++i)
             {
-                if (!_audioState._sfxChannels[i].is_music)
+                if (!_audioState._sfxChannels[i].is_music) {
                     _audioState._sfxChannels[i].main_sfx.sfx = -1;
+                    _audioStateFixed._sfxChannels[i].main_sfx.sfx = -1;
+                }
             }
         }
         return 0;
@@ -111,16 +155,20 @@ int Audio::api_sfx(int sfx, int channel, int offset, int length){
         // Stop looping if sfx is a non musical channel
         if (channel != -1)
         {
-            if (!_audioState._sfxChannels[channel].is_music)
+            if (!_audioState._sfxChannels[channel].is_music) {
                 _audioState._sfxChannels[channel].can_loop = false;
+                _audioStateFixed._sfxChannels[channel].can_loop = false;
+            }
         }
         else
         {
             // stop looping all non musical channels
             for (int i = 0; i < 4; ++i)
             {
-                if (!_audioState._sfxChannels[i].is_music)
+                if (!_audioState._sfxChannels[i].is_music) {
                     _audioState._sfxChannels[i].can_loop = false;
+                    _audioStateFixed._sfxChannels[i].can_loop = false;
+                }
             }
         }
         return 0;
@@ -191,20 +239,32 @@ int Audio::api_sfx(int sfx, int channel, int offset, int length){
 
     // Stop any channel playing the same sfx
     for (int i = 0; i < 4; ++i)
-        if (_audioState._sfxChannels[i].main_sfx.sfx == sfx)
+        if (_audioState._sfxChannels[i].main_sfx.sfx == sfx) {
             _audioState._sfxChannels[i].main_sfx.sfx = -1;
+            _audioStateFixed._sfxChannels[i].main_sfx.sfx = -1;
+        }
 
     // if there is already a music playing sfx, store it to be picked back up later before it's replaced
     if (_audioState._sfxChannels[channel].main_sfx.sfx != -1 && _audioState._sfxChannels[channel].is_music)
     {
         _audioState._sfxChannels[channel].sfx_music = _audioState._sfxChannels[channel].main_sfx.sfx;
+        _audioStateFixed._sfxChannels[channel].sfx_music = _audioStateFixed._sfxChannels[channel].main_sfx.sfx;
     }
 
     // Play this sound!
     launch_sfx(sfx, channel, (float)std::max(0, offset), (float)std::max(0, length), false);
+    launch_sfx_fixed(sfx, channel, fixed16_from_int(std::max(0, offset)), fixed16_from_int(std::max(0, length)), false);
 
     return channel;
 }
+
+// Sentinel fade_volume_step for an immediate (non-faded) music stop, mirroring
+// -FLT_MAX in the float path. Unlike -FLT_MAX, this can't force fade_volume
+// negative in a single sample at every rate_denom without overflowing
+// fixed16_t (that would need magnitude > 65536*44100), so an immediate stop
+// here takes ~1-3 samples (<0.15ms) to reach zero instead of one -- an
+// inaudible, oracle-acceptable approximation.
+static constexpr fixed16_t FIXED16_HUGE_NEGATIVE = INT32_MIN / 2;
 
 void Audio::api_music(int pattern, int16_t fade_len, int16_t mask){
     // pattern: 0..63, -1 to stop music.
@@ -219,22 +279,31 @@ void Audio::api_music(int pattern, int16_t fade_len, int16_t mask){
         // Music will stop when fade out is finished
         _audioState._musicChannel.fade_volume_step = fade_len <= 0 ? -FLT_MAX
                                   : -_audioState._musicChannel.fade_volume * (1000.f / fade_len);
+        _audioStateFixed._musicChannel.fade_volume_step = fade_len <= 0 ? FIXED16_HUGE_NEGATIVE
+                                  : -fixed16_div_int(fixed16_mul(_audioStateFixed._musicChannel.fade_volume, fixed16_from_int(1000)), fade_len);
         return;
     }
 
     // Initialise music state for the whole song
     _audioState._musicChannel.count = 0;
     _audioState._musicChannel.mask = mask & 0xf;
+    _audioStateFixed._musicChannel.count = 0;
+    _audioStateFixed._musicChannel.mask = mask & 0xf;
 
     _audioState._musicChannel.fade_volume = 1.f;
     _audioState._musicChannel.fade_volume_step = 0.f;
+    _audioStateFixed._musicChannel.fade_volume = FIXED16_ONE;
+    _audioStateFixed._musicChannel.fade_volume_step = 0;
     if (fade_len > 0)
     {
         _audioState._musicChannel.fade_volume = 0.f;
         _audioState._musicChannel.fade_volume_step = 1000.f / fade_len;
+        _audioStateFixed._musicChannel.fade_volume = 0;
+        _audioStateFixed._musicChannel.fade_volume_step = fixed16_div_int(fixed16_from_int(1000), fade_len);
     }
 
     set_music_pattern(pattern);
+    set_music_pattern_fixed(pattern);
 }
 
 void Audio::set_music_pattern(int pattern) {
@@ -331,6 +400,95 @@ void Audio::set_music_pattern(int pattern) {
     }
 }
 
+// Fixed-point mirror of set_music_pattern. The duration/channel computation
+// below reads only cart data (_memory), never _audioState, so it's safe to
+// recompute independently rather than share -- it's deterministic and will
+// always agree with the float path's computation.
+void Audio::set_music_pattern_fixed(int pattern) {
+    using std::max, std::min;
+
+    // stop all previously playing music sounds
+    for (int n = 0; n < 4; ++n)
+        if (_audioStateFixed._sfxChannels[n].is_music)
+        {
+            _audioStateFixed._sfxChannels[n].main_sfx.sfx = -1;
+            _audioStateFixed._sfxChannels[n].sfx_music = -1;
+        }
+
+    if (pattern < 0 || pattern > 63)
+    {
+        _audioStateFixed._musicChannel.pattern = -1;
+        _audioStateFixed._musicChannel.count = -1;
+        _audioStateFixed._musicChannel.offset = -FIXED16_ONE;
+        _audioStateFixed._musicChannel.mask = 0;
+        _audioStateFixed._musicChannel.length = 0;
+        return;
+    }
+
+    // Get song channels
+    uint8_t channels[] = {
+        _memory->songs[pattern].getSfx0(),
+        _memory->songs[pattern].getSfx1(),
+        _memory->songs[pattern].getSfx2(),
+        _memory->songs[pattern].getSfx3(),
+    };
+
+    int16_t duration_looping = -1;
+    int16_t duration_no_loop = -1;
+    for (int i = 0; i < 4; ++i)
+    {
+        int n = channels[i];
+        if (n & 0x40)
+            continue;
+
+        auto &sfx_data = _memory->sfx[n & 0x3f];
+        bool has_loop = sfx_data.loopRangeEnd > 0 && sfx_data.loopRangeEnd > sfx_data.loopRangeStart;
+        if (has_loop)
+        {
+            int16_t sfx_duration = 32 * sfx_data.speed;
+            duration_looping = max(duration_looping, sfx_duration);
+        }
+        else
+        {
+            int16_t end_time = 32;
+            if (sfx_data.loopRangeEnd == 0 && sfx_data.loopRangeStart > 0)
+            {
+                end_time = min<int16_t>(end_time, sfx_data.loopRangeStart);
+            }
+            duration_no_loop = end_time * sfx_data.speed;
+            break;
+        }
+    }
+
+    int16_t duration = duration_no_loop > 0 ? duration_no_loop : duration_looping;
+    if (duration <= 0)
+    {
+        duration = 32;
+    }
+
+    // Initialise music state for the current pattern
+    _audioStateFixed._musicChannel.pattern = pattern;
+    _audioStateFixed._musicChannel.offset = 0;
+    _audioStateFixed._musicChannel.length = fixed16_from_int(duration);
+
+    // Play music sfx on active channels
+    for (int i = 0; i < 4; ++i)
+    {
+        int n = channels[i];
+        if (n & 0x40)
+            continue;
+
+        if (_audioStateFixed._sfxChannels[i].main_sfx.sfx == -1)
+        {
+            launch_sfx_fixed(n, i, 0, 0, true);
+        }
+        else
+        {
+            _audioStateFixed._sfxChannels[i].sfx_music = n;
+        }
+    }
+}
+
 void Audio::launch_sfx(int16_t sfx, int16_t chan, float offset, float length, bool is_music)
 {
     _audioState._sfxChannels[chan].main_sfx.sfx = sfx;
@@ -349,10 +507,41 @@ void Audio::launch_sfx(int16_t sfx, int16_t chan, float offset, float length, bo
     _audioState._sfxChannels[chan].main_sfx.prev_vol = 0.f;
 }
 
+void Audio::launch_sfx_fixed(int16_t sfx, int16_t chan, fixed16_t offset, fixed16_t length, bool is_music)
+{
+    _audioStateFixed._sfxChannels[chan].main_sfx.sfx = sfx;
+    _audioStateFixed._sfxChannels[chan].main_sfx.offset = std::max<fixed16_t>(0, offset);
+    _audioStateFixed._sfxChannels[chan].main_sfx.time = 0;
+    _audioStateFixed._sfxChannels[chan].length = std::max<fixed16_t>(0, length);
+    _audioStateFixed._sfxChannels[chan].can_loop = true;
+    _audioStateFixed._sfxChannels[chan].is_music = is_music;
+    _audioStateFixed._sfxChannels[chan].last_main_instrument = 0xff;
+    _audioStateFixed._sfxChannels[chan].last_main_key = 0xff;
+    _audioStateFixed._sfxChannels[chan].main_sfx.prev_key = 24;
+    _audioStateFixed._sfxChannels[chan].main_sfx.prev_vol = 0;
+}
+
 static float key_to_freq(float key)
 {
     using std::exp2;
     return 440.f * exp2((key - 33.f) / 12.f);
+}
+
+// Every call site passes an integer key in 0..63 (PICO-8's chromatic note
+// range), so this is fully precomputable rather than just fixed-pointable --
+// a 64-entry LUT built once from the existing float formula (to avoid
+// hand-transcribing 64 constants) replaces the exp2() call entirely.
+static fixed16_t key_to_freq_fixed(int key)
+{
+    static fixed16_t lut[64];
+    static bool initialized = false;
+    if (!initialized)
+    {
+        for (int k = 0; k < 64; ++k)
+            lut[k] = fixed16_from_float(key_to_freq((float)k));
+        initialized = true;
+    }
+    return lut[key];
 }
 
 int16_t Audio::getCurrentSfxId(int channel){
@@ -534,6 +723,166 @@ void Audio::update_sfx_state(sfx_state& cur_sfx, z8::synth_param& new_synth,
     }
 }
 
+// Fixed-point mirror of update_sfx_state. rate_denom is the plain-integer
+// sample rate divisor (22050, or 44100 under half_rate) -- see the note on
+// fixed16_div_int in fixedpoint.h for why this isn't a precomputed Q16.16
+// reciprocal like the float path's inv_frames_per_second.
+void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
+                                    fixed16_t freq_factor, fixed16_t length, bool is_music,
+                                    bool can_loop, bool half_rate, int32_t rate_denom)
+{
+    if (cur_sfx.sfx == -1) return;
+
+    int const index = cur_sfx.sfx;
+    assert(index >= 0 && index < 64);
+    struct sfx const& sfx_data = _memory->sfx[index];
+
+    // Speed must be 1—255 otherwise the SFX is invalid
+    int const speed = std::max(1, (int)sfx_data.speed);
+
+    fixed16_t const offset = cur_sfx.offset;
+    fixed16_t const time = cur_sfx.time;
+
+    // PICO-8 exports instruments as 22050 Hz WAV files with 183 samples
+    // per speed unit per note, so this is how much we should advance
+    fixed16_t const offset_per_second = fixed16_div_int(fixed16_from_int(22050), 183 * speed);
+    fixed16_t const offset_per_frame = fixed16_div_int(offset_per_second, rate_denom);
+    fixed16_t next_offset = offset + offset_per_frame;
+    fixed16_t next_time = time + offset_per_frame;
+
+    // Handle SFX loops. From the documentation: "Looping is turned
+    // off when the start index >= end index".
+    fixed16_t const loop_range = fixed16_from_int(sfx_data.loopRangeEnd - sfx_data.loopRangeStart);
+    if (loop_range > 0 && next_offset >= fixed16_from_int(sfx_data.loopRangeEnd) && can_loop)
+    {
+        fixed16_t rel = next_offset - fixed16_from_int(sfx_data.loopRangeStart);
+        next_offset = fixed16_fmod(rel, loop_range) + fixed16_from_int(sfx_data.loopRangeStart);
+    }
+
+    bool has_end = false;
+    fixed16_t end_time = fixed16_from_int(32);
+    if (length > 0)
+    {
+        has_end = true;
+        end_time = length;
+    }
+    // in pico 8, strangely, len is not applied to musical sfx except for pattern len calculation
+    // it's probably a bug
+    if (!is_music && sfx_data.loopRangeEnd == 0 && sfx_data.loopRangeStart > 0)
+    {
+        has_end = true;
+        end_time = std::min(end_time, fixed16_from_int(sfx_data.loopRangeStart));
+    }
+    // if there is no loop, we end after the length
+    if (loop_range <= 0)
+    {
+        has_end = true;
+        // if not a music sfx, check where is the last note to early stop
+        if (!is_music)
+        {
+            int last_note = 0;
+            for (int n = 0; n < 32; ++n)
+            {
+                if (sfx_data.notes[n].getVolume() > 0)
+                {
+                    last_note = std::min(32, n + 1);
+                }
+            }
+            end_time = std::min(end_time, fixed16_from_int(last_note));
+        }
+    }
+
+    if (offset < fixed16_from_int(32))
+    {
+        int const note_id = fixed16_to_int(offset);
+        int const next_note_id = fixed16_to_int(next_offset);
+
+        uint8_t key = sfx_data.notes[note_id].getKey();
+        fixed16_t volume = fixed16_div_int(fixed16_from_int(sfx_data.notes[note_id].getVolume()), 7);
+        fixed16_t freq = fixed16_mul(key_to_freq_fixed(key), freq_factor);
+
+        if (volume > 0)
+        {
+            int const fx = sfx_data.notes[note_id].getEffect();
+
+            // Apply effect, if any
+            switch (fx)
+            {
+            case FX_NO_EFFECT:
+                break;
+            case FX_SLIDE:
+            {
+                fixed16_t t = fixed16_frac(offset);
+                // From the documentation: "Slide to the next note and volume",
+                // but it's actually _from_ the _prev_ note and volume.
+                freq = fixed16_lerp(key_to_freq_fixed(cur_sfx.prev_key), freq, t);
+                if (cur_sfx.prev_vol > 0)
+                    volume = fixed16_lerp(cur_sfx.prev_vol, volume, t);
+                break;
+            }
+            case FX_VIBRATO:
+            {
+                // Triangle wave modulation at 7.5 Hz, depth = half a semitone.
+                fixed16_t inner = fixed16_div(fixed16_mul(fixed16_from_float(7.5f), offset), offset_per_second);
+                fixed16_t t = fixed16_abs(fixed16_frac(inner) - fixed16_from_float(0.5f)) - fixed16_from_float(0.25f);
+                freq = fixed16_lerp(freq, fixed16_mul(freq, fixed16_from_float(1.059463094359f)), t);
+                break;
+            }
+            case FX_DROP:
+                freq = fixed16_mul(freq, FIXED16_ONE - fixed16_frac(offset));
+                break;
+            case FX_FADE_IN:
+                volume = fixed16_mul(volume, fixed16_frac(offset));
+                break;
+            case FX_FADE_OUT:
+                volume = fixed16_mul(volume, FIXED16_ONE - fixed16_frac(offset));
+                break;
+            case FX_ARP_FAST:
+            case FX_ARP_SLOW:
+            {
+                // From the documentation:
+                // "6 arpeggio fast  //  Iterate over groups of 4 notes at speed of 4
+                //  7 arpeggio slow  //  Iterate over groups of 4 notes at speed of 8"
+                // "If the SFX speed is <= 8, arpeggio speeds are halved to 2, 4"
+                int const m = (speed <= 8 ? 32 : 16) / (fx == FX_ARP_FAST ? 4 : 8);
+                fixed16_t m75 = fixed16_from_float((float)m * 7.5f);
+                fixed16_t val = fixed16_div(fixed16_mul(m75, offset), offset_per_second);
+                int const n = fixed16_to_int(val);
+                int const arp_note = (note_id & ~3) | (n & 3);
+                freq = key_to_freq_fixed(sfx_data.notes[arp_note].getKey());
+                break;
+            }
+            }
+
+            if (half_rate) freq = fixed16_mul(freq, fixed16_from_float(0.5f));
+
+            new_synth.key = key;
+            new_synth.freq = freq;
+            new_synth.instrument = sfx_data.notes[note_id].getWaveform();
+            new_synth.custom = sfx_data.notes[note_id].getCustom();
+            new_synth.filters = sfx_data.filters;
+            new_synth.volume = volume;
+            new_synth.is_music = is_music;
+
+            new_synth.phi = new_synth.phi + fixed16_div_int(freq, rate_denom);
+        }
+
+        if (next_note_id != note_id)
+        {
+            cur_sfx.prev_key = sfx_data.notes[note_id].getKey();
+            cur_sfx.prev_vol = fixed16_div_int(fixed16_from_int(sfx_data.notes[note_id].getVolume()), 7);
+        }
+    }
+
+    cur_sfx.offset = next_offset;
+    cur_sfx.time = next_time;
+
+    if (has_end && next_time >= end_time)
+    {
+        cur_sfx.sfx = -1;
+    }
+}
+
 float Audio::get_synth_sample(z8::synth_param& params)
 {
     // Play note
@@ -573,6 +922,47 @@ float Audio::get_synth_sample(z8::synth_param& params)
     }
 
     return std::clamp(waveform * volume, -1.0f, 1.0f);
+}
+
+fixed16_t Audio::get_synth_sample_fixed(z8::fixed_synth_param& params)
+{
+    // Play note
+    fixed16_t waveform = z8::synth::waveform_fixed(params);
+
+    uint8_t detune = (params.filters / 8) % 3;
+    if (detune != 0 && params.instrument != z8::synth::INST_NOISE)
+    {
+        // detune is a second wave slightly offset
+        fixed16_t factor = FIXED16_ONE;
+        if (params.instrument == z8::synth::INST_TRIANGLE)
+            factor = (detune == 1) ? fixed16_div_int(fixed16_from_int(3), 4) : fixed16_div_int(fixed16_from_int(3), 2);
+        else if (params.instrument == z8::synth::INST_ORGAN)
+            factor = (detune == 1) ? fixed16_div_int(fixed16_from_int(200), 199) : fixed16_div_int(fixed16_from_int(800), 199);
+        else if (params.instrument == z8::synth::INST_PHASER)
+            factor = (detune == 1) ? fixed16_div_int(fixed16_from_int(49), 50) : fixed16_div_int(fixed16_from_int(400), 199);
+        else
+            factor = (detune == 1) ? fixed16_div_int(fixed16_from_int(200), 199) : fixed16_div_int(fixed16_from_int(400), 199);
+
+        z8::fixed_synth_param second_wave = params;
+        second_wave.phi = fixed16_mul(second_wave.phi, factor);
+        if (detune == 2 && params.instrument == z8::synth::INST_ORGAN)
+            second_wave.instrument = z8::synth::INST_TRIANGLE; // organ second wave seems to be simpler
+        waveform += fixed16_mul(z8::synth::waveform_fixed(second_wave), fixed16_from_float(0.5f));
+    }
+
+    fixed16_t volume = params.volume;
+
+    // Apply master music volume from fade in/out
+    if (params.is_music)
+    {
+        volume = fixed16_mul(volume, fixed16_mul(_audioStateFixed._musicChannel.fade_volume, _audioStateFixed._musicChannel.volume_music));
+    }
+    else
+    {
+        volume = fixed16_mul(volume, _audioStateFixed._musicChannel.volume_sfx);
+    }
+
+    return fixed16_clamp(fixed16_mul(waveform, volume), -FIXED16_ONE, FIXED16_ONE);
 }
 
 void Audio::FillAudioBuffer(void *audioBuffer, size_t offset, size_t size){
@@ -789,6 +1179,240 @@ void Audio::FillAudioBuffer(void *audioBuffer, size_t offset, size_t size){
         }
 
         sample = (int32_t)std::clamp(channel_mix, -32767.9f, 32767.9f);
+
+        //buffer is stereo, so just send the mono sample to both channels
+        buffer[i] = ((uint32_t)(uint16_t)sample << 16) | ((uint16_t)sample);
+    }
+}
+
+// Fixed-point mirror of FillAudioBuffer (the RSP-oracle path -- see
+// fixedpoint.h). Driven by _audioStateFixed, which api_sfx/api_music keep in
+// lockstep with _audioState. Not called from any real playback path -- see
+// test/audiotests.cpp for the diff test that checks this against
+// FillAudioBuffer's output.
+void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
+    if (audioBuffer == nullptr) {
+        return;
+    }
+
+    uint32_t *buffer = (uint32_t *)audioBuffer;
+
+    // Output silence when paused
+    if (_paused) {
+        for (size_t i = 0; i < size; ++i){
+            buffer[i] = 0;
+        }
+        return;
+    }
+
+    for (size_t i = 0; i < size; ++i){
+        int32_t sample = 0;
+        // Unlike the per-channel `value` below (a normalized [-1,1]-ish
+        // fixed16_t), channel_mix sums already-int16-scaled samples from up
+        // to 4 channels (~±131000), which overflows fixed16_t's ~±32768
+        // integer range -- so this stays a plain integer accumulator, same
+        // as the float path's channel_mix holding post-scale values.
+        int32_t channel_mix = 0;
+
+        bool is_pause = _memory->drawState.soundPauseState == 1;
+
+        for (int chan = 0; chan < 4; ++chan) {
+            int32_t rate_denom = (_memory->hwState.half_rate & (1 << chan)) ? 44100 : 22050;
+
+            sfxChannel_fixed& channel_state = _audioStateFixed._sfxChannels[chan];
+            // damp1/damp2 are shared with the float engine's filter objects
+            // (see Audio.h) -- they carry separate float/fixed running state.
+            sfxChannel& shared_filters = _audioState._sfxChannels[chan];
+
+            // Advance music using the first channel
+            if (chan == 0 && _audioStateFixed._musicChannel.pattern != -1 && !is_pause)
+            {
+                fixed16_t const offset_per_second = fixed16_div_int(fixed16_from_int(22050), 183);
+                fixed16_t const offset_per_frame = fixed16_div_int(offset_per_second, rate_denom);
+                _audioStateFixed._musicChannel.offset += offset_per_frame;
+                _audioStateFixed._musicChannel.fade_volume += fixed16_div_int(_audioStateFixed._musicChannel.fade_volume_step, rate_denom);
+                _audioStateFixed._musicChannel.fade_volume = fixed16_clamp(_audioStateFixed._musicChannel.fade_volume, 0, FIXED16_ONE);
+
+                if (_audioStateFixed._musicChannel.fade_volume_step < 0 && _audioStateFixed._musicChannel.fade_volume <= 0)
+                {
+                    set_music_pattern_fixed(-1);
+                }
+                else if (_audioStateFixed._musicChannel.offset >= _audioStateFixed._musicChannel.length)
+                {
+                    int16_t next_pattern = _audioStateFixed._musicChannel.pattern + 1;
+                    int16_t next_count = _audioStateFixed._musicChannel.count + 1;
+                    if (_memory->songs[_audioStateFixed._musicChannel.pattern].getStop())
+                    {
+                        next_pattern = -1;
+                        next_count = -1;
+                    }
+                    else if (_memory->songs[_audioStateFixed._musicChannel.pattern].getLoop())
+                        while (--next_pattern > 0 && !_memory->songs[next_pattern].getStart())
+                            ;
+
+                    _audioStateFixed._musicChannel.count = next_count;
+                    set_music_pattern_fixed(next_pattern);
+                }
+            }
+
+            // if no sfx is playing and there is a music sfx stored
+            if (channel_state.main_sfx.sfx == -1 && channel_state.sfx_music != -1 && !is_pause)
+            {
+                int const index = channel_state.sfx_music;
+                assert(index >= 0 && index < 64);
+                struct sfx const& sfx_data = _memory->sfx[index];
+
+                // compute offset to start the sfx to
+                bool want_play = true;
+                int const speed = std::max(1, (int)sfx_data.speed);
+                fixed16_t new_offset = fixed16_div_int(_audioStateFixed._musicChannel.offset, speed);
+
+                fixed16_t const loop_range = fixed16_from_int(sfx_data.loopRangeEnd - sfx_data.loopRangeStart);
+                if (loop_range > 0 && channel_state.can_loop)
+                {
+                    if (new_offset > fixed16_from_int(sfx_data.loopRangeStart))
+                        new_offset = fixed16_fmod(new_offset - fixed16_from_int(sfx_data.loopRangeStart), loop_range) + fixed16_from_int(sfx_data.loopRangeStart);
+                }
+                else
+                {
+                    if (new_offset > fixed16_from_int(32))
+                        want_play = false;
+                }
+
+                if (want_play)
+                {
+                    launch_sfx_fixed(index, chan, new_offset, 0, true);
+                }
+                channel_state.sfx_music = -1;
+            }
+
+            z8::fixed_synth_param& last_synth = channel_state.last_synth;
+            z8::fixed_synth_param new_synth;
+            new_synth.phi = last_synth.phi;
+            new_synth.last_advance = last_synth.last_advance;
+            new_synth.last_sample = last_synth.last_sample;
+            fixed16_t value = 0;
+
+            if (!is_pause)
+            {
+                fixed16_t main_sfx_base_offset = channel_state.main_sfx.offset;
+                bool half_rate = _memory->hwState.half_rate & (1 << (chan + 4));
+                // update main sfx
+                update_sfx_state_fixed(channel_state.main_sfx, new_synth, FIXED16_ONE, channel_state.length,
+                                channel_state.is_music, channel_state.can_loop, half_rate, rate_denom);
+
+                bool restart_custom = new_synth.instrument != channel_state.last_main_instrument ||
+                                      new_synth.key != channel_state.last_main_key;
+                channel_state.last_main_instrument = new_synth.instrument;
+                channel_state.last_main_key = new_synth.key;
+
+                if (new_synth.volume > 0)
+                {
+                    if (new_synth.custom)
+                    {
+                        // also need to restart if main_sfx loops (new offset is before base offset)
+                        if (channel_state.main_sfx.offset < main_sfx_base_offset) restart_custom = true;
+                        // also need to restart if custom_sfx.sfx == -1 (it has ended) and main_sfx.offset is changing integer
+                        if (channel_state.custom_sfx.sfx == -1 &&
+                            fixed16_to_int(main_sfx_base_offset) != fixed16_to_int(channel_state.main_sfx.offset))
+                            restart_custom = true;
+
+                        if (restart_custom)
+                        {
+                            channel_state.custom_sfx.sfx = new_synth.instrument;
+                            channel_state.custom_sfx.offset = 0;
+                            channel_state.custom_sfx.time = 0;
+                        }
+                        new_synth.phi = last_synth.phi;
+                        fixed16_t const freq_base = key_to_freq_fixed(24); // C2
+                        fixed16_t freq_factor = fixed16_div(new_synth.freq, freq_base);
+                        fixed16_t main_sfx_volume = new_synth.volume;
+                        update_sfx_state_fixed(channel_state.custom_sfx, new_synth, freq_factor, 0, false, true, half_rate, rate_denom);
+                        new_synth.volume = fixed16_mul(new_synth.volume, main_sfx_volume);
+                    }
+                    value = get_synth_sample_fixed(new_synth);
+                }
+            }
+
+            // detect harsh changes of states, and do a small fade
+            fixed16_t freq_threshold = fixed16_mul(std::min(new_synth.freq, last_synth.freq), fixed16_from_float(0.01f));
+            if (fixed16_abs(new_synth.volume - last_synth.volume) > fixed16_from_float(0.1f)
+                || fixed16_abs(new_synth.freq - last_synth.freq) > freq_threshold
+                || new_synth.instrument != last_synth.instrument)
+            {
+                if (channel_state.fade <= 0) // avoid continuous fades, it messes with noise algo
+                {
+                    channel_state.fade_synth = last_synth;
+                }
+                channel_state.fade = FIXED16_ONE;
+                // reset phi between notes so we don't get very big values that would lose precision
+                new_synth.phi = fixed16_frac(new_synth.phi);
+            }
+            last_synth = new_synth;
+
+            uint8_t reverb = (last_synth.filters / 24) % 3;
+            uint8_t dampen = (last_synth.filters / 72) % 3;
+            fixed16_t chan_reverb1_value = reverb == 1 ? FIXED16_ONE : 0;
+            fixed16_t chan_reverb2_value = reverb == 2 ? FIXED16_ONE : 0;
+            fixed16_t chan_damp1_value = dampen == 1 ? FIXED16_ONE : 0;
+            fixed16_t chan_damp2_value = dampen == 2 ? FIXED16_ONE : 0;
+
+            if (channel_state.fade > 0)
+            {
+                channel_state.fade_synth.phi = channel_state.fade_synth.phi +
+                    fixed16_div_int(channel_state.fade_synth.freq, rate_denom);
+                fixed16_t value_fade = get_synth_sample_fixed(channel_state.fade_synth);
+
+                value = fixed16_lerp(value, value_fade, channel_state.fade);
+
+                // Also mix fade filter values
+                uint8_t fade_reverb = (channel_state.fade_synth.filters / 24) % 3;
+                uint8_t fade_dampen = (channel_state.fade_synth.filters / 72) % 3;
+                chan_reverb1_value = fixed16_lerp(chan_reverb1_value, fade_reverb == 1 ? FIXED16_ONE : 0, channel_state.fade);
+                chan_reverb2_value = fixed16_lerp(chan_reverb2_value, fade_reverb == 2 ? FIXED16_ONE : 0, channel_state.fade);
+                chan_damp1_value = fixed16_lerp(chan_damp1_value, fade_dampen == 1 ? FIXED16_ONE : 0, channel_state.fade);
+                chan_damp2_value = fixed16_lerp(chan_damp2_value, fade_dampen == 2 ? FIXED16_ONE : 0, channel_state.fade);
+
+                channel_state.fade -= fixed16_div_int(fixed16_from_int(130), rate_denom);
+            }
+
+            // hw can force fx passes
+            if (_memory->hwState.reverb & (1 << (chan + 4))) chan_reverb1_value = FIXED16_ONE;
+            if (_memory->hwState.reverb & (1 << chan)) chan_reverb2_value = FIXED16_ONE;
+            if (_memory->hwState.lowpass & (1 << (chan + 4))) chan_damp1_value = FIXED16_ONE;
+            if (_memory->hwState.lowpass & (1 << chan)) chan_damp2_value = FIXED16_ONE;
+
+            if (chan_reverb1_value > 0)
+                value += fixed16_mul(chan_reverb1_value, fixed16_mul(channel_state.reverb_2[channel_state.reverb_index % 366], fixed16_from_float(0.5f)));
+            if (chan_reverb2_value > 0)
+                value += fixed16_mul(chan_reverb2_value, fixed16_mul(channel_state.reverb_4[channel_state.reverb_index % 732], fixed16_from_float(0.5f)));
+
+            channel_state.reverb_2[channel_state.reverb_index % 366] = value;
+            channel_state.reverb_4[channel_state.reverb_index % 732] = value;
+            ++channel_state.reverb_index;
+
+            fixed16_t value_damp1 = shared_filters.damp1.run_fixed(value);
+            if (chan_damp1_value > 0) value = fixed16_lerp(value, value_damp1, chan_damp1_value);
+
+            fixed16_t value_damp2 = shared_filters.damp2.run_fixed(value);
+            if (chan_damp2_value > 0) value = fixed16_lerp(value, value_damp2, chan_damp2_value);
+
+            fixed16_t value_clamped = fixed16_clamp(value, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
+            int16_t chan_sample = (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), value_clamped));
+
+            // Apply hardware distort
+            if (_memory->hwState.distort & (1 << chan))
+            {
+                chan_sample = chan_sample / 0x1000 * 0x1249;
+            }
+            else if (_memory->hwState.distort & (1 << (chan + 4)))
+            {
+                chan_sample = (chan_sample - (chan_sample < 0 ? 0x1000 : 0)) / 0x1000 * 0x1249;
+            }
+            channel_mix += chan_sample;
+        }
+
+        sample = std::clamp<int32_t>(channel_mix, -32767, 32767);
 
         //buffer is stereo, so just send the mono sample to both channels
         buffer[i] = ((uint32_t)(uint16_t)sample << 16) | ((uint16_t)sample);

@@ -14,6 +14,8 @@
 
 #include <cstdint>
 
+#include "fixedpoint.h"
+
 namespace z8
 {
 
@@ -29,6 +31,22 @@ struct synth_param
     float phi = 0;
     float last_advance = 0;
     float last_sample = 0;
+    bool is_music = false;
+};
+
+// Fixed-point mirror of synth_param, used by synth::waveform_fixed (the
+// RSP-oracle path -- see fixedpoint.h).
+struct fixed_synth_param
+{
+    uint8_t instrument = 0;
+    bool custom = false;
+    uint8_t filters = 0;
+    uint8_t key = 0;
+    fixed16_t freq = 0;
+    fixed16_t volume = 0;
+    fixed16_t phi = 0;
+    fixed16_t last_advance = 0;
+    fixed16_t last_sample = 0;
     bool is_music = false;
 };
 
@@ -52,6 +70,7 @@ public:
     };
 
     static float waveform(synth_param &params);
+    static fixed16_t waveform_fixed(fixed_synth_param &params);
 };
 
 } // namespace z8

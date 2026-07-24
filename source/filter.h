@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include "fixedpoint.h"
+
 namespace z8
 {
 
@@ -32,12 +34,21 @@ public:
 
     void init(type t, float freq, float q, float gain);
     float run(float input);
+    fixed16_t run_fixed(fixed16_t input);
 
     float c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0;
     float linput = 0;
     float llinput = 0;
     float loutput = 0;
     float lloutput = 0;
+
+    // Fixed-point mirror of c1..c5/linput../loutput.., quantized once in
+    // init() alongside the float coefficients (see fixedpoint.h).
+    fixed16_t fc1 = 0, fc2 = 0, fc3 = 0, fc4 = 0, fc5 = 0;
+    fixed16_t flinput = 0;
+    fixed16_t fllinput = 0;
+    fixed16_t floutput = 0;
+    fixed16_t flloutput = 0;
 };
 
 } // namespace z8

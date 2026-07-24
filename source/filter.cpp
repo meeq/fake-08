@@ -83,6 +83,12 @@ void filter::init(type t, float freq, float q, float gain)
     c3 = b2 / a0;
     c4 = a1 / a0;
     c5 = a2 / a0;
+
+    fc1 = fixed16_from_float(c1);
+    fc2 = fixed16_from_float(c2);
+    fc3 = fixed16_from_float(c3);
+    fc4 = fixed16_from_float(c4);
+    fc5 = fixed16_from_float(c5);
 }
 
 float filter::run(float input)
@@ -92,6 +98,18 @@ float filter::run(float input)
     linput = input;
     lloutput = loutput;
     loutput = output;
+
+    return output;
+}
+
+fixed16_t filter::run_fixed(fixed16_t input)
+{
+    fixed16_t output = fixed16_mul(fc1, input) + fixed16_mul(fc2, flinput) + fixed16_mul(fc3, fllinput)
+                      - fixed16_mul(fc4, floutput) - fixed16_mul(fc5, flloutput);
+    fllinput = flinput;
+    flinput = input;
+    flloutput = floutput;
+    floutput = output;
 
     return output;
 }
