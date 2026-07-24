@@ -4,22 +4,41 @@
 
 #include "../../../source/host.h"
 #include "../../../source/hostVmShared.h"
-#include "../../../source/nibblehelpers.h"
 #include "../../../source/filehelpers.h"
 
-// PICO-8's native framebuffer is a fixed 128x128 4bpp indexed image. Rather
-// than fight VI's 4:3 stretch math for a first pass, pick a custom
-// resolution that's an exact 2x multiple so drawFrame can nearest-neighbor
-// double every pixel with no distortion and no per-row remainder handling.
+// PICO-8's native framebuffer is a fixed 128x128 4bpp indexed image. VI's
+// scanout hardware (VI_X_SCALE/VI_Y_SCALE) resamples an arbitrary-sized
+// framebuffer up to the physical CRT resolution on its own, so there's no
+// need for drawFrame's RDP blit to upscale anything first -- the display
+// framebuffer is just PICO-8's native 128x128, and VI does the one and only
+// resize from there to the screen. aspect_ratio=1.0f keeps the image square
+// (letterboxed within the 4:3 picture) rather than VI's default of
+// stretching to fill 4:3.
 static const resolution_t kN64Resolution = {
-    .width = 256,
-    .height = 256,
+    .width = 128,
+    .height = 128,
     .interlaced = INTERLACE_OFF,
     .aspect_ratio = 1.0f,
     .overscan_margin = 0,
 };
 
 static const int kPicoScreenSize = 128;
+
+// drawFrame hands the whole 128x128 PICO-8 screen to the RDP as a CI4
+// (4bpp paletted) texture and lets the texture unit do the palette lookup
+// in hardware (VI handles the upscale to the physical display, see
+// kN64Resolution above), instead of a CPU loop doing a lookup+write per
+// pixel. PICO-8's own nibble packing (nibblehelpers.cpp: even x -> low
+// nibble, odd x -> high nibble) is the mirror image of RDP's CI4 convention
+// (leftmost pixel -> high nibble, confirmed against libdragon's
+// tools/mksprite/mksprite.c), so picoFb can't be handed to RDP as-is --
+// s_ci4Buffer holds a nibble-swapped copy, refreshed every frame.
+static const int kPicoCi4BufferSize = kPicoScreenSize * kPicoScreenSize / 2;
+alignas(8) static uint8_t s_ci4Buffer[kPicoCi4BufferSize];
+
+// The 16-entry TLUT (screenPaletteMap+palette resolved down to one RGBA16
+// color per nibble value) that gives the CI4 texture its colors.
+alignas(8) static uint16_t s_tlut[16];
 
 // PICO-8's synth always mixes at a fixed 22050Hz (see source/Audio.cpp) --
 // libdragon's audio_init() plays back at whatever rate it's given, so no
@@ -115,6 +134,9 @@ Host::Host(int windowWidth, int windowHeight) {
     display_init(kN64Resolution, DEPTH_32_BPP, 2, GAMMA_NONE, FILTERS_DISABLED);
     debugf("N64Host: display_init done\n");
 
+    rdpq_init();
+    debugf("N64Host: rdpq_init done\n");
+
     joypad_init();
     debugf("N64Host: joypad_init done\n");
 
@@ -190,6 +212,7 @@ void Host::oneTimeSetup(Audio* audio) {
 
 void Host::oneTimeCleanup() {
     audio_close();
+    rdpq_close();
     display_close();
 }
 
@@ -255,28 +278,33 @@ InputState_t Host::scanInput() {
 void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMode) {
     (void)drawMode; // TODO(task 10): honor pause-menu shrink/rotate draw modes.
 
-    surface_t* disp = display_get();
-    uint32_t stride = disp->stride;
-
-    for (int y = 0; y < kPicoScreenSize; y++) {
-        uint8_t* rowA = (uint8_t*)disp->buffer + (size_t)(y * 2) * stride;
-        uint8_t* rowB = rowA + stride;
-
-        for (int x = 0; x < kPicoScreenSize; x++) {
-            uint8_t c = getPixelNibble(x, y, picoFb);
-            Color col = GetPaletteColors()[screenPaletteMap[c] & 0x8f];
-            uint32_t packed = color_to_packed32(RGBA32(col.Red, col.Green, col.Blue, col.Alpha));
-
-            uint32_t* pA = (uint32_t*)rowA + (x * 2);
-            uint32_t* pB = (uint32_t*)rowB + (x * 2);
-            pA[0] = packed;
-            pA[1] = packed;
-            pB[0] = packed;
-            pB[1] = packed;
-        }
+    // Collapse screenPaletteMap+palette down to one RGBA16 color per nibble
+    // value (16 entries total) -- the per-pixel version of this lookup that
+    // used to run 128*128 times now only runs 16 times per frame.
+    for (int c = 0; c < 16; c++) {
+        Color col = GetPaletteColors()[screenPaletteMap[c] & 0x8f];
+        s_tlut[c] = color_to_packed16(RGBA32(col.Red, col.Green, col.Blue, col.Alpha));
     }
 
-    display_show(disp);
+    // Nibble-swap picoFb into RDP's CI4 byte order (see s_ci4Buffer's comment).
+    for (int i = 0; i < kPicoCi4BufferSize; i++) {
+        uint8_t b = picoFb[i];
+        s_ci4Buffer[i] = (uint8_t)((b << 4) | (b >> 4));
+    }
+
+    surface_t ci4Surf = surface_make_linear(s_ci4Buffer, FMT_CI4, kPicoScreenSize, kPicoScreenSize);
+
+    surface_t* disp = display_get();
+    rdpq_attach(disp, NULL);
+
+    rdpq_set_mode_standard();
+    rdpq_mode_tlut(TLUT_RGBA16);
+    rdpq_mode_filter(FILTER_POINT);
+    rdpq_tex_upload_tlut(s_tlut, 0, 16);
+
+    rdpq_tex_blit(&ci4Surf, 0, 0, NULL);
+
+    rdpq_detach_show();
 }
 
 bool Host::shouldFillAudioBuff() {
