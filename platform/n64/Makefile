@@ -55,14 +55,21 @@ SIMPLEINI_SRCS = libs/simpleini/ConvertUTF.c
 LODEPNG_SRCS = libs/lodepng/lodepng.cpp
 
 N64PLAT_SRCS = platform/n64/source/N64Host.cpp \
-               platform/n64/source/n64_getopt_shim.c
+               platform/n64/source/n64_getopt_shim.c \
+               platform/n64/source/AudioRsp.cpp
+
+# n64.mk's generic %.o: %.S rule auto-detects RSP ucode by filename prefix
+# ("rsp"*), so rsp_synth.S needs no special Makefile handling beyond being
+# listed as a source -- see AudioRsp.cpp's DEFINE_RSP_UCODE(rsp_synth).
+N64PLAT_ASM_SRCS = platform/n64/source/rsp_synth.S
 
 CPP_SRCS = $(CORE_SRCS) $(LODEPNG_SRCS) $(filter %.cpp,$(N64PLAT_SRCS))
 C_SRCS = $(MINIZ_SRCS) $(SIMPLEINI_SRCS) $(filter %.c,$(N64PLAT_SRCS))
 
 OBJS = $(addprefix $(BUILD_DIR)/,$(CPP_SRCS:.cpp=.o)) \
        $(addprefix $(BUILD_DIR)/,$(C_SRCS:.c=.o)) \
-       $(addprefix $(BUILD_DIR)/,$(Z8LUA_SRCS:.c=.o))
+       $(addprefix $(BUILD_DIR)/,$(Z8LUA_SRCS:.c=.o)) \
+       $(addprefix $(BUILD_DIR)/,$(N64PLAT_ASM_SRCS:.S=.o))
 
 all: fake08.z64
 

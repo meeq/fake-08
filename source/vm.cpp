@@ -33,6 +33,25 @@
   #include <fix32.h>
 //}
 
+#if defined(__N64__)
+#include <profile.h>
+#include "../platform/n64/source/AudioRsp.h"
+
+// Slots for GameLoop's per-frame libdragon profile.h instrumentation (see
+// GameLoop below). Frame is the whole loop body (nest 0); Step/Draw/Audio
+// are its sub-regions (nest 1) so profile_dump()'s indented tree shows what
+// fraction of the frame each one ate. RSP/RDP/VI/joybus wait time is broken
+// out automatically by profile.h itself (see its "[sys] ..." rows) and
+// deliberately isn't double-counted here.
+enum VmProfileSlot {
+    kProfileFrame,
+    kProfileStep,
+    kProfileDraw,
+    kProfileAudio,
+    kProfileSlotCount,
+};
+#endif
+
 using namespace z8;
 
 static const char DefaultCartName[] = "__FAKE08-DEFAULT.p8";
@@ -743,7 +762,11 @@ uint8_t* Vm::GetScreenPaletteMap(){
 }
 
 void Vm::FillAudioBuffer(void *audioBuffer, size_t offset, size_t size){
+#if defined(__N64__)
+   n64_audio_rsp_fill_buffer(_audio, audioBuffer, offset, size);
+#else
    _audio->FillAudioBuffer(audioBuffer, offset, size);
+#endif
 }
 
 void Vm::CloseCart() {
@@ -859,6 +882,15 @@ string Vm::GetBiosError() {
 
 void Vm::GameLoop() {
     Logger_Write("Start of GameLoop()\n");
+
+    #if defined(__N64__)
+    profile_init(NULL);
+    profile_register(kProfileFrame, "Frame", 0);
+    profile_register(kProfileStep, "Step (lua)", 1);
+    profile_register(kProfileDraw, "Draw", 1);
+    profile_register(kProfileAudio, "Audio", 1);
+    #endif
+
     while (_host->shouldRunMainLoop())
     {
         //shouldn't need to set this every frame
@@ -871,22 +903,52 @@ void Vm::GameLoop() {
         //this should probably be handled just in the host class
         _host->changeStretch();
 
+        #if defined(__N64__)
+        PROFILE_START(kProfileFrame);
+        PROFILE_START(kProfileStep);
+        #endif
+
         //update buttons needs to be callable from the cart, and also flip
         //it should update call the pico part of scanInput and set the values in memory
         //then we don't need to pass them in here
         //UpdateAndDraw();
         Step();
 
+        #if defined(__N64__)
+        PROFILE_STOP(kProfileStep);
+        #endif
+
         uint8_t* picoFb = GetPicoInteralFb();
         uint8_t* screenPaletteMap = GetScreenPaletteMap();
 
+        #if defined(__N64__)
+        PROFILE_START(kProfileDraw);
+        #endif
+
         _host->drawFrame(picoFb, screenPaletteMap, _memory->drawState.drawMode);
 
+        #if defined(__N64__)
+        PROFILE_STOP(kProfileDraw);
+        #endif
+
         if (_host->shouldFillAudioBuff()) {
+            #if defined(__N64__)
+            PROFILE_START(kProfileAudio);
+            #endif
+
             FillAudioBuffer(_host->getAudioBufferPointer(), 0, _host->getAudioBufferSize());
 
             _host->playFilledAudioBuffer();
+
+            #if defined(__N64__)
+            PROFILE_STOP(kProfileAudio);
+            #endif
         }
+
+        #if defined(__N64__)
+        PROFILE_STOP(kProfileFrame);
+        profile_next_frame();
+        #endif
     }
 }
 

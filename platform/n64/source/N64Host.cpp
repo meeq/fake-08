@@ -6,6 +6,8 @@
 #include "../../../source/hostVmShared.h"
 #include "../../../source/filehelpers.h"
 
+#include "AudioRsp.h"
+
 // PICO-8's native framebuffer is a fixed 128x128 4bpp indexed image. VI's
 // scanout hardware (VI_X_SCALE/VI_Y_SCALE) resamples an arbitrary-sized
 // framebuffer up to the physical CRT resolution on its own, so there's no
@@ -205,9 +207,12 @@ std::string Host::getCartDirectory() {
 }
 
 void Host::oneTimeSetup(Audio* audio) {
-    (void)audio; // Vm::GameLoop calls back into Audio::FillAudioBuffer directly; Host never touches it.
+    (void)audio; // n64_audio_rsp_fill_buffer (called from vm.cpp) takes the Audio* directly; Host never touches it.
     audio_init(kAudioSampleRate, kAudioNumBuffers);
     debugf("N64Host: audio_init done (%d Hz, %d buffers)\n", kAudioSampleRate, kAudioNumBuffers);
+
+    n64_audio_rsp_init();
+    debugf("N64Host: RSP synth overlay registered\n");
 }
 
 void Host::oneTimeCleanup() {
