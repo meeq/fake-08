@@ -119,6 +119,11 @@ namespace {
         { z8::synth::INST_SQUARE,   kFilterBuzz, "square-buzz" },
         { z8::synth::INST_PULSE,    0,           "pulse"       },
         { z8::synth::INST_PULSE,    kFilterBuzz, "pulse-buzz"  },
+        { z8::synth::INST_ORGAN,      0,           "organ"        },
+        { z8::synth::INST_TILTED_SAW, 0,           "tiltsaw"      },
+        { z8::synth::INST_TILTED_SAW, kFilterBuzz, "tiltsaw-buzz" },
+        { z8::synth::INST_SAW,        0,           "saw"          },
+        { z8::synth::INST_TRIANGLE,   kFilterBuzz, "triangle-buzz"},
     };
 
     // Checks each ported RSP oscillator against synth::waveform_fixed over a

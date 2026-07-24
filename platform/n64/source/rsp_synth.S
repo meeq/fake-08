@@ -45,6 +45,15 @@ SYNTH_WAVE_BUFFER: .ds.b (SYNTH_WAVE_SAMPLES * 2 * 2)
 
     .text
 
+    # Splats a 16-bit immediate across every lane. The RSP has no
+    # vector-immediate form, so a constant has to go out through the scalar
+    # unit into lane 0 and then be broadcast from there.
+.macro vbroadcast vreg, imm, tmp
+    li \tmp, \imm
+    mtc2 \tmp, \vreg\().e0
+    vor \vreg, vzero, \vreg\().e0
+.endm
+
     #############################################################
     # SynthCmd_Passthrough
     #
@@ -276,6 +285,24 @@ SynthCmd_WaveformBlock:
     beq t9, t3, SynthSquareSetup
     li t3, SYNTH_INST_PULSE
     beq t9, t3, SynthPulseSetup
+    li t3, SYNTH_INST_ORGAN
+    beq t9, t3, SynthOrganSetup
+    li t3, SYNTH_INST_TILTED_SAW
+    beq t9, t3, SynthTiltedSawSetup
+    andi t7, s6, SYNTH_FILTER_BUZZ
+
+    # INST_SAW has no buzz kernel -- that variant reads fmod(advance, 2.0),
+    # which needs a bit of phase this command does not carry -- so it has to
+    # be excluded here rather than silently rendered as the non-buzz saw,
+    # which would be wrong in a way nothing would notice.
+    li t3, SYNTH_INST_SAW
+    bne t9, t3, SynthDispatchTriangle
+    nop
+    beqz t7, SynthSawSetup
+    nop
+
+SynthDispatchTriangle:
+    bnez t7, SynthTriangleBuzzSetup
     nop
 
     #########################################################
@@ -394,6 +421,386 @@ SynthDutyCycleLoop:
     vaddc vphase, vphase, vstep
     addi t8, t8, -8
     bgtz t8, SynthDutyCycleLoop
+    nop
+
+    j SynthWaveBlockStore
+    nop
+
+    #########################################################
+    # INST_ORGAN (non-buzz)
+    #
+    # Two triangles of different slope, spliced at t = 0.5:
+    #
+    #     ret = t < 0.5 ? 3.0 - abs(24*t - 6.0)
+    #                   : 1.0 - abs(16*t - 12.0)
+    #     return ret * (1/9)
+    #
+    # Both halves are evaluated for every lane and then merged. There is no
+    # per-lane branching to be had, and each half is only a dozen
+    # instructions, so computing the one that gets thrown away is cheaper
+    # than any alternative.
+    #
+    # The closing (1/9) is why this instrument could not be ported until the
+    # CPU oracle changed. The RSP cannot divide, and multiplying by
+    # round(65536/9) does not agree with dividing by 9 to the last bit --
+    # 1.0/9 truncates to 7281 one way and 7282 the other. synth.cpp now
+    # multiplies by this same reciprocal, so the two agree exactly.
+    #########################################################
+
+#define vk24    $v18
+#define vk6     $v19
+#define vk12    $v20
+#define vk3     $v21
+#define vrecip9 $v22
+#define valo    $v23    // the t < 0.5 branch's value
+#define vahi    $v24
+#define vblo    $v25    // the t >= 0.5 branch's value
+#define vbhi    $v26
+
+SynthOrganSetup:
+    vbroadcast vk24, 24, t3
+    vbroadcast vk6, 6, t3
+    vbroadcast vk12, 12, t3
+    vbroadcast vk3, 3, t3
+    vbroadcast vrecip9, 7282, t3        # fixed16_recip(fixed16_from_int(9))
+    vaddc vone, vzero, K1
+
+SynthOrganLoop:
+    vaddc vfrac, vphase, voff
+
+    # 3.0 - abs(24*t - 6.0)
+    vmudn vacc, vfrac, vk24
+    vsar valo, COP2_ACC_LO
+    vsar vahi, COP2_ACC_MD
+    vsubc valo, valo, vzero
+    vsub  vahi, vahi, vk6
+    vsubc vnlo, vzero, valo
+    vsub  vnhi, vzero, vahi
+    vlt   vacc, vahi, vzero
+    vmrg  vahi, vnhi, vahi
+    vmrg  valo, vnlo, valo
+    vsubc valo, vzero, valo
+    vsub  vahi, vk3, vahi
+
+    # 1.0 - abs(16*t - 12.0)
+    vmudn vacc, vfrac, K16
+    vsar vblo, COP2_ACC_LO
+    vsar vbhi, COP2_ACC_MD
+    vsubc vblo, vblo, vzero
+    vsub  vbhi, vbhi, vk12
+    vsubc vnlo, vzero, vblo
+    vsub  vnhi, vzero, vbhi
+    vlt   vacc, vbhi, vzero
+    vmrg  vbhi, vnhi, vbhi
+    vmrg  vblo, vnlo, vblo
+    vsubc vblo, vzero, vblo
+    vsub  vbhi, vone, vbhi
+
+    # Splice. "t < 0.5" unsigned is exactly "the top bit of t is clear", i.e.
+    # t read as a signed 16-bit value is non-negative -- so unlike the
+    # duty-cycle compare above, this one needs no bias at all.
+    vge   vacc, vfrac, vzero
+    vmrg  vrhi, vahi, vbhi
+    vmrg  vrlo, valo, vblo
+
+    # * (1/9), via the signed 32x16 chain: reading {ACC_HI:ACC_MD} is the >>16.
+    vmudn vacc, vrlo, vrecip9
+    vmadh vacc, vrhi, vrecip9
+    vsar vrlo, COP2_ACC_MD
+    vsar vrhi, COP2_ACC_HI
+
+    sqv vrhi, 0x00,t5
+    sqv vrlo, 0x00,t6
+    addi t5, t5, 16
+    addi t6, t6, 16
+
+    vaddc vphase, vphase, vstep
+    addi t8, t8, -8
+    bgtz t8, SynthOrganLoop
+    nop
+
+    j SynthWaveBlockStore
+    nop
+
+    #########################################################
+    # INST_TILTED_SAW
+    #
+    #     ret = t < a ? 2*t / a - 1.0
+    #                 : 2*(1-t) / (1-a) - 1.0
+    #     return ret * 0.5
+    #
+    # with a = 0.875, or 0.975 when buzzing. This is the case that makes the
+    # reciprocal approach earn its keep: 1/a is about 1.14 and 1/(1-a) is 8.0
+    # (40.0 when buzzing), so none of these reciprocals fit the 16-bit
+    # multiplier at all. They don't have to. Splitting a reciprocal r into
+    # its integer and fractional parts is exact,
+    #
+    #     fixed16_mul(v, r) == (r >> 16) * v + fixed16_mul(v, r & 0xFFFF)
+    #
+    # because the integer part contributes a whole number of Q16.16 units and
+    # so passes through the truncation untouched. Better still, the two terms
+    # need no explicit add: the fractional part is computed with the unsigned
+    # 32x16 chain (vmudl/vmadm) into {ACC_MD:ACC_LO}, and the integer part is
+    # then accumulated into that same pair by vmadn/vmadh, which is where an
+    # untruncated product lands. Four multiplies, no adds, exactly
+    # fixed16_mul(v, r) as fixedpoint.h defines it.
+    #########################################################
+
+#define vulo    $v07    // u = 2*t                     (reuses the triangle's
+#define vuhi    $v08    //                              scratch registers)
+#define vwlo    $v09    // w = 2*(1-t)
+#define vwhi    $v10
+#define vna     $v18    // integer part of 1/a         (reuses the organ's)
+#define vfa     $v19    // fractional part of 1/a
+#define vnb     $v20    // integer part of 1/(1-a)
+#define vfb     $v21    // fractional part of 1/(1-a)
+
+SynthTiltedSawSetup:
+    andi t3, s6, SYNTH_FILTER_BUZZ
+    bnez t3, SynthTiltedSawBuzz
+    nop
+
+    # a = 0.875: 1/a = 74898 = 1*65536 + 9362, 1/(1-a) = 524288 = 8*65536 + 0
+    li t4, 57344
+    vbroadcast vna, 1, t3
+    vbroadcast vfa, 9362, t3
+    vbroadcast vnb, 8, t3
+    vbroadcast vfb, 0, t3
+    j SynthTiltedSawCommon
+    nop
+
+SynthTiltedSawBuzz:
+    # a = 0.975: 1/a = 67217 = 1*65536 + 1681, 1/(1-a) = 2620480 = 39*65536 + 64576
+    li t4, 63897
+    vbroadcast vna, 1, t3
+    vbroadcast vfa, 1681, t3
+    vbroadcast vnb, 39, t3
+    vbroadcast vfb, 64576, t3
+
+SynthTiltedSawCommon:
+    # a is above 0.5, so comparing against it needs the same unsigned-to-signed
+    # bias the duty-cycle kernel uses.
+    xori t4, t4, 0x8000
+    mtc2 t4, vthr.e0
+    vor  vthr, vzero, vthr.e0
+    vaddc vone, vzero, K1
+
+SynthTiltedSawLoop:
+    vaddc vfrac, vphase, voff
+
+    # u = 2*t, as a full 32-bit product rather than a truncated one, so read
+    # back from {ACC_MD:ACC_LO}.
+    vmudn vacc, vfrac, K2
+    vsar vulo, COP2_ACC_LO
+    vsar vuhi, COP2_ACC_MD
+
+    # u * (1/a)
+    vmudl vacc, vulo, vfa
+    vmadm vacc, vuhi, vfa
+    vmadn vacc, vulo, vna
+    vmadh vacc, vuhi, vna
+    vsar valo, COP2_ACC_LO
+    vsar vahi, COP2_ACC_MD
+
+    # w = 2*(1-t). The borrow out of the low half is what carries 1.0 - t
+    # correctly when t is zero, which is why this is a vsubc/vsub pair.
+    vsubc vwlo, vzero, vfrac
+    vsub  vwhi, vone, vzero
+    vmudn vacc, vwlo, K2
+    vmadh vacc, vwhi, K2
+    vsar vwlo, COP2_ACC_LO
+    vsar vwhi, COP2_ACC_MD
+
+    # w * (1/(1-a))
+    vmudl vacc, vwlo, vfb
+    vmadm vacc, vwhi, vfb
+    vmadn vacc, vwlo, vnb
+    vmadh vacc, vwhi, vnb
+    vsar vblo, COP2_ACC_LO
+    vsar vbhi, COP2_ACC_MD
+
+    vxor vtbias, vfrac, K32768
+    vlt  vacc, vtbias, vthr
+    vmrg vrhi, vahi, vbhi
+    vmrg vrlo, valo, vblo
+
+    # Both branches end in -1.0, so it is subtracted once after the merge.
+    vsubc vrlo, vrlo, vzero
+    vsub  vrhi, vrhi, vone
+
+    # * 0.5
+    vmudl vacc, vrlo, K32768
+    vmadm vacc, vrhi, K32768
+    vsar vrlo, COP2_ACC_LO
+    vsar vrhi, COP2_ACC_MD
+
+    sqv vrhi, 0x00,t5
+    sqv vrlo, 0x00,t6
+    addi t5, t5, 16
+    addi t6, t6, 16
+
+    vaddc vphase, vphase, vstep
+    addi t8, t8, -8
+    bgtz t8, SynthTiltedSawLoop
+    nop
+
+    j SynthWaveBlockStore
+    nop
+
+    #########################################################
+    # INST_SAW (non-buzz)
+    #
+    #     ret = t < 0.5 ? t : t - 1.0
+    #     return 0.653 * ret
+    #
+    # The cheapest kernel here, because of an accident of the format: t and
+    # t - 1.0 have identical low halves (subtracting 1.0 only borrows out of
+    # the high half), so the branch reduces to choosing 0 or -1 for the high
+    # half and nothing else. The buzz variant is missing on purpose -- it
+    # reads fmod(advance, 2.0), which needs bit 16 of the unwrapped phase,
+    # and this kernel only tracks the low 16.
+    #########################################################
+
+#define vk653   $v18    // 0.653 (reuses the tilted saw's 1/a register)
+
+SynthSawSetup:
+    vbroadcast vk653, 42795, t3     # fixed16_from_float(0.653f)
+    vnor vneghi, vzero, vzero       # -1 in every lane
+
+SynthSawLoop:
+    vaddc vfrac, vphase, voff
+    vge  vacc, vfrac, vzero
+    vmrg vrhi, vzero, vneghi
+
+    # 42795 overflows a signed 16-bit operand, so this is the unsigned form
+    # of the 32x16 chain, result read from {ACC_MD:ACC_LO}.
+    vmudl vacc, vfrac, vk653
+    vmadm vacc, vrhi, vk653
+    vsar vrlo, COP2_ACC_LO
+    vsar vrhi, COP2_ACC_MD
+
+    sqv vrhi, 0x00,t5
+    sqv vrlo, 0x00,t6
+    addi t5, t5, 16
+    addi t6, t6, 16
+
+    vaddc vphase, vphase, vstep
+    addi t8, t8, -8
+    bgtz t8, SynthSawLoop
+    nop
+
+    j SynthWaveBlockStore
+    nop
+
+    #########################################################
+    # INST_TRIANGLE, buzz variant
+    #
+    #     ret = triangle(t) * 0.75 + tilted_saw(t, 0.875) * 0.25
+    #     return ret * 0.5
+    #
+    # Both of the earlier kernels, run back to back on the same t. The tilt
+    # constant is 0.875, i.e. exactly the non-buzz INST_TILTED_SAW curve,
+    # which is why the oracle shares one function between them.
+    #########################################################
+
+#define vtrlo   $v27    // the plain triangle, held while the saw is computed
+#define vtrhi   $v28
+#define vk75    $v22    // 0.75 (reuses the organ's reciprocal register)
+#define vk25    $v15    // 0.25 (reuses the duty cycle's +0.25 register)
+
+SynthTriangleBuzzSetup:
+    li t4, 57344
+    vbroadcast vna, 1, t3
+    vbroadcast vfa, 9362, t3
+    vbroadcast vnb, 8, t3
+    vbroadcast vfb, 0, t3
+    vbroadcast vk75, 49152, t3
+    vbroadcast vk25, 16384, t3
+    xori t4, t4, 0x8000
+    mtc2 t4, vthr.e0
+    vor  vthr, vzero, vthr.e0
+    vaddc vone, vzero, K1
+
+SynthTriangleBuzzLoop:
+    vaddc vfrac, vphase, voff
+
+    # 1.0 - abs(4*t - 2.0), stashed while the saw runs.
+    vmudn vacc, vfrac, K4
+    vsar vxlo, COP2_ACC_LO
+    vsar vxhi, COP2_ACC_MD
+    vsubc vxlo, vxlo, vzero
+    vsub  vxhi, vxhi, K2
+    vsubc vnlo, vzero, vxlo
+    vsub  vnhi, vzero, vxhi
+    vlt   vacc, vxhi, vzero
+    vmrg  vxhi, vnhi, vxhi
+    vmrg  vxlo, vnlo, vxlo
+    vsubc vtrlo, vzero, vxlo
+    vsub  vtrhi, vone, vxhi
+
+    # The tilted saw at a = 0.875, exactly as above.
+    vmudn vacc, vfrac, K2
+    vsar vulo, COP2_ACC_LO
+    vsar vuhi, COP2_ACC_MD
+    vmudl vacc, vulo, vfa
+    vmadm vacc, vuhi, vfa
+    vmadn vacc, vulo, vna
+    vmadh vacc, vuhi, vna
+    vsar valo, COP2_ACC_LO
+    vsar vahi, COP2_ACC_MD
+    vsubc vwlo, vzero, vfrac
+    vsub  vwhi, vone, vzero
+    vmudn vacc, vwlo, K2
+    vmadh vacc, vwhi, K2
+    vsar vwlo, COP2_ACC_LO
+    vsar vwhi, COP2_ACC_MD
+    vmudl vacc, vwlo, vfb
+    vmadm vacc, vwhi, vfb
+    vmadn vacc, vwlo, vnb
+    vmadh vacc, vwhi, vnb
+    vsar vblo, COP2_ACC_LO
+    vsar vbhi, COP2_ACC_MD
+    vxor vtbias, vfrac, K32768
+    vlt  vacc, vtbias, vthr
+    vmrg vrhi, vahi, vbhi
+    vmrg vrlo, valo, vblo
+    vsubc vrlo, vrlo, vzero
+    vsub  vrhi, vrhi, vone
+
+    # Each product is truncated on its own, because the oracle is two
+    # separate fixed16_mul calls. Accumulating both into one slice pair
+    # instead would floor their sum, which is not the same number whenever
+    # the two fractional parts happen to add up past 1.
+    #
+    # Both use the unsigned form of the chain. 0.75 is raw 49152, i.e. 0xC000,
+    # which a vmudn/vmadh pair would read as -16384 -- the multiplier there is
+    # signed, so any constant at or above 0.5 has to come through vmudl/vmadm
+    # instead. 0.25 would fit either way; it goes the same route for symmetry.
+    vmudl vacc, vtrlo, vk75
+    vmadm vacc, vtrhi, vk75
+    vsar valo, COP2_ACC_LO
+    vsar vahi, COP2_ACC_MD
+    vmudl vacc, vrlo, vk25
+    vmadm vacc, vrhi, vk25
+    vsar vblo, COP2_ACC_LO
+    vsar vbhi, COP2_ACC_MD
+    vaddc vrlo, valo, vblo
+    vadd  vrhi, vahi, vbhi
+
+    # * 0.5
+    vmudl vacc, vrlo, K32768
+    vmadm vacc, vrhi, K32768
+    vsar vrlo, COP2_ACC_LO
+    vsar vrhi, COP2_ACC_MD
+
+    sqv vrhi, 0x00,t5
+    sqv vrlo, 0x00,t6
+    addi t5, t5, 16
+    addi t6, t6, 16
+
+    vaddc vphase, vphase, vstep
+    addi t8, t8, -8
+    bgtz t8, SynthTriangleBuzzLoop
     nop
 
     #########################################################
