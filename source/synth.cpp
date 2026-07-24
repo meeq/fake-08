@@ -133,6 +133,53 @@ static fixed16_t rand_fixed()
     return (fixed16_t)((int32_t)noise_rng_state >> 15);
 }
 
+// Every divisor below is a compile-time constant, and every one of them is
+// multiplied by its reciprocal rather than divided by. That is not just a
+// speed tweak: the RSP cannot divide at all, so this is the only form the
+// ucode can reproduce -- and since reciprocal-multiply does not agree with
+// division to the last bit (see fixed16_recip), the substitution has to be
+// made here, in the oracle, or the two paths could never be compared
+// sample-for-sample. The cost is a few parts per million of full scale;
+// test/audiotests.cpp still measures this whole engine against the float one.
+//
+// INST_NOISE is the exception and still divides for real: its divisor is a
+// runtime value, not a constant, so there is no reciprocal to precompute and
+// no prospect of it moving to the RSP the same way.
+
+// The tilted-saw curve, which INST_TILTED_SAW is and which INST_TRIANGLE's
+// buzz variant averages itself with. Shared rather than written twice so the
+// two cannot drift apart; `a` is where the rising edge gives way to the
+// falling one, and both reciprocals are carried alongside it.
+struct tilted_saw_shape
+{
+    fixed16_t a;
+    fixed16_t recip_a;
+    fixed16_t recip_one_minus_a;
+};
+
+static constexpr tilted_saw_shape make_tilted_saw(float a)
+{
+    return { fixed16_from_float(a),
+             fixed16_recip(fixed16_from_float(a)),
+             fixed16_recip(FIXED16_ONE - fixed16_from_float(a)) };
+}
+
+// 1/0.125 is 8.0 and 1/0.025 is ~40.0, so both of the falling-edge
+// reciprocals are well over FIXED16_ONE -- fine for the RSP, see the
+// integer/fraction split described in fixed16_recip.
+static constexpr tilted_saw_shape tilted_saw_plain = make_tilted_saw(0.875f);
+static constexpr tilted_saw_shape tilted_saw_buzz = make_tilted_saw(0.975f);
+
+static fixed16_t tilted_saw_fixed(fixed16_t t, tilted_saw_shape const &shape)
+{
+    return t < shape.a
+        ? fixed16_mul(fixed16_mul(fixed16_from_int(2), t), shape.recip_a) - FIXED16_ONE
+        : fixed16_mul(fixed16_mul(fixed16_from_int(2), FIXED16_ONE - t), shape.recip_one_minus_a) - FIXED16_ONE;
+}
+
+static constexpr fixed16_t recip_of_nine = fixed16_recip(fixed16_from_int(9));
+static constexpr fixed16_t recip_of_six = fixed16_recip(fixed16_from_int(6));
+
 fixed16_t synth::waveform_fixed(fixed_synth_param &params)
 {
     fixed16_t advance = params.phi;
@@ -150,20 +197,15 @@ fixed16_t synth::waveform_fixed(fixed_synth_param &params)
         {
             ret = FIXED16_ONE - fixed16_abs(fixed16_mul(fixed16_from_int(4), t) - fixed16_from_int(2));
             if (buzz) {
-                static fixed16_t const a = fixed16_from_float(0.875f);
-                fixed16_t bret = t < a
-                    ? fixed16_div(fixed16_mul(fixed16_from_int(2), t), a) - FIXED16_ONE
-                    : fixed16_div(fixed16_mul(fixed16_from_int(2), FIXED16_ONE - t), FIXED16_ONE - a) - FIXED16_ONE;
+                // seems to be averaged with a tilted saw
+                fixed16_t bret = tilted_saw_fixed(t, tilted_saw_plain);
                 ret = fixed16_mul(ret, fixed16_from_float(0.75f)) + fixed16_mul(bret, fixed16_from_float(0.25f));
             }
             return fixed16_mul(ret, half);
         }
         case INST_TILTED_SAW:
         {
-            fixed16_t a = fixed16_from_float(buzz ? 0.975f : 0.875f);
-            ret = t < a
-                ? fixed16_div(fixed16_mul(fixed16_from_int(2), t), a) - FIXED16_ONE
-                : fixed16_div(fixed16_mul(fixed16_from_int(2), FIXED16_ONE - t), FIXED16_ONE - a) - FIXED16_ONE;
+            ret = tilted_saw_fixed(t, buzz ? tilted_saw_buzz : tilted_saw_plain);
             return fixed16_mul(ret, half);
         }
         case INST_SAW:
@@ -196,7 +238,7 @@ fixed16_t synth::waveform_fixed(fixed_synth_param &params)
                 bool cut = first_half && ret > fixed16_from_float(-1.875f);
                 ret = cut ? fixed16_mul(ret, fixed16_from_float(0.2f)) - FIXED16_ONE : ret + half;
             }
-            return fixed16_div(ret, fixed16_from_int(9));
+            return fixed16_mul(ret, recip_of_nine);
         }
         case INST_NOISE:
         {
@@ -238,7 +280,7 @@ fixed16_t synth::waveform_fixed(fixed_synth_param &params)
                 fixed16_t t4 = fixed16_frac(fixed16_mul(advance, fixed16_from_int(4)));
                 ret += fixed16_from_float(0.125f) - fixed16_abs(fixed16_mul(half, t4) - fixed16_from_float(0.25f));
             }
-            return fixed16_div(ret, fixed16_from_int(6));
+            return fixed16_mul(ret, recip_of_six);
         }
     }
 

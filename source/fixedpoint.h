@@ -22,10 +22,12 @@ using fixed16_t = int32_t;
 constexpr int32_t FIXED16_SHIFT = 16;
 constexpr fixed16_t FIXED16_ONE = 1 << FIXED16_SHIFT;
 
-inline fixed16_t fixed16_from_float(float v) { return (fixed16_t)(v * FIXED16_ONE); }
-inline fixed16_t fixed16_from_double(double v) { return (fixed16_t)(v * FIXED16_ONE); }
+// constexpr so that reciprocals derived from these (see fixed16_recip below)
+// are compile-time constants rather than static-init work.
+constexpr fixed16_t fixed16_from_float(float v) { return (fixed16_t)(v * FIXED16_ONE); }
+constexpr fixed16_t fixed16_from_double(double v) { return (fixed16_t)(v * FIXED16_ONE); }
 inline float fixed16_to_float(fixed16_t v) { return (float)v / (float)FIXED16_ONE; }
-inline fixed16_t fixed16_from_int(int32_t v) { return v << FIXED16_SHIFT; }
+constexpr fixed16_t fixed16_from_int(int32_t v) { return v << FIXED16_SHIFT; }
 
 // Extracts the integer part, i.e. floor(). Only valid for non-negative v
 // (every domain this is used in -- note offsets/time/phase -- never goes
@@ -40,6 +42,35 @@ inline int32_t fixed16_trunc(fixed16_t v) { return v >= 0 ? (v >> FIXED16_SHIFT)
 
 inline fixed16_t fixed16_mul(fixed16_t a, fixed16_t b) { return (fixed16_t)(((int64_t)a * (int64_t)b) >> FIXED16_SHIFT); }
 inline fixed16_t fixed16_div(fixed16_t a, fixed16_t b) { return (fixed16_t)(((int64_t)a << FIXED16_SHIFT) / b); }
+
+// Q16.16 reciprocal of a positive Q16.16 divisor: the constant to multiply
+// by instead of dividing. Rounded to nearest, so the residual error is
+// centred rather than biased one way. (Only meaningful for positive v, which
+// covers every divisor in this engine.)
+//
+// This exists because the RSP has no divide instruction at all -- not
+// vector, not scalar -- so any division that is meant to move into ucode has
+// to become a multiply by a precomputed reciprocal first. That substitution
+// is NOT bit-neutral: fixed16_div(FIXED16_ONE, fixed16_from_int(9)) truncates
+// to 7281, while multiplying by fixed16_recip(fixed16_from_int(9)) == 7282
+// gives 7282. So the oracle itself has to adopt the reciprocal form wherever
+// the RSP is expected to reproduce it exactly, or the two paths could never
+// agree sample for sample and the ucode would have nothing to check itself
+// against (see synth.cpp's waveform_fixed).
+//
+// A reciprocal is larger than FIXED16_ONE whenever the divisor is below 1.0,
+// which looks like it would put it out of reach of the RSP's 16-bit vector
+// multiplier. It doesn't, because splitting r into integer and fractional
+// parts is exact:
+//
+//     fixed16_mul(v, r) == (r >> 16) * v + fixed16_mul(v, r & 0xFFFF)
+//
+// The integer part contributes a whole number of Q16.16 units, so it passes
+// through the truncation untouched. Both halves are things the vector unit
+// can do, which means an arbitrarily large reciprocal is still reproducible
+// bit-for-bit -- INST_TILTED_SAW's buzz variant needs 1/0.025, about 40.0,
+// and still lands exactly.
+constexpr fixed16_t fixed16_recip(fixed16_t v) { return (fixed16_t)((((int64_t)1 << (FIXED16_SHIFT * 2)) + v / 2) / v); }
 
 // Divides a Q16.16 value by a plain (non-fixed-point) integer, e.g. a sample
 // rate or speed constant. Two things fixed16_div can't do here: some of these
