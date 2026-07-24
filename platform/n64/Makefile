@@ -1,0 +1,133 @@
+BUILD_DIR = build
+SOURCE_DIR = ../..
+
+# z8lua is PICO-8's Lua fork (fix32 fixed-point number type instead of
+# doubles), and its .c files must be compiled as C++ -- fix32 is a C++
+# class. Every other FAKE-08 platform's Makefile forces this by pointing
+# CC at CXX for the whole build; here we route just libs/z8lua/*.c through
+# g++ via the pattern rule below, so the submodule doesn't need renamed
+# files. This rule must be defined BEFORE `include n64.mk`: GNU Make tries
+# pattern rules in the order they're defined, not by shortest stem, so
+# ours has to come first to beat n64.mk's own generic "%.o: %.c" rule.
+$(BUILD_DIR)/libs/z8lua/%.o: $(SOURCE_DIR)/libs/z8lua/%.c
+	@mkdir -p $(dir $@)
+	@echo "    [CXX] $<"
+	$(CXX) -c $(CXXFLAGS) -x c++ -o $@ $<
+
+include $(N64_INST)/include/n64.mk
+
+FAKE08_INCLUDES = -I../../source -I../../libs/z8lua -I../../libs/simpleini \
+                  -I../../libs/miniz -I../../libs/lodepng
+
+N64_CFLAGS += $(FAKE08_INCLUDES)
+N64_CXXFLAGS += $(FAKE08_INCLUDES)
+
+# Lets shared code (host.h, main.cpp) gate N64-only storage bits behind
+# #if defined(__N64__), the same way platform/vita's Makefile defines
+# __VITA__ -- libdragon's toolchain doesn't predefine a platform macro itself.
+N64_CFLAGS += -D__N64__
+N64_CXXFLAGS += -D__N64__
+
+# FAKE-08's shared source and vendored third-party libs aren't ours to hold
+# to -Werror.
+N64_CFLAGS += -Wno-error
+N64_CXXFLAGS += -Wno-error
+
+CORE_SRCS = source/Audio.cpp source/cart.cpp source/emojiconversion.cpp \
+            source/filehelpers.cpp source/filter.cpp source/fontdata.cpp \
+            source/graphics.cpp source/hostCommonFunctions.cpp \
+            source/Input.cpp source/logger.cpp source/main.cpp \
+            source/mathhelpers.cpp source/nibblehelpers.cpp \
+            source/picoluaapi.cpp source/printHelper.cpp \
+            source/stringToDataHelpers.cpp source/synth.cpp source/vm.cpp
+
+# linit/lcorolib/ldblib/eris are needed here (unlike the throwaway luabench
+# harness) because vm.cpp calls luaL_openlibs() and uses eris for
+# save-state (de)serialization.
+Z8LUA_STEMS = lapi lauxlib lbaselib lcode lcorolib lctype ldblib ldebug ldo \
+              ldump eris lfunc lgc linit llex lmem lobject lopcodes lparser \
+              lpico8lib lstate lstring lstrlib ltable ltablib ltm lundump \
+              lvm lzio
+Z8LUA_SRCS = $(addprefix libs/z8lua/,$(addsuffix .c,$(Z8LUA_STEMS)))
+
+MINIZ_SRCS = libs/miniz/miniz.c
+SIMPLEINI_SRCS = libs/simpleini/ConvertUTF.c
+LODEPNG_SRCS = libs/lodepng/lodepng.cpp
+
+N64PLAT_SRCS = platform/n64/source/N64Host.cpp \
+               platform/n64/source/n64_getopt_shim.c
+
+CPP_SRCS = $(CORE_SRCS) $(LODEPNG_SRCS) $(filter %.cpp,$(N64PLAT_SRCS))
+C_SRCS = $(MINIZ_SRCS) $(SIMPLEINI_SRCS) $(filter %.c,$(N64PLAT_SRCS))
+
+OBJS = $(addprefix $(BUILD_DIR)/,$(CPP_SRCS:.cpp=.o)) \
+       $(addprefix $(BUILD_DIR)/,$(C_SRCS:.c=.o)) \
+       $(addprefix $(BUILD_DIR)/,$(Z8LUA_SRCS:.c=.o))
+
+all: fake08.z64
+
+fake08.z64: N64_ROM_TITLE = "FAKE-08"
+
+$(BUILD_DIR)/fake08.elf: $(OBJS)
+
+# DFS-baked carts: n64.mk's built-in `%.dfs:` rule bakes the whole
+# N64_MKDFS_ROOT tree (default `filesystem`, i.e. this directory's
+# filesystem/) into a rompak filesystem image, mounted at runtime as
+# `rom:/` via N64Host.cpp's dfs_init() call. filesystem/carts/ld45.p8 is a
+# bundled demo cart so a fresh checkout has something to boot into; drop
+# more .p8/.p8.png files in there for a "menu" build. Declaring the cart as
+# a prerequisite (mirroring the wonderswan sister port's Makefile) is what
+# makes `make` rebuild the .dfs when cart contents change.
+$(BUILD_DIR)/fake08.dfs: filesystem/carts/ld45.p8
+
+fake08.z64: $(BUILD_DIR)/fake08.dfs
+
+# Kiosk/flashcart-loader direct-boot: append a single cart to the ROM at PI
+# offset 0x200000 (2MB), preceded by an 8-byte big-endian [magic="F8N6"]
+# [size] header -- see N64Host.cpp's probeDirectBootCart() for the runtime
+# PI-DMA reader. This mirrors the wonderswan sister port's `direct.z64`
+# target/PI-DMA-at-+0x200000 convention; unlike WonderSwan ROMs, PICO-8
+# carts have no self-describing footer to size-probe, so we write our own
+# header instead. Usage: `make directboot CART=path/to/game.p8`.
+#
+# Built on an EMPTY-DFS variant of the ROM (fake08-kiosk.z64), not the dev
+# fake08.z64 above -- N64Host.cpp's dfsHasCarts check skips the direct-boot
+# probe whenever rom:/carts already has bundled carts, same as the
+# wonderswan sister port gates its own PI probe off for its DFS-populated
+# dev build. The kiosk ELF is identical to fake08.elf; only the appended
+# DFS content (here, none) differs.
+N64_DIRECTBOOT_OFFSET = 2097152
+
+$(BUILD_DIR)/fake08-kiosk.elf: $(BUILD_DIR)/fake08.elf
+	cp $< $@
+
+$(BUILD_DIR)/fake08-kiosk.dfs: N64_MKDFS_ROOT = $(BUILD_DIR)/fs-kiosk
+$(BUILD_DIR)/fake08-kiosk.dfs:
+	@rm -rf $(N64_MKDFS_ROOT) && mkdir -p $(N64_MKDFS_ROOT)
+	@echo "    [DFS] $@"
+	@$(N64_MKDFS) $@ "$(N64_MKDFS_ROOT)" >/dev/null
+
+fake08-kiosk.z64: N64_ROM_TITLE = "FAKE-08"
+fake08-kiosk.z64: $(BUILD_DIR)/fake08-kiosk.dfs
+
+$(BUILD_DIR)/fake08-directboot.z64: fake08-kiosk.z64
+	@test -n "$(CART)" || { echo "directboot: set CART=<path to .p8/.p8.png>"; exit 1; }
+	@sz=$$(wc -c < fake08-kiosk.z64 | tr -d ' '); test $$sz -le $(N64_DIRECTBOOT_OFFSET) || \
+	  { echo "directboot: fake08-kiosk.z64 is $$sz bytes > $(N64_DIRECTBOOT_OFFSET); cart offset would be wrong"; exit 1; }
+	@mkdir -p $(dir $@)
+	@dd if=/dev/zero of=$@ bs=1024 count=$$(($(N64_DIRECTBOOT_OFFSET) / 1024)) 2>/dev/null
+	@dd if=fake08-kiosk.z64 of=$@ conv=notrunc 2>/dev/null
+	@cartsz=$$(wc -c < "$(CART)" | tr -d ' '); \
+	  printf '46384e36%08x' $$cartsz | xxd -r -p > $(BUILD_DIR)/directboot-header.bin; \
+	  cat $(BUILD_DIR)/directboot-header.bin "$(CART)" > $(BUILD_DIR)/directboot-payload.bin; \
+	  dd if=$(BUILD_DIR)/directboot-payload.bin of=$@ bs=$(N64_DIRECTBOOT_OFFSET) seek=1 conv=notrunc 2>/dev/null
+	@echo "    [directboot] $@ = fake08-kiosk.z64 + '$(CART)' at +0x200000"
+
+directboot: $(BUILD_DIR)/fake08-directboot.z64
+
+clean:
+	rm -rf $(BUILD_DIR) *.z64 *.z64.sym
+
+-include $(shell find $(BUILD_DIR) -name '*.d' 2>/dev/null)
+
+.PHONY: all clean directboot

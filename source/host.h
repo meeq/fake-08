@@ -160,4 +160,13 @@ class Host {
         std::string logFilePrefix,
         std::string customBiosLua,
         std::string cartDirectory);
+
+#if defined(__N64__)
+    // A flashcart-loader-style "kiosk" build can have a single cart appended
+    // to the ROM image at a fixed PI offset (see platform/n64/Makefile's
+    // `directboot` target). Returns true and points cartData/cartSize at the
+    // DMA'd-in bytes if one is present, so main.cpp can hand them straight to
+    // Vm::LoadCart(cartData, cartSize, ...) instead of the file-based paths.
+    bool getDirectBootCart(const unsigned char** cartData, size_t* cartSize);
+#endif
 };

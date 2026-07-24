@@ -14,10 +14,24 @@ bool m_enabled = false;
 void Logger_Initialize(const char* pathPrefix)
 {
     #if LOGGER_ENABLED
+    #if defined(__N64__)
+    // On N64, stderr isn't a plain file descriptor -- debug_init() (see
+    // N64Host.cpp) wires it to libdragon's debugf()/ISViewer device.
+    // freopen(path, mode, stderr) would sever that connection permanently
+    // (POSIX closes the original stream even if the new path fails to
+    // open), silently killing all debugf() output for the rest of the
+    // program in exchange for a log file whose storage may not even be
+    // present. Just route Logger_Write's output through the same stderr
+    // device debugf() already uses instead.
+    (void)pathPrefix;
+    m_file = stderr;
+    m_enabled = true;
+    #else
     std::string buf(pathPrefix);
     buf.append("pico.log");
     m_file = freopen(buf.c_str(), "w", stderr);
     m_enabled = true;
+    #endif
     #endif
 }
 

@@ -186,7 +186,16 @@ void Host::saveSettingsIni(){
 
     std::string iniPath = _logFilePrefix + "settings.ini";
 
+    // freopen(path, mode, stderr) would work like fopen everywhere else, but
+    // on N64 stderr is wired to libdragon's debugf()/ISViewer device (see
+    // logger.cpp's Logger_Initialize) -- reusing that stream to open a
+    // regular file would sever it and silently kill all future debugf()
+    // output. Use a plain fopen there instead.
+    #if defined(__N64__)
+    FILE * file = fopen(iniPath.c_str(), "w");
+    #else
     FILE * file = freopen(iniPath.c_str(), "w", stderr);
+    #endif
     if( file != NULL ) {
 		//Initialize data
         fprintf(file, "%s", settingsIniStr.c_str());
@@ -206,7 +215,11 @@ std::string Host::getCartDataFileContents(std::string cartDataKey) {
 }
 
 void Host::saveCartData(std::string cartDataKey, std::string contents) {
+    #if defined(__N64__)
+    FILE * file = fopen(getCartDataFile(cartDataKey).c_str(), "w");
+    #else
     FILE * file = freopen(getCartDataFile(cartDataKey).c_str(), "w", stderr);
+    #endif
     if( file != NULL ) {
 		//Initialize data
         fprintf(file, "%s", contents.c_str());
@@ -220,7 +233,11 @@ void Host::saveCartData(std::string cartDataKey, std::string contents) {
 size_t Host::getFileContents(std::string fileName, char* buffer) {
 	std::string absPath = _logFilePrefix + "cdata/" + fileName;
     //get_file_bin_contents(absPath, buffer, length);
+	#if defined(__N64__)
+	FILE * file = fopen(absPath.c_str(), "rb");
+	#else
 	FILE * file = freopen(absPath.c_str(), "rb", stderr);
+	#endif
     if( file != NULL ) {
 		//Initialize data
 		size_t len;
@@ -237,7 +254,11 @@ size_t Host::getFileContents(std::string fileName, char* buffer) {
 
 void Host::writeBufferToFile(std::string fileName, char* buffer, size_t length) {
 	std::string absPath = _logFilePrefix + "cdata/" + fileName;
+    #if defined(__N64__)
+    FILE * file = fopen(absPath.c_str(), "w");
+    #else
     FILE * file = freopen(absPath.c_str(), "w", stderr);
+    #endif
     if( file != NULL ) {
 		//Initialize data
 		fwrite(&length, sizeof(length), 1, file);

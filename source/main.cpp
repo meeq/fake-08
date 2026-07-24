@@ -82,10 +82,22 @@ int main(int argc, char* argv[])
 	#endif
 
 	
+	#if defined(__N64__)
+	const unsigned char* directBootData = nullptr;
+	size_t directBootSize = 0;
+	bool loadDirectBootCart = !loadCart && host->getDirectBootCart(&directBootData, &directBootSize);
+	#endif
+
 	if (loadCart){
 		Logger_Write("Loading arg cart \n");
 		vm->LoadCart(cart, true);
 	}
+	#if defined(__N64__)
+	else if (loadDirectBootCart) {
+		Logger_Write("Loading direct-boot cart\n");
+		vm->LoadCart(directBootData, directBootSize, true);
+	}
+	#endif
 	else {
 		Logger_Write("Loading bios cart\n");
 		vm->LoadBiosCart();
