@@ -12,6 +12,58 @@
 #include <float.h>
 #include <cassert>
 
+#if defined(__N64__)
+#include <libdragon.h>
+
+// Where the N64's audio budget actually goes. libdragon's profile.h puts
+// FillAudioBufferFixed at ~65% of a whole frame (vm.cpp's kProfileAudio),
+// which is far too large a share to apportion by reading the code -- the
+// obvious suspect (the oscillator) turns out not to be the expensive one.
+// These accumulators partition the per-sample inner loop into the four
+// stages that could plausibly own it, so the RSP port targets whichever
+// actually does.
+//
+// Sampled at 1-in-64 samples rather than continuously, because reading the
+// COP0 count register is not free. An always-on version cost ~35% of the
+// whole fill, and worse, it charged that unevenly: the state stage spans four
+// of the nine clock reads per channel-sample and so absorbed four times the
+// overhead, inflating precisely the number under investigation. Sampling cuts
+// the perturbation to ~0.5% and leaves the per-stage averages intact, since
+// the work is near-identical from one sample to the next. The sampling phase
+// rotates per fill so it cannot lock onto a periodicity in the material.
+namespace {
+    struct AudioStageProfile {
+        uint32_t state;   // music/sfx state machine, note lookup, phase advance
+        uint32_t synth;   // get_synth_sample_fixed (oscillator + detune + volume)
+        uint32_t reverb;  // the two per-channel delay-line ring buffers
+        uint32_t filter;  // filter::run_fixed (the two dampen biquads)
+        uint32_t units;   // channel-samples actually profiled
+        uint32_t calls;
+    };
+    AudioStageProfile s_audioStageProfile;
+    bool s_audioStageSampling = false;
+}
+#define AUDIO_STAGE_SAMPLE(i) \
+    (s_audioStageSampling = ((((i) + s_audioStageProfile.calls) & 63) == 0))
+// Accumulates everything since the previous mark into `field`. A running
+// timestamp rather than a start/stop pair, so consecutive stages cost one
+// clock read at each boundary instead of two.
+#define AUDIO_STAGE_BEGIN() \
+    uint32_t __stage_prev = 0; \
+    if (s_audioStageSampling) { s_audioStageProfile.units++; __stage_prev = TICKS_READ(); }
+#define AUDIO_STAGE_MARK(field) do { \
+        if (s_audioStageSampling) { \
+            uint32_t __stage_now = TICKS_READ(); \
+            s_audioStageProfile.field += __stage_now - __stage_prev; \
+            __stage_prev = __stage_now; \
+        } \
+    } while (0)
+#else
+#define AUDIO_STAGE_SAMPLE(i) ((void)0)
+#define AUDIO_STAGE_BEGIN() ((void)0)
+#define AUDIO_STAGE_MARK(field) ((void)0)
+#endif
+
 //playback implementation based on zepto8's
 //https://github.com/samhocevar/zepto8/blob/master/src/pico8/sfx.cpp
 
@@ -566,6 +618,86 @@ int16_t Audio::getMusicTickCount(){
     return (int16_t)_audioState._musicChannel.offset;
 }
 
+// SFX playback-rate constants, memoized. offset_per_second and
+// offset_per_frame depend only on the SFX's speed byte and the channel's
+// sample rate, neither of which can change during a buffer fill -- but
+// update_sfx_state_fixed was recomputing both with a 64-bit integer divide
+// per channel per sample.
+//
+// That is not a micro-optimization here. On the N64 the audio fill is ~65% of
+// a whole frame, and profiling the fixed path (see FillAudioBufferFixed's
+// AUDIO_STAGE_MARK instrumentation) put roughly half of *that* in the state
+// machine rather than in the oscillator or the filters. A VR4300 ddiv is ~69
+// cycles and these run up to four times per channel-sample (the main SFX's
+// plus a custom instrument's). Measured by the paired A/B in
+// FillAudioBufferFixed: 5.5% off the whole fill, for bit-identical output.
+//
+// The whole domain is small enough to table exhaustively: speed is a uint8
+// clamped to 1..255 and rate_denom is one of exactly two values. Values are
+// computed with the same fixed16_div_int calls they replace, so this is
+// bit-identical to the code it stands in for -- deliberately, so the existing
+// fixed-vs-float diff test (test/audiotests.cpp) stays a valid check on it.
+namespace {
+    struct sfx_rate {
+        fixed16_t per_second;
+        fixed16_t per_frame;
+    };
+
+    // Toggled per fill on N64 so the memo can be A/B'd inside a single binary
+    // (see FillAudioBufferFixed). Always on everywhere else.
+    bool g_audioRateMemo = true;
+
+    sfx_rate sfx_rate_for(int speed, int32_t rate_denom)
+    {
+        if (!g_audioRateMemo)
+        {
+            fixed16_t const per_second = fixed16_div_int(fixed16_from_int(22050), 183 * speed);
+            return { per_second, fixed16_div_int(per_second, rate_denom) };
+        }
+
+        static sfx_rate table[2][256];
+        static bool initialized = false;
+        if (!initialized)
+        {
+            for (int half = 0; half < 2; ++half)
+            {
+                int32_t const denom = half ? 44100 : 22050;
+                for (int s = 1; s < 256; ++s)
+                {
+                    // PICO-8 exports instruments as 22050 Hz WAV files with 183
+                    // samples per speed unit per note, so this is how much we
+                    // should advance.
+                    fixed16_t const per_second = fixed16_div_int(fixed16_from_int(22050), 183 * s);
+                    table[half][s].per_second = per_second;
+                    table[half][s].per_frame = fixed16_div_int(per_second, denom);
+                }
+            }
+            initialized = true;
+        }
+        return table[rate_denom == 44100 ? 1 : 0][speed];
+    }
+
+    // Note volumes are a 3-bit field, so the divide-by-7 that normalizes them
+    // has only eight possible answers. Same motivation as sfx_rate_for above,
+    // and likewise computed with the call it replaces so the result is
+    // bit-identical.
+    fixed16_t note_volume_fixed(int raw_volume)
+    {
+        if (!g_audioRateMemo)
+            return fixed16_div_int(fixed16_from_int(raw_volume & 7), 7);
+
+        static fixed16_t table[8];
+        static bool initialized = false;
+        if (!initialized)
+        {
+            for (int v = 0; v < 8; ++v)
+                table[v] = fixed16_div_int(fixed16_from_int(v), 7);
+            initialized = true;
+        }
+        return table[raw_volume & 7];
+    }
+}
+
 void Audio::update_sfx_state(sfx_state& cur_sfx, z8::synth_param& new_synth, 
                               float freq_factor, float length, bool is_music, 
                               bool can_loop, bool half_rate, double inv_frames_per_second)
@@ -743,10 +875,11 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
     fixed16_t const offset = cur_sfx.offset;
     fixed16_t const time = cur_sfx.time;
 
-    // PICO-8 exports instruments as 22050 Hz WAV files with 183 samples
-    // per speed unit per note, so this is how much we should advance
-    fixed16_t const offset_per_second = fixed16_div_int(fixed16_from_int(22050), 183 * speed);
-    fixed16_t const offset_per_frame = fixed16_div_int(offset_per_second, rate_denom);
+    // See sfx_rate_for: these are the per-speed/per-rate advance constants,
+    // tabled rather than divided out again for every single sample.
+    sfx_rate const &rate = sfx_rate_for(speed, rate_denom);
+    fixed16_t const offset_per_second = rate.per_second;
+    fixed16_t const offset_per_frame = rate.per_frame;
     fixed16_t next_offset = offset + offset_per_frame;
     fixed16_t next_time = time + offset_per_frame;
 
@@ -798,7 +931,7 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
         int const next_note_id = fixed16_to_int(next_offset);
 
         uint8_t key = sfx_data.notes[note_id].getKey();
-        fixed16_t volume = fixed16_div_int(fixed16_from_int(sfx_data.notes[note_id].getVolume()), 7);
+        fixed16_t volume = note_volume_fixed(sfx_data.notes[note_id].getVolume());
         fixed16_t freq = fixed16_mul(key_to_freq_fixed(key), freq_factor);
 
         if (volume > 0)
@@ -870,7 +1003,7 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
         if (next_note_id != note_id)
         {
             cur_sfx.prev_key = sfx_data.notes[note_id].getKey();
-            cur_sfx.prev_vol = fixed16_div_int(fixed16_from_int(sfx_data.notes[note_id].getVolume()), 7);
+            cur_sfx.prev_vol = note_volume_fixed(sfx_data.notes[note_id].getVolume());
         }
     }
 
@@ -1187,9 +1320,9 @@ void Audio::FillAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 
 // Fixed-point mirror of FillAudioBuffer (the RSP-oracle path -- see
 // fixedpoint.h). Driven by _audioStateFixed, which api_sfx/api_music keep in
-// lockstep with _audioState. Not called from any real playback path -- see
-// test/audiotests.cpp for the diff test that checks this against
-// FillAudioBuffer's output.
+// lockstep with _audioState. test/audiotests.cpp diffs its output against
+// FillAudioBuffer's; on N64 it is also the live playback path, called from
+// n64_audio_rsp_fill_buffer.
 void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     if (audioBuffer == nullptr) {
         return;
@@ -1205,7 +1338,23 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         return;
     }
 
+#if defined(__N64__)
+    // Paired A/B of the rate memo: flip it on and off on alternate fills and
+    // time both halves in the same binary. Comparing two separately-compiled
+    // builds turned out to be worthless here -- an *untouched* float engine
+    // moved 13% between two of them, because adding any code shifts function
+    // addresses and this loop is very sensitive to the VR4300's 16K
+    // direct-mapped I-cache. Alternating within one binary holds the layout
+    // fixed and interleaves the two variants over the same material, so the
+    // difference that survives is the memo's and nothing else. The memo is
+    // bit-exact either way (see sfx_rate_for), so this changes timing only,
+    // never output.
+    g_audioRateMemo = (s_audioStageProfile.calls & 1) == 0;
+    uint32_t const fillStart = TICKS_READ();
+#endif
+
     for (size_t i = 0; i < size; ++i){
+        AUDIO_STAGE_SAMPLE(i);
         int32_t sample = 0;
         // Unlike the per-channel `value` below (a normalized [-1,1]-ish
         // fixed16_t), channel_mix sums already-int16-scaled samples from up
@@ -1217,6 +1366,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         bool is_pause = _memory->drawState.soundPauseState == 1;
 
         for (int chan = 0; chan < 4; ++chan) {
+            AUDIO_STAGE_BEGIN();
             int32_t rate_denom = (_memory->hwState.half_rate & (1 << chan)) ? 44100 : 22050;
 
             sfxChannel_fixed& channel_state = _audioStateFixed._sfxChannels[chan];
@@ -1227,9 +1377,9 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             // Advance music using the first channel
             if (chan == 0 && _audioStateFixed._musicChannel.pattern != -1 && !is_pause)
             {
-                fixed16_t const offset_per_second = fixed16_div_int(fixed16_from_int(22050), 183);
-                fixed16_t const offset_per_frame = fixed16_div_int(offset_per_second, rate_denom);
-                _audioStateFixed._musicChannel.offset += offset_per_frame;
+                // Speed 1 is exactly this channel's 22050/183 advance, so the
+                // memo above already covers it -- no divides needed here either.
+                _audioStateFixed._musicChannel.offset += sfx_rate_for(1, rate_denom).per_frame;
                 _audioStateFixed._musicChannel.fade_volume += fixed16_div_int(_audioStateFixed._musicChannel.fade_volume_step, rate_denom);
                 _audioStateFixed._musicChannel.fade_volume = fixed16_clamp(_audioStateFixed._musicChannel.fade_volume, 0, FIXED16_ONE);
 
@@ -1330,7 +1480,9 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                         update_sfx_state_fixed(channel_state.custom_sfx, new_synth, freq_factor, 0, false, true, half_rate, rate_denom);
                         new_synth.volume = fixed16_mul(new_synth.volume, main_sfx_volume);
                     }
+                    AUDIO_STAGE_MARK(state);
                     value = get_synth_sample_fixed(new_synth);
+                    AUDIO_STAGE_MARK(synth);
                 }
             }
 
@@ -1361,7 +1513,9 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             {
                 channel_state.fade_synth.phi = channel_state.fade_synth.phi +
                     fixed16_div_int(channel_state.fade_synth.freq, rate_denom);
+                AUDIO_STAGE_MARK(state);
                 fixed16_t value_fade = get_synth_sample_fixed(channel_state.fade_synth);
+                AUDIO_STAGE_MARK(synth);
 
                 value = fixed16_lerp(value, value_fade, channel_state.fade);
 
@@ -1382,6 +1536,8 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             if (_memory->hwState.lowpass & (1 << (chan + 4))) chan_damp1_value = FIXED16_ONE;
             if (_memory->hwState.lowpass & (1 << chan)) chan_damp2_value = FIXED16_ONE;
 
+            AUDIO_STAGE_MARK(state);
+
             if (chan_reverb1_value > 0)
                 value += fixed16_mul(chan_reverb1_value, fixed16_mul(channel_state.reverb_2[channel_state.reverb_index % 366], fixed16_from_float(0.5f)));
             if (chan_reverb2_value > 0)
@@ -1390,12 +1546,14 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             channel_state.reverb_2[channel_state.reverb_index % 366] = value;
             channel_state.reverb_4[channel_state.reverb_index % 732] = value;
             ++channel_state.reverb_index;
+            AUDIO_STAGE_MARK(reverb);
 
             fixed16_t value_damp1 = shared_filters.damp1.run_fixed(value);
             if (chan_damp1_value > 0) value = fixed16_lerp(value, value_damp1, chan_damp1_value);
 
             fixed16_t value_damp2 = shared_filters.damp2.run_fixed(value);
             if (chan_damp2_value > 0) value = fixed16_lerp(value, value_damp2, chan_damp2_value);
+            AUDIO_STAGE_MARK(filter);
 
             fixed16_t value_clamped = fixed16_clamp(value, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
             int16_t chan_sample = (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), value_clamped));
@@ -1410,6 +1568,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 chan_sample = (chan_sample - (chan_sample < 0 ? 0x1000 : 0)) / 0x1000 * 0x1249;
             }
             channel_mix += chan_sample;
+            AUDIO_STAGE_MARK(state);
         }
 
         sample = std::clamp<int32_t>(channel_mix, -32767, 32767);
@@ -1417,6 +1576,40 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         //buffer is stereo, so just send the mono sample to both channels
         buffer[i] = ((uint32_t)(uint16_t)sample << 16) | ((uint16_t)sample);
     }
+
+#if defined(__N64__)
+    {
+        static uint32_t memoOn = 0, memoOff = 0, pairs = 0;
+        uint32_t const elapsed = TICKS_SINCE(fillStart);
+        if (g_audioRateMemo) memoOn += elapsed; else memoOff += elapsed;
+        if (++pairs >= 256) {
+            debugf("audio rate memo A/B: on=%dus off=%dus per fill (%lu fills each)\n",
+                TIMER_MICROS(memoOn / (pairs / 2)), TIMER_MICROS(memoOff / (pairs / 2)),
+                pairs / 2);
+            memoOn = memoOff = pairs = 0;
+        }
+        // Leave it on outside the measured window, so what actually ships is
+        // the fast path rather than whichever parity the loop stopped at.
+        g_audioRateMemo = true;
+    }
+
+    if (++s_audioStageProfile.calls >= 128) {
+        AudioStageProfile const &p = s_audioStageProfile;
+        // Per channel-sample, since that is the unit of work an RSP kernel
+        // would replace: four channels are rendered for every output sample.
+        uint32_t const units = p.units ? p.units : 1;
+        uint32_t const total = p.state + p.synth + p.reverb + p.filter;
+        debugf("audio stages (cycles/chan-sample): state=%lu synth=%lu reverb=%lu filter=%lu total=%lu\n",
+            p.state / units, p.synth / units, p.reverb / units, p.filter / units, total / units);
+        // Divide the total down first: these are whole-buffer cycle sums, so
+        // multiplying one by 100 overflows 32 bits well before the percentage
+        // is taken.
+        uint32_t const pct = total / 100;
+        debugf("audio stages (%% of fill): state=%lu%% synth=%lu%% reverb=%lu%% filter=%lu%%\n",
+            p.state / pct, p.synth / pct, p.reverb / pct, p.filter / pct);
+        s_audioStageProfile = AudioStageProfile{};
+    }
+#endif
 }
 
 

@@ -22,6 +22,23 @@ namespace {
     constexpr size_t kMaxAudioFrames = 2048;
     alignas(8) uint32_t s_scratchBuffer[kMaxAudioFrames];
 
+    // A/B harness: run the float engine alongside the fixed one and time both.
+    // The fixed path was written as an RSP oracle, not as a speed-up, yet it
+    // is what this platform ships, and nothing had ever checked which of the
+    // two is actually cheaper on a VR4300 -- the fixed one leans on 64-bit
+    // integer divides (~69 cycles each) where the float one has a hardware FPU.
+    //
+    // Answer, measured with music playing: the two are within ~15% of each
+    // other and which one wins depends on the build. Two builds that differed
+    // only in code the float engine never executes reported it at 33.7ms and
+    // then 29.3ms per fill -- this loop is sensitive enough to I-cache layout
+    // that the between-engine difference is smaller than the between-build
+    // noise. So: no reason to switch engines, and no way to justify one from
+    // absolute timings taken across separate builds. Left in place, off, since
+    // re-answering it after a real change costs one flag.
+    constexpr bool kCompareFloatPath = false;
+    alignas(8) uint32_t s_floatScratchBuffer[kMaxAudioFrames];
+
     // Layout must match rsp_synth.S's SynthCmd_TestFixedMul/TESTMUL_BUFFER:
     // 8 lanes, hi half (signed) then lo half (unsigned) of each Q16.16 value.
     struct TestMulBuffer {
@@ -255,7 +272,27 @@ void n64_audio_rsp_init() {
 void n64_audio_rsp_fill_buffer(Audio *audio, void *audioBuffer, size_t offset, size_t size) {
     assertf(size <= kMaxAudioFrames, "n64_audio_rsp_fill_buffer: %zu frames > scratch capacity %zu", size, kMaxAudioFrames);
 
-    audio->FillAudioBufferFixed(s_scratchBuffer, offset, size);
+    if (kCompareFloatPath) {
+        static uint32_t fixedTicks = 0, floatTicks = 0, calls = 0, frames = 0;
+
+        uint32_t t0 = TICKS_READ();
+        audio->FillAudioBufferFixed(s_scratchBuffer, offset, size);
+        fixedTicks += TICKS_SINCE(t0);
+
+        t0 = TICKS_READ();
+        audio->FillAudioBuffer(s_floatScratchBuffer, offset, size);
+        floatTicks += TICKS_SINCE(t0);
+
+        frames += size;
+        if (++calls >= 128) {
+            debugf("audio engine A/B over %lu frames: fixed=%dus float=%dus per fill (%lu frames each)\n",
+                frames, TIMER_MICROS(fixedTicks / calls), TIMER_MICROS(floatTicks / calls),
+                frames / calls);
+            fixedTicks = floatTicks = calls = frames = 0;
+        }
+    } else {
+        audio->FillAudioBufferFixed(s_scratchBuffer, offset, size);
+    }
 
     size_t byteCount = size * sizeof(uint32_t);
     // The RSP ucode DMAs s_scratchBuffer straight out of RDRAM, bypassing the
