@@ -397,3 +397,53 @@ TEST_CASE("Shorthand IF braces logic") {
 
     lua_close(L);
 }
+
+// Regression test for the numeric-for wrap-around guard in lvm.c's OP_FORLOOP.
+//
+// fix32 saturates at 32767.99998, so a loop whose counter steps past the top
+// of the range wraps to -32768 and would otherwise run forever. lvm.c guards
+// against this by checking whether the incremented index moved *backwards*.
+// That check is only meaningful if the overflow it observes is well-defined,
+// which is why fix32's arithmetic is written in the unsigned domain -- on
+// int32_t it was undefined behaviour, and the compiler was free to conclude
+// that i+step > i always and delete the guard. That is exactly what used to
+// happen, and the workaround was to build the whole interpreter at -O0.
+//
+// Both loops are bounded by an explicit break so that a regression fails the
+// assertion instead of hanging the test run.
+TEST_CASE("numeric for loop terminates when the counter wraps") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    SUBCASE("ascending past fix32's maximum") {
+        const char* code =
+        "local n = 0\n"
+        "for i = 32760, 32767 do\n"
+        "  n = n + 1\n"
+        "  if n > 100 then break end\n"
+        "end\n"
+        "return n";
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        if (result == LUA_OK) {
+            CHECK_EQ((int)lua_tonumber(L, -1), 8);
+        }
+    }
+
+    SUBCASE("descending past fix32's minimum") {
+        const char* code =
+        "local n = 0\n"
+        "for i = -32760, -32767, -1 do\n"
+        "  n = n + 1\n"
+        "  if n > 100 then break end\n"
+        "end\n"
+        "return n";
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        if (result == LUA_OK) {
+            CHECK_EQ((int)lua_tonumber(L, -1), 8);
+        }
+    }
+
+    lua_close(L);
+}
