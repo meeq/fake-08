@@ -143,8 +143,7 @@ void Audio::resetAudioState() {
         _audioStateFixed._sfxChannels[i].reverb_index = 0;
 
         // Reset reverb buffers
-        std::memset(_audioStateFixed._sfxChannels[i].reverb_2, 0, sizeof(_audioStateFixed._sfxChannels[i].reverb_2));
-        std::memset(_audioStateFixed._sfxChannels[i].reverb_4, 0, sizeof(_audioStateFixed._sfxChannels[i].reverb_4));
+        std::memset(_audioStateFixed._sfxChannels[i].reverb_ring, 0, sizeof(_audioStateFixed._sfxChannels[i].reverb_ring));
 
         // damp1/damp2 are shared with _audioState._sfxChannels[i] (see
         // Audio.h) and were already reset above.
@@ -1628,13 +1627,20 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
 
             AUDIO_STAGE_MARK(state);
 
-            if (chan_reverb1_value > 0)
-                value += fixed16_mul(chan_reverb1_value, fixed16_mul(channel_state.reverb_2[channel_state.reverb_index % 366], fixed16_from_float(0.5f)));
-            if (chan_reverb2_value > 0)
-                value += fixed16_mul(chan_reverb2_value, fixed16_mul(channel_state.reverb_4[channel_state.reverb_index % 732], fixed16_from_float(0.5f)));
+            // One ring, two taps (see sfxChannel_fixed). The long tap is the
+            // entry about to be overwritten -- 732 samples old -- and the
+            // short tap sits half a lap ahead of it, so it was written 366
+            // samples ago.
+            int const long_tap = channel_state.reverb_index % sfxChannel_fixed::kReverbRingSize;
+            int const short_tap = (channel_state.reverb_index + sfxChannel_fixed::kReverbShortTap)
+                                  % sfxChannel_fixed::kReverbRingSize;
 
-            channel_state.reverb_2[channel_state.reverb_index % 366] = value;
-            channel_state.reverb_4[channel_state.reverb_index % 732] = value;
+            if (chan_reverb1_value > 0)
+                value += fixed16_mul(chan_reverb1_value, fixed16_mul(channel_state.reverb_ring[short_tap], fixed16_from_float(0.5f)));
+            if (chan_reverb2_value > 0)
+                value += fixed16_mul(chan_reverb2_value, fixed16_mul(channel_state.reverb_ring[long_tap], fixed16_from_float(0.5f)));
+
+            channel_state.reverb_ring[long_tap] = value;
             ++channel_state.reverb_index;
             AUDIO_STAGE_MARK(reverb);
 

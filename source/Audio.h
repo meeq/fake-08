@@ -185,9 +185,24 @@ struct sfxChannel_fixed {
     uint8_t last_main_instrument = 0;
     uint8_t last_main_key = 0;
 
+    // One delay line, not two. The float engine keeps a 366-entry and a
+    // 732-entry ring, but both are fed the *same* value on every sample --
+    // they differ only in how far back they read. A single 732-entry ring
+    // serves both: the 732-sample tap is the entry about to be overwritten,
+    // and the 366-sample tap is exactly half a lap ahead of it, since
+    // 366*2 == 732.
+    //
+    // Worth doing for two reasons beyond halving the stores. The fixed
+    // engine's delay lines were 17.6KB across four channels against the
+    // VR4300's 8KB data cache, streaming through all of it every sample and
+    // evicting the much smaller, much hotter filter and channel state in the
+    // process; this brings that to 11.7KB. And it leaves one contiguous
+    // window per channel to DMA rather than two, which is the shape the RSP
+    // port needs.
     int reverb_index = 0;
-    fixed16_t reverb_2[366] = {};
-    fixed16_t reverb_4[732] = {};
+    static constexpr int kReverbRingSize = 732;
+    static constexpr int kReverbShortTap = 366;
+    fixed16_t reverb_ring[kReverbRingSize] = {};
 };
 
 struct audioState_fixed_t {
