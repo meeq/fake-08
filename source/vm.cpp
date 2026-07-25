@@ -31,7 +31,20 @@
   #include <lualib.h>
   #include <lauxlib.h>
   #include <fix32.h>
+  #include <luaprof.h>
 //}
+
+#if defined(LUA_PROFILE)
+// The profiler can only see a bare lua_CFunction pointer at the call site in
+// luaD_precall, so names have to be captured where they're still known.
+// luaL_setfuncs covers the batch-registered libraries; this covers the 76
+// individually-registered PICO-8 API functions below without touching each
+// call, since lua_register is itself just a macro over pushcfunction+setglobal.
+#undef lua_register
+#define lua_register(L,n,f) \
+    (luaprof_name((void *)(lua_CFunction)(f), (n)), \
+     lua_pushcfunction(L, (f)), lua_setglobal(L, (n)))
+#endif
 
 #if defined(__N64__)
 #include <profile.h>
@@ -908,14 +921,32 @@ void Vm::GameLoop() {
         PROFILE_START(kProfileStep);
         #endif
 
+        // Measured in the same COP0 tick domain as the C-call and GC
+        // accumulators inside z8lua, so the three-way split is internally
+        // consistent. profile.h's kProfileStep covers the same region but
+        // isn't readable programmatically, so it stays as the cross-check
+        // rather than the source of the ratios.
+        luaprof_step_begin();
+
         //update buttons needs to be callable from the cart, and also flip
         //it should update call the pico part of scanInput and set the values in memory
         //then we don't need to pass them in here
         //UpdateAndDraw();
         Step();
 
+        luaprof_step_end();
+
         #if defined(__N64__)
         PROFILE_STOP(kProfileStep);
+        #endif
+
+        #if defined(LUA_PROFILE)
+        // Dumped outside the kProfileStep region: debugf goes out over
+        // ISViewer and is far too slow to charge to the thing being measured.
+        // 128 frames ~= 2s at 60fps, matching Audio.cpp's dump cadence -- long
+        // enough that a single GC spike doesn't dominate a report, short
+        // enough to see a cart's phases (title vs gameplay) separately.
+        if (_picoFrameCount % 128 == 0) luaprof_dump();
         #endif
 
         uint8_t* picoFb = GetPicoInteralFb();

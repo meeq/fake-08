@@ -43,6 +43,41 @@ N64_CXXFLAGS += -Wno-error
 N64_CFLAGS += -fwrapv
 N64_CXXFLAGS += -fwrapv
 
+# Lua profiling (libs/z8lua/luaprof.h). Step() is otherwise a single opaque
+# bucket in kProfileStep, which cannot tell a VM problem from a graphics
+# problem. Three levels, each perturbing a different thing -- don't read two
+# of them as one picture:
+#
+#   PROFILE=1  splits Step() into interpreter / C-API / GC and attributes the
+#              C-API share per PICO-8 function. Costs two clock reads and a
+#              hash probe per C call.
+#   PROFILE=2  as 1, plus the per-opcode histogram (an increment in
+#              luaV_execute's hottest path).
+#   PROFILE=3  statistical PC sampling of Step(), which subdivides the `vm`
+#              share by function -- resolve the dump with tools/pcprof.py.
+#              Deliberately does NOT enable the level-1 timers: they cost
+#              enough (~7% of Step on a call-heavy cart) to appear in their
+#              own profile as a top-five entry.
+#
+# NOTE make does not track flag changes, so switching PROFILE levels -- or
+# turning it off -- needs a `make clean` first, or you get a ROM whose object
+# files disagree about whether the profiler exists.
+ifdef PROFILE
+N64_CFLAGS += -DLUA_PROFILE
+N64_CXXFLAGS += -DLUA_PROFILE
+ifeq ($(PROFILE),3)
+N64_CFLAGS += -DLUA_PROFILE_PC
+N64_CXXFLAGS += -DLUA_PROFILE_PC
+else
+N64_CFLAGS += -DLUA_PROFILE_CAPI
+N64_CXXFLAGS += -DLUA_PROFILE_CAPI
+endif
+ifeq ($(PROFILE),2)
+N64_CFLAGS += -DLUA_PROFILE_OPCODES
+N64_CXXFLAGS += -DLUA_PROFILE_OPCODES
+endif
+endif
+
 # `make AUDIO_STRESS=1` forces both dampen stages on, ramping per sample and
 # offset per channel (see FAKE08_AUDIO_STRESS in Audio.cpp). Carts rarely use
 # dampening -- the bundled one never does -- which leaves the RSP biquads a
