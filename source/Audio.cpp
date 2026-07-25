@@ -52,6 +52,12 @@ namespace {
 #define AUDIO_STAGE_BEGIN() \
     uint32_t __stage_prev = 0; \
     if (s_audioStageSampling) { s_audioStageProfile.units++; __stage_prev = TICKS_READ(); }
+// Same, minus the unit count: the fill runs the front and back halves in two
+// passes over each chunk, and a channel-sample is one unit of work however
+// many passes it takes. Counting it in both would halve every average.
+#define AUDIO_STAGE_RESUME() \
+    uint32_t __stage_prev = 0; \
+    if (s_audioStageSampling) { __stage_prev = TICKS_READ(); }
 #define AUDIO_STAGE_MARK(field) do { \
         if (s_audioStageSampling) { \
             uint32_t __stage_now = TICKS_READ(); \
@@ -62,6 +68,7 @@ namespace {
 #else
 #define AUDIO_STAGE_SAMPLE(i) ((void)0)
 #define AUDIO_STAGE_BEGIN() ((void)0)
+#define AUDIO_STAGE_RESUME() ((void)0)
 #define AUDIO_STAGE_MARK(field) ((void)0)
 #endif
 
@@ -1466,15 +1473,47 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     uint32_t const fillStart = TICKS_READ();
 #endif
 
-    for (size_t i = 0; i < size; ++i){
-        AUDIO_STAGE_SAMPLE(i);
-        int32_t sample = 0;
-        // Unlike the per-channel `value` below (a normalized [-1,1]-ish
-        // fixed16_t), channel_mix sums already-int16-scaled samples from up
-        // to 4 channels (~±131000), which overflows fixed16_t's ~±32768
-        // integer range -- so this stays a plain integer accumulator, same
-        // as the float path's channel_mix holding post-scale values.
-        int32_t channel_mix = 0;
+    // The fill runs in chunks: the front half (state machine, oscillator,
+    // reverb) for kAudioChunk samples, then the back half (the two dampen
+    // biquads, the clamp/scale/distort, and the 4-channel mix) for those same
+    // samples. Splitting there is exact rather than approximate: the reverb
+    // ring stores the value *entering* the dampen filters, so nothing
+    // downstream of them feeds back into the state machine, and each half
+    // still walks the samples in the original order. The output is therefore
+    // unchanged -- test/audiotests.cpp still diffs it against FillAudioBuffer.
+    //
+    // The point of the split is that the back half is now a self-contained
+    // block of work with no CPU-side dependencies, which is what lets the N64
+    // hand it to the RSP and run ahead on the next chunk's front half while
+    // the RSP works (see n64_audio_rsp_mix_chunk). kAudioChunk is 32 because
+    // that is the RSP kernel's block size -- SYNTH_MIX_SAMPLES in rsp_synth.S,
+    // one DMEM buffer's worth of 8-lane hi/lo pairs.
+    constexpr size_t kAudioChunk = 32;
+    fixed16_t stage_value[kAudioChunk][4];
+    fixed16_t stage_damp1[kAudioChunk][4];
+    fixed16_t stage_damp2[kAudioChunk][4];
+
+    // Hoisted out of the sample loop: Lua cannot run during a fill, so nothing
+    // can poke the hardware distort register while one is in progress.
+    uint8_t const distort_a = (uint8_t)(_memory->hwState.distort & 0xF);
+    uint8_t const distort_b = (uint8_t)((_memory->hwState.distort >> 4) & 0xF);
+
+#if defined(__N64__)
+    // The dampen pair lives on the float engine's channel objects, which carry
+    // separate float and fixed state (see Audio.h); the RSP path reads and
+    // writes only the fixed half.
+    z8::filter *damp_f1[4], *damp_f2[4];
+    for (int chan = 0; chan < 4; ++chan) {
+        damp_f1[chan] = &_audioState._sfxChannels[chan].damp1;
+        damp_f2[chan] = &_audioState._sfxChannels[chan].damp2;
+    }
+#endif
+
+    for (size_t base = 0; base < size; base += kAudioChunk){
+    size_t const chunk_len = std::min(kAudioChunk, size - base);
+
+    for (size_t k = 0; k < chunk_len; ++k){
+        AUDIO_STAGE_SAMPLE(base + k);
 
         bool is_pause = _memory->drawState.soundPauseState == 1;
 
@@ -1483,9 +1522,6 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             int32_t rate_denom = (_memory->hwState.half_rate & (1 << chan)) ? 44100 : 22050;
 
             sfxChannel_fixed& channel_state = _audioStateFixed._sfxChannels[chan];
-            // damp1/damp2 are shared with the float engine's filter objects
-            // (see Audio.h) -- they carry separate float/fixed running state.
-            sfxChannel& shared_filters = _audioState._sfxChannels[chan];
 
             // Advance music using the first channel
             if (chan == 0 && _audioStateFixed._musicChannel.pattern != -1 && !is_pause)
@@ -1643,6 +1679,29 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 channel_state.fade -= fixed16_div_int(fixed16_from_int(130), rate_denom);
             }
 
+#if defined(FAKE08_AUDIO_STRESS)
+            // Debug workload, off unless -DFAKE08_AUDIO_STRESS is set.
+            //
+            // The bundled cart never turns dampening on, which means damp is 0
+            // on every channel, which means the two biquads -- though they run
+            // and carry state -- are a transparent passthrough:
+            // lerp(in, filtered, 0) is in. Verifying the RSP path against the
+            // CPU on that material says nothing at all about the filters, and
+            // it hid exactly that: deliberately corrupting the filter state
+            // produced zero mismatches over 10752 chunks, because no filter
+            // output ever reached the mix.
+            //
+            // This forces both stages on, ramping per sample and offset per
+            // channel, so the filters are load-bearing, every lane is
+            // distinct, and the per-sample dampen path the fallback used to
+            // exist for is the common case rather than a rarity.
+            {
+                fixed16_t const ramp = (fixed16_t)((base + k) & 0x3F) * (FIXED16_ONE / 64);
+                chan_damp1_value = FIXED16_ONE - ramp;
+                chan_damp2_value = (fixed16_t)(ramp / 2) + (fixed16_t)(chan * (FIXED16_ONE / 8));
+            }
+#endif
+
             // hw can force fx passes
             if (_memory->hwState.reverb & (1 << (chan + 4))) chan_reverb1_value = FIXED16_ONE;
             if (_memory->hwState.reverb & (1 << chan)) chan_reverb2_value = FIXED16_ONE;
@@ -1668,13 +1727,39 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             ++channel_state.reverb_index;
             AUDIO_STAGE_MARK(reverb);
 
+            // End of the front half. Everything past this point is a pure
+            // sink -- see the chunking comment above -- so it is staged and
+            // run in a second pass over the chunk.
+            stage_value[k][chan] = value;
+            stage_damp1[k][chan] = chan_damp1_value;
+            stage_damp2[k][chan] = chan_damp2_value;
+        }
+    }
+
+    // --- back half: dampen -> clamp/scale -> distort -> mix ---------------
 #if defined(__N64__)
-            // Shadow-capture the value entering the dampen filters, so the RSP
-            // chain can be checked against the live engine on real cart audio
-            // rather than only on synthetic blocks. Purely observational.
-            n64_audio_rsp_shadow_sample(chan, i, value, chan_damp1_value, chan_damp2_value,
-                                        &shared_filters.damp1, &shared_filters.damp2);
-#endif
+    // Entirely on the RSP, with no fallback -- it covers every case the CPU
+    // loop below does. That loop stays as the portable implementation (and as
+    // the reference the host suite diffs against), it just never runs here.
+    n64_audio_rsp_mix_chunk(stage_value, stage_damp1, stage_damp2,
+                            chunk_len, distort_a, distort_b,
+                            &buffer[base], damp_f1, damp_f2);
+#else
+    for (size_t k = 0; k < chunk_len; ++k){
+        AUDIO_STAGE_SAMPLE(base + k);
+        // Unlike the per-channel `value` below (a normalized [-1,1]-ish
+        // fixed16_t), channel_mix sums already-int16-scaled samples from up
+        // to 4 channels (~±131000), which overflows fixed16_t's ~±32768
+        // integer range -- so this stays a plain integer accumulator, same
+        // as the float path's channel_mix holding post-scale values.
+        int32_t channel_mix = 0;
+
+        for (int chan = 0; chan < 4; ++chan) {
+            AUDIO_STAGE_RESUME();
+            sfxChannel& shared_filters = _audioState._sfxChannels[chan];
+            fixed16_t value = stage_value[k][chan];
+            fixed16_t const chan_damp1_value = stage_damp1[k][chan];
+            fixed16_t const chan_damp2_value = stage_damp2[k][chan];
 
             fixed16_t value_damp1 = shared_filters.damp1.run_fixed(value);
             if (chan_damp1_value > 0) value = fixed16_lerp(value, value_damp1, chan_damp1_value);
@@ -1701,7 +1786,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             // The old formula would have produced multiples of 4681, which
             // appear nowhere in the recordings -- nor does the constant 0x1249
             // appear anywhere in the PICO-8 binary.
-            if (_memory->hwState.distort & (1 << chan))
+            if (distort_a & (1 << chan))
             {
                 // Sign-magnitude: masks the magnitude, so the result can never
                 // grow. A plain AND would round away from zero for negatives
@@ -1712,7 +1797,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 mag &= 0xf000;
                 chan_sample = (int16_t)(chan_sample < 0 ? -mag : mag);
             }
-            else if (_memory->hwState.distort & (1 << (chan + 4)))
+            else if (distort_b & (1 << chan))
             {
                 // Plain AND, deliberately not sign-aware -- that asymmetry is
                 // the difference between the two variants.
@@ -1722,14 +1807,37 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             AUDIO_STAGE_MARK(state);
         }
 
-        sample = std::clamp<int32_t>(channel_mix, -32767, 32767);
+        int32_t const sample = std::clamp<int32_t>(channel_mix, -32767, 32767);
 
         //buffer is stereo, so just send the mono sample to both channels
-        buffer[i] = ((uint32_t)(uint16_t)sample << 16) | ((uint16_t)sample);
+        buffer[base + k] = ((uint32_t)(uint16_t)sample << 16) | ((uint16_t)sample);
     }
+#endif
+
+    } // chunk
 
 #if defined(__N64__)
-    n64_audio_rsp_shadow_verify(buffer, size);
+    // Wait for any chunks still in flight and write the RSP-side filter state
+    // back, so the next fill (and the float engine, which shares these filter
+    // objects) sees it.
+    n64_audio_rsp_fill_end(damp_f1, damp_f2);
+
+    {
+        // Whole-fill wall time, which is the number the RSP switchover is
+        // actually trying to move. The AUDIO_STAGE breakdown above cannot
+        // answer that on its own: it samples 1-in-64 samples and only covers
+        // the instrumented regions, so it misses staging the chunks, the cache
+        // writebacks and the rspq dispatch -- all of which the switchover
+        // added. Reporting only the stage totals would have claimed a much
+        // larger win than the clock shows.
+        static uint32_t fillTicks = 0, fillCount = 0;
+        fillTicks += TICKS_SINCE(fillStart);
+        if (++fillCount >= 256) {
+            debugf("audio fill: %dus per fill (%lu frames each)\n",
+                TIMER_MICROS(fillTicks / fillCount), (unsigned long)size);
+            fillTicks = fillCount = 0;
+        }
+    }
 
     {
         static uint32_t memoOn = 0, memoOff = 0, pairs = 0;

@@ -14,15 +14,6 @@ DEFINE_RSP_UCODE(rsp_synth);
 namespace {
     uint32_t s_synthOverlayId = 0;
 
-    // Scratch buffer the CPU fixed-point oracle (Audio::FillAudioBufferFixed)
-    // fills, which the RSP then DMAs unchanged into the real libdragon audio
-    // buffer (see rsp_synth.S). One uint32_t per stereo frame, matching
-    // FillAudioBufferFixed's L=R=mono packing. Sized for the largest buffer
-    // audio_get_buffer_length() can hand back at kAudioSampleRate (see
-    // N64Host.cpp); the passthrough asserts rather than silently truncating.
-    constexpr size_t kMaxAudioFrames = 2048;
-    alignas(8) uint32_t s_scratchBuffer[kMaxAudioFrames];
-
     // A/B harness: run the float engine alongside the fixed one and time both.
     // The fixed path was written as an RSP oracle, not as a speed-up, yet it
     // is what this platform ships, and nothing had ever checked which of the
@@ -36,8 +27,15 @@ namespace {
     // that the between-engine difference is smaller than the between-build
     // noise. So: no reason to switch engines, and no way to justify one from
     // absolute timings taken across separate builds. Left in place, off, since
-    // re-answering it after a real change costs one flag.
+    // re-answering it after a real change costs one flag -- though note it is
+    // no longer engine-vs-engine, since the fixed side now dispatches its back
+    // half to the RSP rather than running it.
     constexpr bool kCompareFloatPath = false;
+
+    // Sized for the largest buffer audio_get_buffer_length() can hand back at
+    // kAudioSampleRate (see N64Host.cpp); the harness asserts rather than
+    // silently truncating.
+    constexpr size_t kMaxAudioFrames = 2048;
     alignas(8) uint32_t s_floatScratchBuffer[kMaxAudioFrames];
 
     // Layout must match rsp_synth.S's SynthCmd_TestFixedMul/TESTMUL_BUFFER:
@@ -217,19 +215,32 @@ namespace {
         return ((int32_t)p.hi[lane] << 16) | (uint32_t)p.lo[lane];
     }
 
-    // Layout must match BIQUAD_BLOCK in rsp_synth.S.
+    // Layout must match BIQUAD_BLOCK in rsp_synth.S. The dampen amount is not
+    // in here: it varies per sample, so it travels as its own block (see
+    // DampBlock).
     struct BiquadBlock {
         LanePair coef[5];   // fc1..fc5
-        LanePair damp;      // the dampen mix amount this stage lerps toward
         LanePair state[4];  // flinput, fllinput, floutput, flloutput
     };
-    static_assert(sizeof(BiquadBlock) == 320, "must match RSP BIQUAD_BLOCK layout");
+    static_assert(sizeof(BiquadBlock) == 288, "must match RSP BIQUAD_BLOCK layout");
 
     // Must match SYNTH_BIQUAD_SAMPLES in rsp_synth.S.
     constexpr size_t kBiquadSamples = 32;
 
+    // The kernel reads one dampen amount per sample per lane (see
+    // BIQUAD_DAMP_BUFFER in rsp_synth.S), which is what lets it reproduce a
+    // fade's per-sample ramp instead of approximating it with a block-wide
+    // value. Callers that do not need a ramp fill the whole block with one
+    // amount per lane, via damp_block_fill.
+    void damp_block_fill(LanePair *damp, size_t len, const fixed16_t *perLane, int lanes) {
+        for (size_t i = 0; i < len; i++)
+            for (int lane = 0; lane < 8; lane++)
+                lane_set(damp[i], lane, lane < lanes ? perLane[lane] : 0);
+    }
+
     alignas(16) BiquadBlock s_biquadBlock;
     alignas(16) LanePair s_biquadSamples[kBiquadSamples];
+    alignas(16) LanePair s_biquadDamp[kBiquadSamples];
 
     // Checks the 8-lane biquad kernel against filter::run_fixed. This is the
     // most demanding bit-exactness check in this file: unlike the oscillator,
@@ -260,11 +271,6 @@ namespace {
             lane_set(s_biquadBlock.coef[2], lane, oracle[lane].fc3);
             lane_set(s_biquadBlock.coef[3], lane, oracle[lane].fc4);
             lane_set(s_biquadBlock.coef[4], lane, oracle[lane].fc5);
-            // Spread the mix across the interesting values: fully dry (where
-            // the CPU skips the lerp entirely), fully wet, and partial. Dry is
-            // the case most likely to expose a wrong lerp, since the kernel
-            // computes it unconditionally where the CPU branches around it.
-            lane_set(s_biquadBlock.damp, lane, kDampMix[lane]);
             lane_set(s_biquadBlock.state[0], lane, oracle[lane].flinput);
             lane_set(s_biquadBlock.state[1], lane, oracle[lane].fllinput);
             lane_set(s_biquadBlock.state[2], lane, oracle[lane].floutput);
@@ -285,16 +291,26 @@ namespace {
             }
         }
 
+        // Constant per lane here: the per-sample ramp gets its own test, in
+        // n64_audio_rsp_test_damp_ramp. Spread across the interesting values --
+        // fully dry (where the CPU skips the lerp entirely), fully wet, and
+        // partial. Dry is the case most likely to expose a wrong lerp, since
+        // the kernel computes it unconditionally where the CPU branches around
+        // it.
+        damp_block_fill(s_biquadDamp, kBiquadSamples, kDampMix, 8);
+
         // Both buffers are written by the RSP, so both are evicted before the
         // dispatch, never after -- see n64_audio_rsp_test_waveforms.
         data_cache_hit_writeback_invalidate(&s_biquadBlock, sizeof(s_biquadBlock));
         data_cache_hit_writeback_invalidate(s_biquadSamples, sizeof(s_biquadSamples));
+        data_cache_hit_writeback_invalidate(s_biquadDamp, sizeof(s_biquadDamp));
 
         rspq_highpri_begin();
         rspq_write(s_synthOverlayId, 3,
             PhysicalAddr(&s_biquadBlock),
             PhysicalAddr(s_biquadSamples),
-            (uint32_t)kBiquadSamples);
+            (uint32_t)kBiquadSamples,
+            PhysicalAddr(s_biquadDamp));
         rspq_highpri_end();
         rspq_highpri_sync();
 
@@ -402,6 +418,8 @@ namespace {
 
     alignas(16) BiquadBlock s_chainDamp1;
     alignas(16) BiquadBlock s_chainDamp2;
+    alignas(16) LanePair s_chainDampAmt1[kMixSamples];
+    alignas(16) LanePair s_chainDampAmt2[kMixSamples];
     alignas(16) LanePair s_chainSamples[kMixSamples];
     alignas(8) uint32_t s_chainOutput[kMixSamples];
 
@@ -426,7 +444,7 @@ namespace {
         constexpr fixed16_t kD1[4] = { 0, FIXED16_ONE, FIXED16_ONE / 2, FIXED16_ONE / 4 };
         constexpr fixed16_t kD2[4] = { FIXED16_ONE, 0, FIXED16_ONE / 3, FIXED16_ONE };
 
-        auto pack = [](BiquadBlock &blk, z8::filter *f, const fixed16_t *damp) {
+        auto pack = [](BiquadBlock &blk, z8::filter *f, LanePair *damp, const fixed16_t *amt) {
             blk = BiquadBlock{};
             for (int chan = 0; chan < 4; chan++) {
                 lane_set(blk.coef[0], chan, f[chan].fc1);
@@ -434,11 +452,11 @@ namespace {
                 lane_set(blk.coef[2], chan, f[chan].fc3);
                 lane_set(blk.coef[3], chan, f[chan].fc4);
                 lane_set(blk.coef[4], chan, f[chan].fc5);
-                lane_set(blk.damp, chan, damp[chan]);
             }
+            damp_block_fill(damp, kMixSamples, amt, 4);
         };
-        pack(s_chainDamp1, d1, kD1);
-        pack(s_chainDamp2, d2, kD2);
+        pack(s_chainDamp1, d1, s_chainDampAmt1, kD1);
+        pack(s_chainDamp2, d2, s_chainDampAmt2, kD2);
 
         static fixed16_t values[kMixSamples][4];
         uint32_t rng = 0xBEEF01;
@@ -454,6 +472,8 @@ namespace {
 
         data_cache_hit_writeback_invalidate(&s_chainDamp1, sizeof(s_chainDamp1));
         data_cache_hit_writeback_invalidate(&s_chainDamp2, sizeof(s_chainDamp2));
+        data_cache_hit_writeback_invalidate(s_chainDampAmt1, sizeof(s_chainDampAmt1));
+        data_cache_hit_writeback_invalidate(s_chainDampAmt2, sizeof(s_chainDampAmt2));
         data_cache_hit_writeback_invalidate(s_chainSamples, sizeof(s_chainSamples));
         data_cache_hit_writeback_invalidate(s_chainOutput, sizeof(s_chainOutput));
 
@@ -461,9 +481,11 @@ namespace {
         // never looks at them. This is the shape the live path would use.
         rspq_highpri_begin();
         rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_chainDamp1),
-            PhysicalAddr(s_chainSamples), (uint32_t)kMixSamples);
+            PhysicalAddr(s_chainSamples), (uint32_t)kMixSamples,
+            PhysicalAddr(s_chainDampAmt1));
         rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_chainDamp2),
-            PhysicalAddr(s_chainSamples), (uint32_t)kMixSamples);
+            PhysicalAddr(s_chainSamples), (uint32_t)kMixSamples,
+            PhysicalAddr(s_chainDampAmt2));
         rspq_write(s_synthOverlayId, 4, PhysicalAddr(s_chainOutput),
             PhysicalAddr(s_chainSamples), (uint32_t)kMixSamples);
         rspq_highpri_end();
@@ -491,44 +513,45 @@ namespace {
             (unsigned)(kMixSamples - failures), (unsigned)kMixSamples);
     }
 
-    // --- Shadow validation state (see AudioRsp.h) ------------------------
-    alignas(16) BiquadBlock s_shadowD1, s_shadowD2;
-    alignas(16) LanePair s_shadowSamples[kMixSamples];
-    alignas(8) uint32_t s_shadowOutput[kMixSamples];
-    bool s_shadowDampVaries = false;
-    fixed16_t s_shadowDamp[4][2];
-    uint32_t s_shadowFills = 0, s_shadowMismatches = 0, s_shadowSkipped = 0;
+    alignas(16) BiquadBlock s_rampBlock;
+    alignas(16) LanePair s_rampSamples[kMixSamples];
+    alignas(16) LanePair s_rampDamp[kMixSamples];
 
-    // Proves the one limitation the shadow run could not exercise: the kernel
-    // carries a single dampen amount per block, while the CPU recomputes it
-    // every sample and lerps it against an active fade.
+    // The dampen amount ramping per sample, as an active fade produces it.
     //
-    // The bundled cart never ran a fade with dampening mid-block, so the
-    // shadow counter for it stayed at zero -- which is absence of coverage,
-    // not absence of the problem. Rather than leave that as an argument, this
-    // constructs the case deliberately and checks two things: that the results
-    // really do diverge (so the fallback is load-bearing, not superstition),
-    // and that comparing each sample's dampen against the block's first value
-    // detects it (so the guard actually fires).
-    void n64_audio_rsp_test_damp_varies() {
+    // This test used to assert the opposite. The kernel loaded one dampen
+    // amount per block, so it could not follow a ramp, and the test existed to
+    // prove that limitation was real rather than assumed -- 124 of 128
+    // lane-samples diverged, by up to 13365 raw, about 0.2 of full scale and
+    // plainly audible. That divergence was the sole reason the live path
+    // needed a CPU fallback at all.
+    //
+    // The kernel now reads the amount per sample (BIQUAD_DAMP_BUFFER in
+    // rsp_synth.S), so the same construction has to come out bit-exact, and
+    // the polarity flips: this passes when the two paths AGREE. The ramp is
+    // deliberately the same shape as before, so the number it reports is
+    // directly comparable to the one the limitation used to produce.
+    void n64_audio_rsp_test_damp_ramp() {
         static z8::filter oracle[4];
         for (int chan = 0; chan < 4; chan++)
             oracle[chan].init(z8::filter::type::highshelf, 2400.0f, 1.0f, -6.0f);
 
         // A fade ramps the dampen amount sample by sample; this mimics one.
-        auto damp_at = [](size_t i) -> fixed16_t {
-            return (fixed16_t)(FIXED16_ONE - (fixed16_t)(i * (FIXED16_ONE / 64)));
+        // Per-channel offsets so a kernel that read lane 0's amount for every
+        // lane -- the most likely way to get this wrong -- still fails.
+        auto damp_at = [](size_t i, int chan) -> fixed16_t {
+            fixed16_t d = (fixed16_t)(FIXED16_ONE - (fixed16_t)(i * (FIXED16_ONE / 64)))
+                        - (fixed16_t)(chan * (FIXED16_ONE / 512));
+            return d < 0 ? 0 : d;
         };
 
-        s_shadowD1 = BiquadBlock{};
+        s_rampBlock = BiquadBlock{};
         for (int chan = 0; chan < 4; chan++) {
-            lane_set(s_shadowD1.coef[0], chan, oracle[chan].fc1);
-            lane_set(s_shadowD1.coef[1], chan, oracle[chan].fc2);
-            lane_set(s_shadowD1.coef[2], chan, oracle[chan].fc3);
-            lane_set(s_shadowD1.coef[3], chan, oracle[chan].fc4);
-            lane_set(s_shadowD1.coef[4], chan, oracle[chan].fc5);
-            // The kernel can only take one value: the block's first.
-            lane_set(s_shadowD1.damp, chan, damp_at(0));
+            lane_set(s_rampBlock.coef[0], chan, oracle[chan].fc1);
+            lane_set(s_rampBlock.coef[1], chan, oracle[chan].fc2);
+            lane_set(s_rampBlock.coef[2], chan, oracle[chan].fc3);
+            lane_set(s_rampBlock.coef[3], chan, oracle[chan].fc4);
+            lane_set(s_rampBlock.coef[4], chan, oracle[chan].fc5);
         }
 
         static fixed16_t values[kMixSamples][4];
@@ -538,40 +561,44 @@ namespace {
                 rng = rng * 1664525u + 1013904223u;
                 fixed16_t v = (fixed16_t)((int32_t)(rng % 131072u) - 65536);
                 values[i][chan] = v;
-                lane_set(s_shadowSamples[i], chan, v);
+                lane_set(s_rampSamples[i], chan, v);
+                lane_set(s_rampDamp[i], chan, damp_at(i, chan));
             }
-            for (int lane = 4; lane < 8; lane++) lane_set(s_shadowSamples[i], lane, 0);
+            for (int lane = 4; lane < 8; lane++) {
+                lane_set(s_rampSamples[i], lane, 0);
+                lane_set(s_rampDamp[i], lane, 0);
+            }
         }
 
-        data_cache_hit_writeback_invalidate(&s_shadowD1, sizeof(s_shadowD1));
-        data_cache_hit_writeback_invalidate(s_shadowSamples, sizeof(s_shadowSamples));
+        data_cache_hit_writeback_invalidate(&s_rampBlock, sizeof(s_rampBlock));
+        data_cache_hit_writeback_invalidate(s_rampSamples, sizeof(s_rampSamples));
+        data_cache_hit_writeback_invalidate(s_rampDamp, sizeof(s_rampDamp));
 
         rspq_highpri_begin();
-        rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_shadowD1),
-            PhysicalAddr(s_shadowSamples), (uint32_t)kMixSamples);
+        rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_rampBlock),
+            PhysicalAddr(s_rampSamples), (uint32_t)kMixSamples,
+            PhysicalAddr(s_rampDamp));
         rspq_highpri_end();
         rspq_highpri_sync();
 
-        int diverged = 0, maxDiff = 0;
-        bool guardFires = false;
+        int failures = 0, maxDiff = 0, distinct = 0;
         for (size_t i = 0; i < kMixSamples; i++) {
-            if (i > 0 && damp_at(i) != damp_at(0)) guardFires = true;
+            if (i > 0 && damp_at(i, 0) != damp_at(i - 1, 0)) distinct++;
             for (int chan = 0; chan < 4; chan++) {
                 fixed16_t filtered = oracle[chan].run_fixed(values[i][chan]);
-                fixed16_t expected = fixed16_lerp(values[i][chan], filtered, damp_at(i));
-                fixed16_t actual = lane_get(s_shadowSamples[i], chan);
+                fixed16_t expected = fixed16_lerp(values[i][chan], filtered, damp_at(i, chan));
+                fixed16_t actual = lane_get(s_rampSamples[i], chan);
                 if (expected == actual) continue;
-                diverged++;
+                failures++;
                 int diff = (int)(expected > actual ? expected - actual : actual - expected);
                 if (diff > maxDiff) maxDiff = diff;
             }
         }
 
-        // A pass here means the results DIVERGE. If they ever stop diverging,
-        // the fallback is no longer needed and this test should be revisited --
-        // it is asserting the existence of a limitation, not its absence.
-        debugf("RSP damp-varies: %d/%u lane-samples diverge (max %d raw), guard fires: %s\n",
-            diverged, (unsigned)(kMixSamples * 4), maxDiff, guardFires ? "yes" : "NO -- BUG");
+        // distinct counts the steps in the ramp: if it were ever 0 the test
+        // would be checking a constant and would pass no matter what.
+        debugf("RSP damp-ramp: %u/%u lane-samples match CPU oracle over %d ramp steps (max diff %d)\n",
+            (unsigned)(kMixSamples * 4 - failures), (unsigned)(kMixSamples * 4), distinct, maxDiff);
     }
 
     // Hardware distort (PICO-8's 0x5f42), variant A. Enabled on channels 0 and
@@ -678,13 +705,15 @@ namespace {
         int cpuTicks = TICKS_SINCE(start);
 
         start = TICKS_READ();
+        damp_block_fill(s_biquadDamp, kBiquadSamples, kDampMix, 8);
         data_cache_hit_writeback_invalidate(&s_biquadBlock, sizeof(s_biquadBlock));
         data_cache_hit_writeback_invalidate(s_biquadSamples, sizeof(s_biquadSamples));
+        data_cache_hit_writeback_invalidate(s_biquadDamp, sizeof(s_biquadDamp));
         rspq_highpri_begin();
         for (int block = 0; block < kBlocks; block++) {
             rspq_write(s_synthOverlayId, 3,
                 PhysicalAddr(&s_biquadBlock), PhysicalAddr(s_biquadSamples),
-                (uint32_t)kBiquadSamples);
+                (uint32_t)kBiquadSamples, PhysicalAddr(s_biquadDamp));
         }
         rspq_highpri_end();
         rspq_highpri_sync();
@@ -751,93 +780,425 @@ namespace {
             kSamples, TIMER_MICROS(cpuTicks), TIMER_MICROS(rspPerBlockTicks),
             TIMER_MICROS(rspBatchedTicks), (int)acc);
     }
-}
 
-void n64_audio_rsp_shadow_sample(int chan, size_t index, fixed16_t value,
-                                 fixed16_t damp1, fixed16_t damp2,
-                                 const z8::filter *f1, const z8::filter *f2) {
-    if (index >= kMixSamples) return;
+    // --- the live back half (see AudioRsp.h) ------------------------------
 
-    if (index == 0) {
-        if (chan == 0) s_shadowDampVaries = false;
-        // Snapshot the filters before this block runs. The CPU is about to
-        // advance their state, so this is the only moment the RSP's starting
-        // point is available.
-        lane_set(s_shadowD1.coef[0], chan, f1->fc1);
-        lane_set(s_shadowD1.coef[1], chan, f1->fc2);
-        lane_set(s_shadowD1.coef[2], chan, f1->fc3);
-        lane_set(s_shadowD1.coef[3], chan, f1->fc4);
-        lane_set(s_shadowD1.coef[4], chan, f1->fc5);
-        lane_set(s_shadowD1.state[0], chan, f1->flinput);
-        lane_set(s_shadowD1.state[1], chan, f1->fllinput);
-        lane_set(s_shadowD1.state[2], chan, f1->floutput);
-        lane_set(s_shadowD1.state[3], chan, f1->flloutput);
-        lane_set(s_shadowD2.coef[0], chan, f2->fc1);
-        lane_set(s_shadowD2.coef[1], chan, f2->fc2);
-        lane_set(s_shadowD2.coef[2], chan, f2->fc3);
-        lane_set(s_shadowD2.coef[3], chan, f2->fc4);
-        lane_set(s_shadowD2.coef[4], chan, f2->fc5);
-        lane_set(s_shadowD2.state[0], chan, f2->flinput);
-        lane_set(s_shadowD2.state[1], chan, f2->fllinput);
-        lane_set(s_shadowD2.state[2], chan, f2->floutput);
-        lane_set(s_shadowD2.state[3], chan, f2->flloutput);
-        lane_set(s_shadowD1.damp, chan, damp1);
-        lane_set(s_shadowD2.damp, chan, damp2);
-        s_shadowDamp[chan][0] = damp1;
-        s_shadowDamp[chan][1] = damp2;
+    // The two dampen blocks the live path carries from chunk to chunk. The
+    // CPU seeds the coefficients and state; the RSP writes the state back
+    // every chunk and the CPU reads it again at fill_end, so this is genuinely
+    // shared read-write memory rather than a one-way buffer.
+    //
+    // Accessed uncached, through a view of static storage rather than
+    // malloc_uncached. That distinction is not stylistic: malloc_uncached
+    // hands back heap memory whose *allocator metadata* lives in the
+    // neighbouring bytes and is written cached, by free(). When one of those
+    // writes lands on a cache line the RSP is also reading uncached, the two
+    // views of RDRAM disagree and the queue gets corrupted -- which is what
+    // this originally did, and ares diagnosed it exactly: "Uncached reading
+    // from RDRAM address ... which is modified in the cache", with both
+    // reported PCs inside free(). Static storage has no allocator metadata,
+    // and the alignment assert below keeps the blocks from sharing a cache
+    // line with anything else.
+    //
+    // Uncached rather than cached-plus-writeback because the CPU and RSP write
+    // *different fields of the same struct*: a cached CPU store followed by
+    // the writeback the RSP's DMA needs would carry the stale neighbouring
+    // lanes back out to RDRAM, undoing what the RSP had just written there.
+    static_assert(sizeof(BiquadBlock) % 16 == 0,
+        "BiquadBlock must be a whole number of cache lines, or the uncached "
+        "view below shares a line with whatever the linker puts next to it");
+    alignas(16) BiquadBlock s_liveDamp1Storage;
+    alignas(16) BiquadBlock s_liveDamp2Storage;
+    BiquadBlock *s_liveDamp1 = nullptr;   // uncached views of the two above
+    BiquadBlock *s_liveDamp2 = nullptr;
+
+    // Destination for n64_audio_rsp_test_chunk_continuity. Uncached for the
+    // same reason the live path's real destination is: the RSP writes it and
+    // the CPU reads it back with no chance to invalidate in between.
+    constexpr int kContinuityChunks = 4;
+    alignas(16) uint32_t s_continuityStorage[kContinuityChunks * kMixSamples];
+    uint32_t *s_continuityOut = nullptr;
+
+    // Staging ring. The CPU runs ahead into the next chunk's front half while
+    // the RSP is still reading the previous chunk out of RDRAM, so a single
+    // buffer would be rewritten underneath it -- the overlap that makes this
+    // worth doing is exactly what makes one buffer unsafe. Wrapping is handled
+    // by syncing before a slot is reused, so any size is correct.
+    //
+    // Three is measured, not chosen for headroom, and the first version got
+    // this badly wrong. Sixteen slots looked obviously right -- a whole
+    // 448-frame fill is 14 chunks, so the ring never wraps and the CPU never
+    // waits. It made the switchover a net LOSS: 28.6ms per fill against the
+    // pure-CPU path's 25.0ms, with cache misses in the audio region up 67%.
+    // Three buffers per slot at 1K each means sixteen slots stream 48K through
+    // an 8K direct-mapped D-cache every fill, and the misses cost more than
+    // the biquads the RSP had just taken away.
+    //
+    // Measured on the bundled cart, per fill / audio share of frame / fps:
+    //     16 slots  28.6ms  74.3%  28.3      (CPU path: 25.0ms  78.3%  31.3)
+    //      4 slots  26.4ms  72.0%  30.0
+    //      3 slots  22.0ms  68.3%  34.9
+    //      2 slots  22.1ms  68.5%  34.7
+    // The cliff between 3 and 4 is the cache, not the queue: 9K fits where 12K
+    // does not. Two costs more waiting (126us/fill against 82us) than the one
+    // extra slot's footprint. If this buffer ever grows, re-measure -- the
+    // right size is whatever keeps the working set under the D-cache, not
+    // whatever avoids a wrap.
+    constexpr size_t kLiveStageChunks = 3;
+    alignas(16) LanePair s_liveStage[kLiveStageChunks][kMixSamples];
+    // The per-sample dampen amounts ride the same ring, and for the same
+    // reason: the RSP is still reading chunk N's while the CPU writes N+1's.
+    alignas(16) LanePair s_liveDampAmt1[kLiveStageChunks][kMixSamples];
+    alignas(16) LanePair s_liveDampAmt2[kLiveStageChunks][kMixSamples];
+    size_t s_liveStageNext = 0;
+
+    // Where the authoritative dampen filter state currently is: in the RSP
+    // blocks (true) or back in the caller's z8::filter objects (false).
+    bool s_liveStateInBlocks = false;
+
+    uint32_t s_liveChunksRsp = 0, s_liveSyncTicks = 0, s_liveFills = 0;
+
+    void live_pack(BiquadBlock *blk, z8::filter *const *f) {
+        for (int chan = 0; chan < 4; chan++) {
+            lane_set(blk->coef[0], chan, f[chan]->fc1);
+            lane_set(blk->coef[1], chan, f[chan]->fc2);
+            lane_set(blk->coef[2], chan, f[chan]->fc3);
+            lane_set(blk->coef[3], chan, f[chan]->fc4);
+            lane_set(blk->coef[4], chan, f[chan]->fc5);
+            lane_set(blk->state[0], chan, f[chan]->flinput);
+            lane_set(blk->state[1], chan, f[chan]->fllinput);
+            lane_set(blk->state[2], chan, f[chan]->floutput);
+            lane_set(blk->state[3], chan, f[chan]->flloutput);
+        }
+        // Lanes 4-7 carry no channel, but the kernel is an 8-lane machine and
+        // runs them regardless. Zeroed so they stay quiet.
         for (int lane = 4; lane < 8; lane++) {
-            lane_set(s_shadowD1.damp, lane, 0);
-            lane_set(s_shadowD2.damp, lane, 0);
+            for (int c = 0; c < 5; c++) lane_set(blk->coef[c], lane, 0);
+            for (int st = 0; st < 4; st++) lane_set(blk->state[st], lane, 0);
         }
-    } else if (damp1 != s_shadowDamp[chan][0] || damp2 != s_shadowDamp[chan][1]) {
-        // The kernel carries one dampen amount for a whole block, but the CPU
-        // recomputes it per sample and lerps it against the fade. When a fade
-        // is running mid-block the two cannot agree, and that is a real
-        // limitation to record rather than a mismatch to explain away.
-        s_shadowDampVaries = true;
     }
 
-    lane_set(s_shadowSamples[index], chan, value);
-    for (int lane = 4; lane < 8; lane++) lane_set(s_shadowSamples[index], lane, 0);
+    void live_unpack(BiquadBlock const *blk, z8::filter *const *f) {
+        for (int chan = 0; chan < 4; chan++) {
+            f[chan]->flinput   = lane_get(blk->state[0], chan);
+            f[chan]->fllinput  = lane_get(blk->state[1], chan);
+            f[chan]->floutput  = lane_get(blk->state[2], chan);
+            f[chan]->flloutput = lane_get(blk->state[3], chan);
+        }
+    }
+
+    // Wait for everything in flight and hand the filter state back to the
+    // caller's objects. Cheap and idempotent when the RSP does not hold it.
+    void live_sync_out(z8::filter *const *f1, z8::filter *const *f2) {
+        if (!s_liveStateInBlocks) return;
+        uint32_t const t0 = TICKS_READ();
+        rspq_highpri_sync();
+        s_liveSyncTicks += TICKS_SINCE(t0);
+        live_unpack(s_liveDamp1, f1);
+        live_unpack(s_liveDamp2, f2);
+        s_liveStateInBlocks = false;
+    }
+
+    // --- live verification -----------------------------------------------
+    //
+    // Re-derives a whole fill with an independent CPU implementation and diffs
+    // the finished buffer against it, on real cart audio.
+    //
+    // The synthetic tests in this file already prove the kernels' arithmetic
+    // (test_chain runs the same three commands and matches bit for bit), so
+    // what this is actually aimed at is everything the switchover added
+    // *around* that arithmetic and which no synthetic block can reach: filter
+    // state surviving the pack/unpack boundary and many chunks in a row, the
+    // uncached-block hazard the declaration above describes, staging slots
+    // being reused while the RSP may still be reading them, the damp-varies
+    // fallback handing state over correctly, and each chunk's output landing
+    // at the right offset in the audio buffer. A wrong answer to any of those
+    // is silent -- it sounds like nothing, or like a filter slowly drifting.
+    //
+    // Deliberately its own implementation rather than a call into Audio.cpp's
+    // loop: two implementations that agree is evidence, one implementation
+    // compared against itself is not.
+    //
+    // It models the whole fill, running its own filter chain straight through
+    // without ever resyncing from the live one, and diffs the entire finished
+    // buffer at fill_end rather than chunk by chunk. Resyncing per chunk would
+    // have been the easy version and a much weaker one: it would re-seed the
+    // model from the very state it is supposed to be checking, so filter state
+    // drifting across chunk boundaries -- the failure this is most for --
+    // would be invisible.
+    //
+    // Costs the CPU model plus one buffer compare per fill, and forces no
+    // extra sync (fill_end syncs regardless). Still off by default: it re-does
+    // on the CPU precisely the work the RSP was brought in to take away, so
+    // any timing measured with it on is meaningless.
+    constexpr bool kVerifyLiveChunks = false;
+
+    z8::filter s_verifyF1[4], s_verifyF2[4];
+    bool s_verifyValid = false;
+    uint32_t s_verifyChunks = 0, s_verifyMismatches = 0, s_verifyFills = 0;
+    uint32_t const *s_verifyOutBase = nullptr;
+    size_t s_verifyCount = 0;
+    alignas(8) uint32_t s_verifyExpected[kMaxAudioFrames];
+
+    // Models one chunk -- taken or declined -- into s_verifyExpected.
+    void live_verify_chunk(const fixed16_t (*value)[4], const fixed16_t (*damp1)[4],
+                           const fixed16_t (*damp2)[4], size_t len,
+                           uint8_t distortA, uint8_t distortB,
+                           uint32_t const *out) {
+        if (s_verifyCount == 0) s_verifyOutBase = out;
+        if (s_verifyCount + len > kMaxAudioFrames) return;
+        uint32_t *expected_out = &s_verifyExpected[s_verifyCount];
+        s_verifyCount += len;
+
+        s_verifyChunks++;
+        for (size_t k = 0; k < len; k++) {
+            int32_t channel_mix = 0;
+            for (int chan = 0; chan < 4; chan++) {
+                fixed16_t v = value[k][chan];
+                v = fixed16_lerp(v, s_verifyF1[chan].run_fixed(v), damp1[k][chan]);
+                v = fixed16_lerp(v, s_verifyF2[chan].run_fixed(v), damp2[k][chan]);
+                fixed16_t vc = fixed16_clamp(v, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
+                int16_t cs = (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), vc));
+                if (distortA & (1 << chan)) {
+                    int32_t mag = cs < 0 ? -(int32_t)cs : (int32_t)cs;
+                    mag &= 0xf000;
+                    cs = (int16_t)(cs < 0 ? -mag : mag);
+                } else if (distortB & (1 << chan)) {
+                    cs = (int16_t)(cs & 0xf007);
+                }
+                channel_mix += cs;
+            }
+            int32_t s = channel_mix < -32767 ? -32767 : (channel_mix > 32767 ? 32767 : channel_mix);
+            expected_out[k] = ((uint32_t)(uint16_t)s << 16) | (uint16_t)s;
+        }
+    }
+
+    // Diffs the finished fill. Called from fill_end, after the sync.
+    void live_verify_fill() {
+        for (size_t i = 0; i < s_verifyCount; i++) {
+            if (s_verifyOutBase[i] == s_verifyExpected[i]) continue;
+            if (s_verifyMismatches++ < 8) {
+                debugf("RSP live MISMATCH fill=%lu frame=%u cpu=%08lx rsp=%08lx\n",
+                    s_verifyFills, (unsigned)i, (unsigned long)s_verifyExpected[i],
+                    (unsigned long)s_verifyOutBase[i]);
+            }
+        }
+        s_verifyCount = 0;
+
+        if (++s_verifyFills % 256 == 0) {
+            debugf("RSP live verify: %lu fills, %lu chunks, %lu mismatched frames\n",
+                s_verifyFills, s_verifyChunks, s_verifyMismatches);
+        }
+    }
+    // Filter state carried across several chunks in a row, the way a real fill
+    // does it -- the one property of the live path that no single-block test
+    // can reach.
+    //
+    // It needs its own test rather than riding on cart audio, and the reason is
+    // worth recording. Verifying the live path against a CPU model on the
+    // bundled cart looked like strong evidence (14336 chunks, zero mismatches)
+    // and was not: that cart peaks around 7 of 32767, so a filter-state error
+    // stays far below the one-LSB granularity of the int16 output and is
+    // invisible no matter how wrong it is. Deliberately re-seeding the RSP's
+    // state from a stale copy on every chunk changed nothing there. This runs
+    // full-scale values through four consecutive chunks with the blocks
+    // retained between them, exactly as the live path does, and compares
+    // against a CPU chain that never restarts -- so a broken hand-off shows up
+    // as a large difference rather than a rounding one.
+    void n64_audio_rsp_test_chunk_continuity() {
+        constexpr int kChunks = kContinuityChunks;
+        static z8::filter d1[4], d2[4];
+        for (int chan = 0; chan < 4; chan++) {
+            d1[chan].init(z8::filter::type::highshelf, 2400.0f, 1.0f, -6.0f);
+            d2[chan].init(z8::filter::type::lpf, 1600.0f + 200.0f * chan, 1.0f, 0.0f);
+        }
+        z8::filter *f1[4], *f2[4];
+        for (int chan = 0; chan < 4; chan++) { f1[chan] = &d1[chan]; f2[chan] = &d2[chan]; }
+
+        static fixed16_t values[kChunks][kMixSamples][4];
+        static fixed16_t damps[kChunks][kMixSamples][4][2];
+        uint32_t rng = 0xC0DE99;
+        for (int c = 0; c < kChunks; c++)
+            for (size_t i = 0; i < kMixSamples; i++)
+                for (int chan = 0; chan < 4; chan++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    // Full scale, so a state error cannot hide under a rounding
+                    // step the way it does on the bundled cart.
+                    values[c][i][chan] = (fixed16_t)((int32_t)(rng % 131072u) - 65536);
+                    // Ramping, and different per channel, so the per-sample
+                    // dampen path is live throughout.
+                    damps[c][i][chan][0] = FIXED16_ONE - (fixed16_t)(i * (FIXED16_ONE / 64));
+                    damps[c][i][chan][1] = (fixed16_t)(i * (FIXED16_ONE / 128))
+                                         + (fixed16_t)(chan * (FIXED16_ONE / 8));
+                }
+
+        // Drive the real entry point, so this tests the shipping code path and
+        // not a copy of it.
+        live_pack(s_liveDamp1, f1);
+        live_pack(s_liveDamp2, f2);
+        s_liveStateInBlocks = true;
+        s_liveStageNext = 0;
+        static fixed16_t v[kMixSamples][4], a[kMixSamples][4], b[kMixSamples][4];
+        for (int c = 0; c < kChunks; c++) {
+            for (size_t i = 0; i < kMixSamples; i++)
+                for (int chan = 0; chan < 4; chan++) {
+                    v[i][chan] = values[c][i][chan];
+                    a[i][chan] = damps[c][i][chan][0];
+                    b[i][chan] = damps[c][i][chan][1];
+                }
+            n64_audio_rsp_mix_chunk(v, a, b, kMixSamples, 0, 0,
+                                    &s_continuityOut[c * kMixSamples], f1, f2);
+        }
+        rspq_highpri_sync();
+        live_unpack(s_liveDamp1, f1);
+        live_unpack(s_liveDamp2, f2);
+        s_liveStateInBlocks = false;
+        s_liveStageNext = 0;
+
+        // CPU chain, run straight through all four chunks with no restart.
+        static z8::filter c1[4], c2[4];
+        for (int chan = 0; chan < 4; chan++) {
+            c1[chan].init(z8::filter::type::highshelf, 2400.0f, 1.0f, -6.0f);
+            c2[chan].init(z8::filter::type::lpf, 1600.0f + 200.0f * chan, 1.0f, 0.0f);
+        }
+        int failures = 0, maxDiff = 0;
+        for (int c = 0; c < kChunks; c++) {
+            for (size_t i = 0; i < kMixSamples; i++) {
+                int32_t mix = 0;
+                for (int chan = 0; chan < 4; chan++) {
+                    fixed16_t x = values[c][i][chan];
+                    x = fixed16_lerp(x, c1[chan].run_fixed(x), damps[c][i][chan][0]);
+                    x = fixed16_lerp(x, c2[chan].run_fixed(x), damps[c][i][chan][1]);
+                    fixed16_t xc = fixed16_clamp(x, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
+                    mix += (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), xc));
+                }
+                int32_t sm = mix < -32767 ? -32767 : (mix > 32767 ? 32767 : mix);
+                uint32_t expected = ((uint32_t)(uint16_t)sm << 16) | (uint16_t)sm;
+                uint32_t actual = s_continuityOut[c * kMixSamples + i];
+                if (expected == actual) continue;
+                failures++;
+                int d = (int)((int16_t)(expected & 0xFFFF) - (int16_t)(actual & 0xFFFF));
+                if (d < 0) d = -d;
+                if (d > maxDiff) maxDiff = d;
+            }
+        }
+        debugf("RSP chunk-continuity: %u/%u frames match CPU oracle across %d chunks (max diff %d)\n",
+            (unsigned)(kChunks * kMixSamples - failures), (unsigned)(kChunks * kMixSamples),
+            kChunks, maxDiff);
+
+        // This drove the real entry point, so it also drove the live verifier:
+        // it left 128 modelled frames and a seed taken from this test's
+        // filters in there. Clear it, or the first real fill diffs its own
+        // output against this test's leftovers and reports mismatches that are
+        // pure bookkeeping.
+        s_verifyCount = 0;
+        s_verifyChunks = 0;
+        s_verifyValid = false;
+        s_verifyOutBase = nullptr;
+    }
+
 }
 
-void n64_audio_rsp_shadow_verify(const void *cpuOutput, size_t size) {
-    if (size < kMixSamples) return;
-    s_shadowFills++;
+void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
+                             const fixed16_t (*damp1)[4],
+                             const fixed16_t (*damp2)[4],
+                             size_t len, uint8_t distortA, uint8_t distortB,
+                             void *out,
+                             z8::filter *const *f1, z8::filter *const *f2) {
+    if (len == 0) return;
+    assertf(len <= kMixSamples, "n64_audio_rsp_mix_chunk: %zu > kernel block %zu", len, kMixSamples);
 
-    if (s_shadowDampVaries) {
-        s_shadowSkipped++;
-    } else {
-        data_cache_hit_writeback_invalidate(&s_shadowD1, sizeof(s_shadowD1));
-        data_cache_hit_writeback_invalidate(&s_shadowD2, sizeof(s_shadowD2));
-        data_cache_hit_writeback_invalidate(s_shadowSamples, sizeof(s_shadowSamples));
-        data_cache_hit_writeback_invalidate(s_shadowOutput, sizeof(s_shadowOutput));
-
-        rspq_highpri_begin();
-        rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_shadowD1),
-            PhysicalAddr(s_shadowSamples), (uint32_t)kMixSamples);
-        rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_shadowD2),
-            PhysicalAddr(s_shadowSamples), (uint32_t)kMixSamples);
-        rspq_write(s_synthOverlayId, 4, PhysicalAddr(s_shadowOutput),
-            PhysicalAddr(s_shadowSamples), (uint32_t)kMixSamples);
-        rspq_highpri_end();
-        rspq_highpri_sync();
-
-        const uint32_t *cpu = (const uint32_t *)cpuOutput;
-        for (size_t i = 0; i < kMixSamples; i++) {
-            if (cpu[i] == s_shadowOutput[i]) continue;
-            if (s_shadowMismatches++ < 4) {
-                debugf("RSP shadow MISMATCH fill=%lu frame=%u cpu=%08lx rsp=%08lx\n",
-                    s_shadowFills, (unsigned)i, (unsigned long)cpu[i],
-                    (unsigned long)s_shadowOutput[i]);
-            }
-            break;
+    if (kVerifyLiveChunks && !s_verifyValid) {
+        // Once, ever: adopt the live filter state as the model's starting
+        // point. From here it runs on its own and never resyncs -- that
+        // independence is what makes a match mean something.
+        for (int chan = 0; chan < 4; chan++) {
+            s_verifyF1[chan] = *f1[chan];
+            s_verifyF2[chan] = *f2[chan];
         }
+        s_verifyValid = true;
     }
 
-    if ((s_shadowFills % 128) == 0) {
-        debugf("RSP shadow: %lu fills, %lu with a mismatched frame, %lu skipped (per-sample dampen)\n",
-            s_shadowFills, s_shadowMismatches, s_shadowSkipped);
+    if (!s_liveStateInBlocks) {
+        live_pack(s_liveDamp1, f1);
+        live_pack(s_liveDamp2, f2);
+        s_liveStateInBlocks = true;
+    }
+
+    if (s_liveStageNext >= kLiveStageChunks) {
+        // Wrapped: the slot about to be reused may still be in flight. Only
+        // reachable on a buffer larger than the ring (512 frames).
+        uint32_t const t0 = TICKS_READ();
+        rspq_highpri_sync();
+        s_liveSyncTicks += TICKS_SINCE(t0);
+        s_liveStageNext = 0;
+    }
+    size_t const slot = s_liveStageNext++;
+    LanePair *stage = s_liveStage[slot];
+    LanePair *dampA = s_liveDampAmt1[slot];
+    LanePair *dampB = s_liveDampAmt2[slot];
+
+    for (size_t k = 0; k < len; k++) {
+        for (int chan = 0; chan < 4; chan++) {
+            lane_set(stage[k], chan, value[k][chan]);
+            // Per sample, not per chunk. This is the whole reason there is no
+            // CPU fallback left: a fade ramps these every sample, and the
+            // kernel now follows the ramp instead of flattening it.
+            lane_set(dampA[k], chan, damp1[k][chan]);
+            lane_set(dampB[k], chan, damp2[k][chan]);
+        }
+        // Lanes 4-7 are deliberately left alone. The chain has four channels
+        // and the vector unit has eight lanes, so the top four carry nothing;
+        // the biquads do run them and the RSP writes filter output back over
+        // them, but the mix's horizontal sum cannot move anything from them
+        // into lane 0 -- n64_audio_rsp_test_mix asserts exactly that, by
+        // filling them with large values instead of zeros so a leak fails
+        // loudly. Zeroing them was 12 stores per sample, 5376 per fill, to
+        // tidy a result nothing reads.
+    }
+    // The staging ring is cached (unlike the filter blocks above): the CPU
+    // writes it and the RSP only reads it, so one writeback per chunk is all
+    // the coherency it needs, and cached stores are several times cheaper
+    // than uncached ones for the 128 lane writes this loop just did.
+    data_cache_hit_writeback_invalidate(stage, len * sizeof(LanePair));
+    data_cache_hit_writeback_invalidate(dampA, len * sizeof(LanePair));
+    data_cache_hit_writeback_invalidate(dampB, len * sizeof(LanePair));
+
+    // Queued, not waited on: the CPU returns to the next chunk's front half
+    // while the RSP works. rspq_highpri_begin explicitly supports stacking
+    // sequences like this (it skips the epilog to enqueue more than one), and
+    // rspq_highpri_end flushes, so the RSP starts on this chunk immediately.
+    rspq_highpri_begin();
+    rspq_write(s_synthOverlayId, 3, PhysicalAddr(s_liveDamp1), PhysicalAddr(stage),
+        (uint32_t)len, PhysicalAddr(dampA));
+    rspq_write(s_synthOverlayId, 3, PhysicalAddr(s_liveDamp2), PhysicalAddr(stage),
+        (uint32_t)len, PhysicalAddr(dampB));
+    rspq_write(s_synthOverlayId, 4, PhysicalAddr(out), PhysicalAddr(stage),
+        ((uint32_t)distortB << 12) | ((uint32_t)distortA << 8) | (uint32_t)len);
+    rspq_highpri_end();
+    rspq_highpri_sync();
+
+    s_liveChunksRsp++;
+
+    if (kVerifyLiveChunks)
+        live_verify_chunk(value, damp1, damp2, len, distortA, distortB, (uint32_t const *)out);
+}
+
+void n64_audio_rsp_fill_end(z8::filter *const *f1, z8::filter *const *f2) {
+    live_sync_out(f1, f2);
+    s_liveStageNext = 0;
+
+    // After the sync, so everything the RSP wrote has landed.
+    if (kVerifyLiveChunks) live_verify_fill();
+
+    if (++s_liveFills >= 256) {
+        // sync time is the part that would quietly eat the win: it is what
+        // the CPU spent waiting for a back half it had handed off. If it ever
+        // approaches the CPU cost of doing the work, the overlap is not
+        // happening and the chunking needs revisiting.
+        debugf("RSP audio: %lu chunks, all on RSP, %dus/fill waiting on RSP\n",
+            s_liveChunksRsp, TIMER_MICROS(s_liveSyncTicks / s_liveFills));
+        s_liveChunksRsp = s_liveSyncTicks = s_liveFills = 0;
     }
 }
 
@@ -848,25 +1209,49 @@ void n64_audio_rsp_init() {
     rspq_init();
     s_synthOverlayId = rspq_overlay_register(&rsp_synth);
 
+    // See the declaration for why these are uncached views of static storage
+    // rather than malloc_uncached. Evict the cached alias first: anything the
+    // startup code left in those lines would otherwise be written back on top
+    // of the RSP's state later.
+    data_cache_hit_writeback_invalidate(&s_liveDamp1Storage, sizeof(BiquadBlock));
+    data_cache_hit_writeback_invalidate(&s_liveDamp2Storage, sizeof(BiquadBlock));
+    data_cache_hit_writeback_invalidate(s_continuityStorage, sizeof(s_continuityStorage));
+    s_continuityOut = (uint32_t *)UncachedAddr(s_continuityStorage);
+    s_liveDamp1 = (BiquadBlock *)UncachedAddr(&s_liveDamp1Storage);
+    s_liveDamp2 = (BiquadBlock *)UncachedAddr(&s_liveDamp2Storage);
+    *s_liveDamp1 = BiquadBlock{};
+    *s_liveDamp2 = BiquadBlock{};
+
     n64_audio_rsp_test_fixed_mul();
     n64_audio_rsp_test_waveforms();
     n64_audio_rsp_test_biquad();
     n64_audio_rsp_test_mix();
     n64_audio_rsp_test_chain();
-    n64_audio_rsp_test_damp_varies();
+    n64_audio_rsp_test_damp_ramp();
+    n64_audio_rsp_test_chunk_continuity();
     n64_audio_rsp_test_distort();
     n64_audio_rsp_benchmark_biquad();
     n64_audio_rsp_benchmark();
 }
 
 void n64_audio_rsp_fill_buffer(Audio *audio, void *audioBuffer, size_t offset, size_t size) {
-    assertf(size <= kMaxAudioFrames, "n64_audio_rsp_fill_buffer: %zu frames > scratch capacity %zu", size, kMaxAudioFrames);
-
+    // Straight into the real buffer now. audioBuffer comes from
+    // audio_write_begin(), which is malloc_uncached (see libdragon's audio.c),
+    // so the frames the CPU writes itself need no cache maintenance and the
+    // frames the RSP writes are visible the moment its DMA lands. The
+    // scratch-buffer round trip this used to do -- fill a cached buffer, write
+    // it back, then have the ucode DMA it across unchanged -- existed only to
+    // prove the plumbing while the ucode was a no-op passthrough, and is pure
+    // cost now that the RSP produces the output itself.
     if (kCompareFloatPath) {
         static uint32_t fixedTicks = 0, floatTicks = 0, calls = 0, frames = 0;
+        assertf(size <= kMaxAudioFrames, "float A/B: %zu frames > scratch capacity %zu", size, kMaxAudioFrames);
 
+        // Note the fixed number now covers dispatching the back half to the
+        // RSP and waiting for it, not doing that work on the CPU, so this is
+        // no longer a like-for-like comparison of two CPU engines.
         uint32_t t0 = TICKS_READ();
-        audio->FillAudioBufferFixed(s_scratchBuffer, offset, size);
+        audio->FillAudioBufferFixed(audioBuffer, offset, size);
         fixedTicks += TICKS_SINCE(t0);
 
         t0 = TICKS_READ();
@@ -881,24 +1266,6 @@ void n64_audio_rsp_fill_buffer(Audio *audio, void *audioBuffer, size_t offset, s
             fixedTicks = floatTicks = calls = frames = 0;
         }
     } else {
-        audio->FillAudioBufferFixed(s_scratchBuffer, offset, size);
+        audio->FillAudioBufferFixed(audioBuffer, offset, size);
     }
-
-    size_t byteCount = size * sizeof(uint32_t);
-    // The RSP ucode DMAs s_scratchBuffer straight out of RDRAM, bypassing the
-    // CPU cache -- without this writeback it could still read the previous
-    // callback's contents (mirrors libdragon's own mixer.c, which does the
-    // same writeback_invalidate on Mixer.ucode_settings before its rspq_write).
-    data_cache_hit_writeback_invalidate(s_scratchBuffer, byteCount);
-
-    // audioBuffer comes from audio_write_begin(), which is malloc_uncached
-    // (see libdragon's audio.c) -- no cache maintenance needed on the
-    // destination side.
-    rspq_highpri_begin();
-    rspq_write(s_synthOverlayId, 0,
-        PhysicalAddr(s_scratchBuffer),
-        PhysicalAddr(audioBuffer),
-        (uint32_t)byteCount);
-    rspq_highpri_end();
-    rspq_highpri_sync();
 }

@@ -117,8 +117,20 @@ $(BUILD_DIR)/fake08-kiosk.dfs:
 fake08-kiosk.z64: N64_ROM_TITLE = "FAKE-08"
 fake08-kiosk.z64: $(BUILD_DIR)/fake08-kiosk.dfs
 
-$(BUILD_DIR)/fake08-directboot.z64: fake08-kiosk.z64
+# fake08-kiosk.z64 is built by a recursive sub-make rather than named as a
+# prerequisite, to dodge a linker-script doubling -- the same trap the
+# wonderswan sister port documents on its `direct.z64` rule. This target
+# matches n64.mk's `%.z64: LDFLAGS += $(N64_LDFLAGS)` (which carries
+# -Tn64.ld), and %.z64 target-specific values are INHERITED by prerequisites.
+# Naming fake08-kiosk.z64 (also a %.z64) as one would have it inherit this
+# target's copy AND append its own, so fake08.elf down the chain links with
+# -Tn64.ld twice and dies with "linker script file 'n64.ld' appears multiple
+# times". The sub-make links it in a fresh variable scope with exactly one
+# N64_LDFLAGS. Dropping the prerequisite edge costs nothing here: `directboot`
+# is .PHONY, so the recipe runs every time regardless.
+$(BUILD_DIR)/fake08-directboot.z64:
 	@test -n "$(CART)" || { echo "directboot: set CART=<path to .p8/.p8.png>"; exit 1; }
+	@$(MAKE) --no-print-directory fake08-kiosk.z64
 	@sz=$$(wc -c < fake08-kiosk.z64 | tr -d ' '); test $$sz -le $(N64_DIRECTBOOT_OFFSET) || \
 	  { echo "directboot: fake08-kiosk.z64 is $$sz bytes > $(N64_DIRECTBOOT_OFFSET); cart offset would be wrong"; exit 1; }
 	@mkdir -p $(dir $@)
@@ -137,4 +149,7 @@ clean:
 
 -include $(shell find $(BUILD_DIR) -name '*.d' 2>/dev/null)
 
-.PHONY: all clean directboot
+# fake08-directboot.z64 is .PHONY too: it has no prerequisites left (see the
+# sub-make comment above), so without this make would call an existing file
+# up to date and silently keep serving a ROM built from a different CART=.
+.PHONY: all clean directboot $(BUILD_DIR)/fake08-directboot.z64

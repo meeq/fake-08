@@ -9,7 +9,7 @@ RSPQ_BeginOverlayHeader
     RSPQ_DefineCommand SynthCmd_Passthrough, 12
     RSPQ_DefineCommand SynthCmd_TestFixedMul, 8
     RSPQ_DefineCommand SynthCmd_WaveformBlock, 16
-    RSPQ_DefineCommand SynthCmd_BiquadBlock, 12
+    RSPQ_DefineCommand SynthCmd_BiquadBlock, 16
     RSPQ_DefineCommand SynthCmd_MixBlock, 12
 RSPQ_EndOverlayHeader
 
@@ -60,10 +60,11 @@ SYNTH_LANE_BIT: .half 1, 2, 4, 8, 16, 32, 64, 128
 #define BIQUAD_SAMPLE_BUFFER SYNTH_WAVE_BUFFER
 
     # Coefficient + state block, matching struct BiquadBlock in AudioRsp.cpp.
-    # Five coefficients, then the dampen mix amount, then four state words,
-    # each an 8-lane hi[8]/lo[8] pair. Everything before the state is
-    # read-only; only the state tail is written back.
-#define BIQUAD_STATE_OFFSET 192
+    # Five coefficients then four state words, each an 8-lane hi[8]/lo[8]
+    # pair. The coefficients are read-only; only the state tail is written
+    # back. The dampen amount used to sit between them and no longer does --
+    # it varies per sample, so it travels in its own buffer below.
+#define BIQUAD_STATE_OFFSET 160
 #define BIQUAD_STATE_SIZE   128
 #define BIQUAD_BLOCK_SIZE   (BIQUAD_STATE_OFFSET + BIQUAD_STATE_SIZE)
 
@@ -79,6 +80,14 @@ SYNTH_WAVE_BUFFER: .ds.b (SYNTH_WAVE_SAMPLES * 2 * 2)
 
     .align 4
 BIQUAD_BLOCK: .ds.b BIQUAD_BLOCK_SIZE
+
+    # One dampen amount per sample per lane. This cannot borrow
+    # SYNTH_WAVE_BUFFER the way the sample block does -- it is live at the same
+    # time as the samples, in the same loop -- so it is the one buffer here
+    # that has to be its own. 1K of the 4K DMEM, which fits: rspq's share plus
+    # everything above still leaves headroom.
+    .align 4
+BIQUAD_DAMP_BUFFER: .ds.b (SYNTH_BIQUAD_SAMPLES * 2 * 2 * 8)
 
     .align 4
 MIX_OUT_BUFFER: .ds.b (SYNTH_MIX_SAMPLES * 4)
@@ -910,10 +919,20 @@ SynthWaveBlockStore:
     # needed here: biquad coefficients routinely exceed magnitude 0.5 (they
     # reach ~4), so neither operand fits the 16-bit shortcut.
     #
+    # The dampen mix amount is read per sample, not once per block. That costs
+    # two loads in the loop and a second DMA, and it is what lets this kernel
+    # cover the whole chain with no CPU fallback: the engine recomputes the
+    # amount every sample and lerps it against an active fade, so a block-wide
+    # amount is wrong -- measurably, by up to 0.2 of full scale -- for any note
+    # that fades while dampening is on. Hoisting the load was the only thing
+    # that ever forced a sample back onto the CPU.
+    #
     # ARGS:
     #   a0: RDRAM addr of the coefficient+state block (BIQUAD_BLOCK_SIZE bytes)
     #   a1: RDRAM addr of the sample block, filtered in place
     #   a2: sample count (<= SYNTH_BIQUAD_SAMPLES)
+    #   a3: RDRAM addr of the per-sample dampen amounts, same 8-lane hi/lo
+    #       layout as the samples
     #############################################################
 
 #define vc1h    $v01
@@ -956,6 +975,7 @@ SynthWaveBlockStore:
 
 SynthCmd_BiquadBlock:
     move s7, a2
+    move s8, a3
 
     move s0, a0
     li s4, %lo(BIQUAD_BLOCK)
@@ -966,6 +986,13 @@ SynthCmd_BiquadBlock:
     sll t1, s7, 5
     move s0, a1
     li s4, %lo(BIQUAD_SAMPLE_BUFFER)
+    jal DMAIn
+    addi t0, t1, -1
+
+    # Same shape again, one dampen amount per sample per lane.
+    sll t1, s7, 5
+    move s0, s8
+    li s4, %lo(BIQUAD_DAMP_BUFFER)
     jal DMAIn
     addi t0, t1, -1
 
@@ -980,23 +1007,24 @@ SynthCmd_BiquadBlock:
     lqv vc4l,  0x70,t4
     lqv vc5h,  0x80,t4
     lqv vc5l,  0x90,t4
-    lqv vdh,   0xA0,t4
-    lqv vdl,   0xB0,t4
-    lqv vlih,  0xC0,t4
-    lqv vlil,  0xD0,t4
-    lqv vllih, 0xE0,t4
-    lqv vllil, 0xF0,t4
-    lqv vloh,  0x100,t4
-    lqv vlol,  0x110,t4
-    lqv vlloh, 0x120,t4
-    lqv vllol, 0x130,t4
+    lqv vlih,  0xA0,t4
+    lqv vlil,  0xB0,t4
+    lqv vllih, 0xC0,t4
+    lqv vllil, 0xD0,t4
+    lqv vloh,  0xE0,t4
+    lqv vlol,  0xF0,t4
+    lqv vlloh, 0x100,t4
+    lqv vllol, 0x110,t4
 
     li t5, %lo(BIQUAD_SAMPLE_BUFFER)
+    li t6, %lo(BIQUAD_DAMP_BUFFER)
     move t8, s7
 
 SynthBiquadLoop:
     lqv vinh, 0x00,t5
     lqv vinl, 0x10,t5
+    lqv vdh,  0x00,t6
+    lqv vdl,  0x10,t6
 
     biquad_mul vsh, vsl, vinh, vinl, vc1h, vc1l
 
@@ -1044,20 +1072,21 @@ SynthBiquadLoop:
     sqv vph, 0x00,t5
     sqv vpl, 0x10,t5
 
+    addi t6, t6, 32
     addi t8, t8, -1
     bgtz t8, SynthBiquadLoop
     addi t5, t5, 32
 
     # Only the state tail goes back; the coefficients were never written.
     li t4, %lo(BIQUAD_BLOCK)
-    sqv vlih,  0xC0,t4
-    sqv vlil,  0xD0,t4
-    sqv vllih, 0xE0,t4
-    sqv vllil, 0xF0,t4
-    sqv vloh,  0x100,t4
-    sqv vlol,  0x110,t4
-    sqv vlloh, 0x120,t4
-    sqv vllol, 0x130,t4
+    sqv vlih,  0xA0,t4
+    sqv vlil,  0xB0,t4
+    sqv vllih, 0xC0,t4
+    sqv vllil, 0xD0,t4
+    sqv vloh,  0xE0,t4
+    sqv vlol,  0xF0,t4
+    sqv vlloh, 0x100,t4
+    sqv vllol, 0x110,t4
 
     sll t1, s7, 5
 
