@@ -330,16 +330,12 @@ namespace {
             stateFailures);
     }
 
-    // Must match SYNTH_MIX_SAMPLES in rsp_synth.S.
-    constexpr size_t kMixSamples = 64;
+    // Must match SYNTH_MIX_SAMPLES in rsp_synth.S -- and deliberately the same
+    // layout as the biquad kernel's sample block, lane = channel, so the
+    // filter's output feeds the mix with no transpose in between.
+    constexpr size_t kMixSamples = 32;
 
-    struct MixChannel {
-        int16_t hi[kMixSamples];
-        uint16_t lo[kMixSamples];
-    };
-    static_assert(sizeof(MixChannel) == 256, "must match RSP SYNTH_MIX_BUFFER layout");
-
-    alignas(16) MixChannel s_mixInput[4];
+    alignas(16) LanePair s_mixInput[kMixSamples];
     alignas(8) uint32_t s_mixOutput[kMixSamples];
 
     // Checks the output stage against the closing lines of
@@ -350,15 +346,21 @@ namespace {
     // conversion truncates toward zero, not toward -infinity, and those two
     // differ by exactly one there.
     void n64_audio_rsp_test_mix() {
-        static fixed16_t values[4][kMixSamples];
+        static fixed16_t values[kMixSamples][4];
         uint32_t rng = 0xC0FFEE;
-        for (int chan = 0; chan < 4; chan++) {
-            for (size_t i = 0; i < kMixSamples; i++) {
+        for (size_t i = 0; i < kMixSamples; i++) {
+            for (int chan = 0; chan < 4; chan++) {
                 rng = rng * 1664525u + 1013904223u;
                 fixed16_t v = (fixed16_t)((int32_t)(rng % 196608u) - 98304);
-                values[chan][i] = v;
-                s_mixInput[chan].hi[i] = (int16_t)(v >> 16);
-                s_mixInput[chan].lo[i] = (uint16_t)(v & 0xFFFF);
+                values[i][chan] = v;
+                lane_set(s_mixInput[i], chan, v);
+            }
+            // Lanes 4-7 are never read by the mix, and the kernel's horizontal
+            // sum is built so nothing in them can reach lane 0. Fill them with
+            // large values rather than zeros, so that if that ever stops being
+            // true the test fails loudly instead of silently adding nothing.
+            for (int lane = 4; lane < 8; lane++) {
+                lane_set(s_mixInput[i], lane, fixed16_from_int(7) + lane);
             }
         }
 
@@ -378,7 +380,7 @@ namespace {
         for (size_t i = 0; i < kMixSamples; i++) {
             int32_t channel_mix = 0;
             for (int chan = 0; chan < 4; chan++) {
-                fixed16_t v = values[chan][i];
+                fixed16_t v = values[i][chan];
                 if (v > fixed16_from_float(0.99f) || v < fixed16_from_float(-0.99f)) clamped++;
                 fixed16_t vc = fixed16_clamp(v, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
                 int16_t cs = (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), vc));

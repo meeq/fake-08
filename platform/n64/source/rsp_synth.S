@@ -42,9 +42,12 @@ SYNTH_LANE_INDEX: .half 0, 1, 2, 3, 4, 5, 6, 7
     # borrows SYNTH_WAVE_BUFFER instead of claiming its own: the two commands
     # are never in flight at the same time (rspq runs one command to
     # completion before the next), so nothing is live across the reuse.
-    # Samples per SynthCmd_MixBlock invocation. Four channels of hi[N]/lo[N]
-    # is 4*N*4 bytes, so 64 samples exactly fills the shared staging buffer.
-#define SYNTH_MIX_SAMPLES 64
+    # Samples per SynthCmd_MixBlock invocation. Deliberately the same layout
+    # and count as SynthCmd_BiquadBlock -- one 8-lane hi/lo pair per sample,
+    # lane = channel -- so the filter's output can be fed straight in with no
+    # transpose between them. See the comment on the mix loop for why this
+    # kernel gives up its 8-lane-per-sample form to make that true.
+#define SYNTH_MIX_SAMPLES 32
 #define SYNTH_MIX_BUFFER  SYNTH_WAVE_BUFFER
 
 #define SYNTH_BIQUAD_SAMPLES 32
@@ -1123,10 +1126,45 @@ SynthBiquadLoop:
     vmrg  \vl, \bl, \vl
 .endm
 
-    # One channel's contribution, accumulated into {vsumh:vsuml}.
-.macro mix_channel hi_off, lo_off
-    lqv vmixh, \hi_off,t5
-    lqv vmixl, \lo_off,t5
+SynthCmd_MixBlock:
+    move s7, a2
+
+    move s0, a1
+    li s4, %lo(SYNTH_MIX_BUFFER)
+    jal DMAIn
+    # 32 bytes per sample (an 8-lane hi/lo pair), not 4 channels x 4 bytes --
+    # this length has to track the layout, and got left behind when the kernel
+    # moved onto the biquad's sample-major form.
+    li t0, (SYNTH_MIX_SAMPLES * 32) - 1
+
+    vbroadcast vposl, 64880, t3         # fixed16_from_float(0.99f)
+    vor   vposh, vzero, vzero
+    vbroadcast vnegl, 0x0290, t3        # low half of -64880
+    vnor  vnegh, vzero, vzero
+    vbroadcast vunit, 1, t3
+    vnor  vallf, vzero, vzero
+    vbroadcast vfull, 32767, t3
+    vbroadcast vliml, 32767, t3
+    vor   vlimh, vzero, vzero
+    vbroadcast vnliml, 0x8001, t3       # low half of -32767
+    vnor  vnlimh, vzero, vzero
+
+    li t5, %lo(SYNTH_MIX_BUFFER)
+    li t6, %lo(MIX_OUT_BUFFER)
+    move t8, s7
+
+    # One sample per iteration, with the four channels sitting in lanes 0-3.
+    #
+    # That is a worse shape than eight samples per iteration, which is what
+    # this stage would prefer -- nothing here depends on the previous sample.
+    # It takes it anyway so that the biquad's output can be consumed directly:
+    # a biquad is serial across samples, so its lanes *must* be filters, and
+    # putting a transpose between the two stages would cost more than the eight
+    # lanes are worth here. The mix is a small fraction of the chain; the
+    # filters are not.
+SynthMixLoop:
+    lqv vmixh, 0x00,t5
+    lqv vmixl, 0x10,t5
 
     clamp_upper vmixh, vmixl, vposh, vposl
     clamp_lower vmixh, vmixl, vnegh, vnegl
@@ -1148,70 +1186,28 @@ SynthBiquadLoop:
 
     vlt   vacc, vsamp, vzero
     vmrg  vsext, vallf, vzero
-    vaddc vsuml, vsuml, vsamp
-    vadd  vsumh, vsumh, vsext
-.endm
 
-SynthCmd_MixBlock:
-    move s7, a2
-
-    move s0, a1
-    li s4, %lo(SYNTH_MIX_BUFFER)
-    jal DMAIn
-    li t0, (SYNTH_MIX_SAMPLES * 4 * 4) - 1
-
-    vbroadcast vposl, 64880, t3         # fixed16_from_float(0.99f)
-    vor   vposh, vzero, vzero
-    vbroadcast vnegl, 0x0290, t3        # low half of -64880
-    vnor  vnegh, vzero, vzero
-    vbroadcast vunit, 1, t3
-    vnor  vallf, vzero, vzero
-    vbroadcast vfull, 32767, t3
-    vbroadcast vliml, 32767, t3
-    vor   vlimh, vzero, vzero
-    vbroadcast vnliml, 0x8001, t3       # low half of -32767
-    vnor  vnlimh, vzero, vzero
-
-    li t5, %lo(SYNTH_MIX_BUFFER)
-    li t6, %lo(MIX_OUT_BUFFER)
-    move t8, s7
-
-SynthMixLoop:
-    vor vsumh, vzero, vzero
-    vor vsuml, vzero, vzero
-
-    mix_channel 0x00, 0x80
-    mix_channel 0x100, 0x180
-    mix_channel 0x200, 0x280
-    mix_channel 0x300, 0x380
+    # Sum lanes 0..3 into lane 0. The vector unit has no horizontal add, but
+    # the element specifiers give one in two steps: .q1 selects
+    # (1,1,3,3,5,5,7,7), so lane 0 becomes ch0+ch1 and lane 2 becomes ch2+ch3;
+    # .h2 then selects (2,2,2,2,...), folding lane 2 into lane 0. Lanes 4-7 can
+    # hold anything -- nothing they contain ever reaches lane 0.
+    vaddc vsuml, vsamp, vsamp.q1
+    vadd  vsumh, vsext, vsext.q1
+    vaddc vsuml, vsuml, vsuml.h2
+    vadd  vsumh, vsumh, vsumh.h2
 
     clamp_upper vsumh, vsuml, vlimh, vliml
     clamp_lower vsumh, vsuml, vnlimh, vnliml
 
-    # Mono to stereo. Both halves of each frame carry the same sample, so this
-    # is a lane-by-lane double store -- the same idiom libdragon's own
-    # rsp_opus_dsp.S uses to interleave, since the vector unit has no shuffle
-    # that produces (s0,s0,s1,s1,...) from (s0..s7).
+    # Both stereo halves carry the same sample, so it goes out twice. Lane 0
+    # only -- everything above collapsed into it.
     ssv vsuml.e0, 0x00,t6
     ssv vsuml.e0, 0x02,t6
-    ssv vsuml.e1, 0x04,t6
-    ssv vsuml.e1, 0x06,t6
-    ssv vsuml.e2, 0x08,t6
-    ssv vsuml.e2, 0x0A,t6
-    ssv vsuml.e3, 0x0C,t6
-    ssv vsuml.e3, 0x0E,t6
-    ssv vsuml.e4, 0x10,t6
-    ssv vsuml.e4, 0x12,t6
-    ssv vsuml.e5, 0x14,t6
-    ssv vsuml.e5, 0x16,t6
-    ssv vsuml.e6, 0x18,t6
-    ssv vsuml.e6, 0x1A,t6
-    ssv vsuml.e7, 0x1C,t6
-    ssv vsuml.e7, 0x1E,t6
 
-    addi t5, t5, 16
-    addi t6, t6, 32
-    addi t8, t8, -8
+    addi t5, t5, 32
+    addi t6, t6, 4
+    addi t8, t8, -1
     bgtz t8, SynthMixLoop
     nop
 
