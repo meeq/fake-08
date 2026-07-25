@@ -400,6 +400,97 @@ namespace {
             clamped, (unsigned)(kMixSamples * 4));
     }
 
+    alignas(16) BiquadBlock s_chainDamp1;
+    alignas(16) BiquadBlock s_chainDamp2;
+    alignas(16) LanePair s_chainSamples[kMixSamples];
+    alignas(8) uint32_t s_chainOutput[kMixSamples];
+
+    // The back half of the audio chain, end to end on the RSP with no CPU in
+    // the middle: damp1 -> damp2 -> mix, three commands in one batch, matching
+    // Audio::FillAudioBufferFixed from the dampen filters through to the packed
+    // stereo frame.
+    //
+    // This is the test the individual kernels could not be: each of them passed
+    // against its own oracle while being unable to consume the other's output,
+    // because they disagreed about whether a lane was a filter or a sample.
+    // Passing separately proves the arithmetic; only this proves they compose.
+    void n64_audio_rsp_test_chain() {
+        static z8::filter d1[4], d2[4];
+        // The real engine's dampen pair (see Audio::resetAudioState).
+        for (int chan = 0; chan < 4; chan++) {
+            d1[chan].init(z8::filter::type::highshelf, 2400.0f, 1.0f, -6.0f);
+            d2[chan].init(z8::filter::type::lpf, 1600.0f + 200.0f * chan, 1.0f, 0.0f);
+        }
+        // Per-channel dampen amounts, including a dry channel -- the case where
+        // the CPU skips the mix entirely and the kernel does it anyway.
+        constexpr fixed16_t kD1[4] = { 0, FIXED16_ONE, FIXED16_ONE / 2, FIXED16_ONE / 4 };
+        constexpr fixed16_t kD2[4] = { FIXED16_ONE, 0, FIXED16_ONE / 3, FIXED16_ONE };
+
+        auto pack = [](BiquadBlock &blk, z8::filter *f, const fixed16_t *damp) {
+            blk = BiquadBlock{};
+            for (int chan = 0; chan < 4; chan++) {
+                lane_set(blk.coef[0], chan, f[chan].fc1);
+                lane_set(blk.coef[1], chan, f[chan].fc2);
+                lane_set(blk.coef[2], chan, f[chan].fc3);
+                lane_set(blk.coef[3], chan, f[chan].fc4);
+                lane_set(blk.coef[4], chan, f[chan].fc5);
+                lane_set(blk.damp, chan, damp[chan]);
+            }
+        };
+        pack(s_chainDamp1, d1, kD1);
+        pack(s_chainDamp2, d2, kD2);
+
+        static fixed16_t values[kMixSamples][4];
+        uint32_t rng = 0xBEEF01;
+        for (size_t i = 0; i < kMixSamples; i++) {
+            for (int chan = 0; chan < 4; chan++) {
+                rng = rng * 1664525u + 1013904223u;
+                fixed16_t v = (fixed16_t)((int32_t)(rng % 163840u) - 81920);  // ~ +-1.25
+                values[i][chan] = v;
+                lane_set(s_chainSamples[i], chan, v);
+            }
+            for (int lane = 4; lane < 8; lane++) lane_set(s_chainSamples[i], lane, 0);
+        }
+
+        data_cache_hit_writeback_invalidate(&s_chainDamp1, sizeof(s_chainDamp1));
+        data_cache_hit_writeback_invalidate(&s_chainDamp2, sizeof(s_chainDamp2));
+        data_cache_hit_writeback_invalidate(s_chainSamples, sizeof(s_chainSamples));
+        data_cache_hit_writeback_invalidate(s_chainOutput, sizeof(s_chainOutput));
+
+        // One batch: the samples stay in RDRAM between commands and the CPU
+        // never looks at them. This is the shape the live path would use.
+        rspq_highpri_begin();
+        rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_chainDamp1),
+            PhysicalAddr(s_chainSamples), (uint32_t)kMixSamples);
+        rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_chainDamp2),
+            PhysicalAddr(s_chainSamples), (uint32_t)kMixSamples);
+        rspq_write(s_synthOverlayId, 4, PhysicalAddr(s_chainOutput),
+            PhysicalAddr(s_chainSamples), (uint32_t)kMixSamples);
+        rspq_highpri_end();
+        rspq_highpri_sync();
+
+        int failures = 0;
+        for (size_t i = 0; i < kMixSamples; i++) {
+            int32_t channel_mix = 0;
+            for (int chan = 0; chan < 4; chan++) {
+                fixed16_t v = values[i][chan];
+                v = fixed16_lerp(v, d1[chan].run_fixed(v), kD1[chan]);
+                v = fixed16_lerp(v, d2[chan].run_fixed(v), kD2[chan]);
+                fixed16_t vc = fixed16_clamp(v, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
+                channel_mix += (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), vc));
+            }
+            int32_t sample = channel_mix < -32767 ? -32767 : (channel_mix > 32767 ? 32767 : channel_mix);
+            uint32_t expected = ((uint32_t)(uint16_t)sample << 16) | (uint16_t)sample;
+            if (s_chainOutput[i] == expected) continue;
+            if (++failures <= 4) {
+                debugf("RSP chain FAIL[%u]: expected=%08lx actual=%08lx\n",
+                    (unsigned)i, (unsigned long)expected, (unsigned long)s_chainOutput[i]);
+            }
+        }
+        debugf("RSP chain (damp1->damp2->mix, one batch): %u/%u frames match CPU oracle\n",
+            (unsigned)(kMixSamples - failures), (unsigned)kMixSamples);
+    }
+
     // The dampen filters are ~30% of the audio fill on this platform (see
     // Audio.cpp's stage profiling), the largest single stage after the state
     // machine, so this is the number that decides whether the RSP chain is
@@ -514,6 +605,7 @@ void n64_audio_rsp_init() {
     n64_audio_rsp_test_waveforms();
     n64_audio_rsp_test_biquad();
     n64_audio_rsp_test_mix();
+    n64_audio_rsp_test_chain();
     n64_audio_rsp_benchmark_biquad();
     n64_audio_rsp_benchmark();
 }
