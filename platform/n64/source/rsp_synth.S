@@ -1113,9 +1113,10 @@ SynthBiquadLoop:
 #define vliml   $v20
 #define vnlimh  $v21    // -32767
 #define vnliml  $v22
-#define vm4095  $v23    // 0x0FFF, the distort remainder mask
-#define vk4681  $v24    // 0x1249, the distort level scale
-#define vseld   $v25    // per-lane distort enable
+#define vmf000  $v23    // 0xF000, variant A's magnitude mask
+#define vmf007  $v24    // 0xF007, variant B's mask
+#define vselA   $v25    // per-lane variant A enable
+#define vselB   $v28    // per-lane variant B enable
 #define vbits   $v26    // lane bit weights
 #define vdist   $v27    // the distorted sample
 
@@ -1166,11 +1167,16 @@ SynthCmd_MixBlock:
     lqv vbits, 0x00,t4
     srl t2, a2, 8
     andi t2, t2, 0xF
-    mtc2 t2, vseld.e0
-    vor  vseld, vzero, vseld.e0
-    vand vseld, vseld, vbits
-    vbroadcast vm4095, 0xFFF, t3
-    vbroadcast vk4681, 0x1249, t3
+    mtc2 t2, vselA.e0
+    vor  vselA, vzero, vselA.e0
+    vand vselA, vselA, vbits
+    srl t2, a2, 12
+    andi t2, t2, 0xF
+    mtc2 t2, vselB.e0
+    vor  vselB, vzero, vselB.e0
+    vand vselB, vselB, vbits
+    vbroadcast vmf000, 0xF000, t3
+    vbroadcast vmf007, 0xF007, t3
 
     li t5, %lo(SYNTH_MIX_BUFFER)
     li t6, %lo(MIX_OUT_BUFFER)
@@ -1207,22 +1213,28 @@ SynthMixLoop:
     vmrg  vfix, vfix, vzero
     vadd  vsamp, vscah, vfix
 
-    # Hardware distort, variant A: sample / 0x1000 * 0x1249, a ~4-bit crusher.
-    # The divide truncates toward zero in the C reference, which is NOT the
-    # arithmetic shift the accumulator hands back -- getting that wrong would
-    # put every negative non-multiple one whole level out, an error of 4681.
-    # So the same sign-and-remainder correction as above is applied to the
-    # shift. vscah/vscal are dead by here and get reused.
-    vmudm vscah, vsamp, K16             # floor(sample / 4096)
-    vand  vscal, vsamp, vm4095          # remainder, for the toward-zero fixup
+    # Hardware distort (PICO-8's 0x5f42). Both variants are bitmasks that
+    # clear low precision bits; neither rescales the result back toward full
+    # scale. Confirmed by recording PICO-8 0.2.7's own audio output: variant A
+    # produced exactly {0, +-4096, +-8192} from a sawtooth peaking at 10752,
+    # and variant B produced values of the form (top nibble | 0..7).
+    #
+    # A masks the *magnitude*, so it can never make a sample louder. B is a
+    # plain AND and is not sign-aware, so for negatives it rounds away from
+    # zero and can grow -- on the same input B reached -12288 where A stopped
+    # at -8192, which is what pins the two formulas apart. A wins when both
+    # bits are set, matching the reference's if/else-if.
+    vsubc vscah, vzero, vsamp           # -sample, modular
     vlt   vacc, vsamp, vzero
-    vmrg  vfix, vunit, vzero
-    vne   vacc, vscal, vzero
-    vmrg  vfix, vfix, vzero
-    vadd  vscah, vscah, vfix
-    vmudh vacc, vscah, vk4681
-    vsar  vdist, COP2_ACC_MD
-    vne   vacc, vseld, vzero
+    vmrg  vdist, vscah, vsamp           # |sample|
+    vand  vdist, vdist, vmf000
+    vsubc vscal, vzero, vdist
+    vlt   vacc, vsamp, vzero            # re-established rather than assumed
+    vmrg  vdist, vscal, vdist           # variant A
+    vand  vscah, vsamp, vmf007          # variant B
+    vne   vacc, vselB, vzero
+    vmrg  vsamp, vscah, vsamp
+    vne   vacc, vselA, vzero
     vmrg  vsamp, vdist, vsamp
 
     vlt   vacc, vsamp, vzero

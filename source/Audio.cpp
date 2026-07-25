@@ -1378,13 +1378,36 @@ void Audio::FillAudioBuffer(void *audioBuffer, size_t offset, size_t size){
             int16_t chan_sample = (int16_t)(32767.99f * std::clamp(value, -0.99f, 0.99f));
 
             // Apply hardware distort
+            // Both variants are pure bitmasks in real PICO-8 -- they clear
+            // low precision bits and leave the sample where it is. They do NOT
+            // rescale the quantized value back toward full scale, which is
+            // what this code used to do (/0x1000 * 0x1249); that made the
+            // effect louder as well as crunchier, and in the second variant it
+            // overflowed int16 and flipped sign on loud bass.
+            //
+            // Verified against PICO-8 0.2.7 by recording its own audio output
+            // (extcmd("audio_rec")) from a full-volume sawtooth and reading the
+            // sample values back: variant A produced exactly {0, +-4096, +-8192}
+            // and variant B produced values of the form (top nibble | 0..7).
+            // The old formula would have produced multiples of 4681, which
+            // appear nowhere in the recordings -- nor does the constant 0x1249
+            // appear anywhere in the PICO-8 binary.
             if (_memory->hwState.distort & (1 << chan))
             {
-                chan_sample = chan_sample / 0x1000 * 0x1249;
+                // Sign-magnitude: masks the magnitude, so the result can never
+                // grow. A plain AND would round away from zero for negatives
+                // and can *increase* magnitude -- the recording rules that out,
+                // since this variant never reached the -12288 that the plain-AND
+                // variant below does on the same input.
+                int32_t mag = chan_sample < 0 ? -(int32_t)chan_sample : (int32_t)chan_sample;
+                mag &= 0xf000;
+                chan_sample = (int16_t)(chan_sample < 0 ? -mag : mag);
             }
             else if (_memory->hwState.distort & (1 << (chan + 4)))
             {
-                chan_sample = (chan_sample - (chan_sample < 0 ? 0x1000 : 0)) / 0x1000 * 0x1249;
+                // Plain AND, deliberately not sign-aware -- that asymmetry is
+                // the difference between the two variants.
+                chan_sample = (int16_t)(chan_sample & 0xf007);
             }
             channel_mix += chan_sample;
         }
@@ -1664,13 +1687,36 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             int16_t chan_sample = (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), value_clamped));
 
             // Apply hardware distort
+            // Both variants are pure bitmasks in real PICO-8 -- they clear
+            // low precision bits and leave the sample where it is. They do NOT
+            // rescale the quantized value back toward full scale, which is
+            // what this code used to do (/0x1000 * 0x1249); that made the
+            // effect louder as well as crunchier, and in the second variant it
+            // overflowed int16 and flipped sign on loud bass.
+            //
+            // Verified against PICO-8 0.2.7 by recording its own audio output
+            // (extcmd("audio_rec")) from a full-volume sawtooth and reading the
+            // sample values back: variant A produced exactly {0, +-4096, +-8192}
+            // and variant B produced values of the form (top nibble | 0..7).
+            // The old formula would have produced multiples of 4681, which
+            // appear nowhere in the recordings -- nor does the constant 0x1249
+            // appear anywhere in the PICO-8 binary.
             if (_memory->hwState.distort & (1 << chan))
             {
-                chan_sample = chan_sample / 0x1000 * 0x1249;
+                // Sign-magnitude: masks the magnitude, so the result can never
+                // grow. A plain AND would round away from zero for negatives
+                // and can *increase* magnitude -- the recording rules that out,
+                // since this variant never reached the -12288 that the plain-AND
+                // variant below does on the same input.
+                int32_t mag = chan_sample < 0 ? -(int32_t)chan_sample : (int32_t)chan_sample;
+                mag &= 0xf000;
+                chan_sample = (int16_t)(chan_sample < 0 ? -mag : mag);
             }
             else if (_memory->hwState.distort & (1 << (chan + 4)))
             {
-                chan_sample = (chan_sample - (chan_sample < 0 ? 0x1000 : 0)) / 0x1000 * 0x1249;
+                // Plain AND, deliberately not sign-aware -- that asymmetry is
+                // the difference between the two variants.
+                chan_sample = (int16_t)(chan_sample & 0xf007);
             }
             channel_mix += chan_sample;
             AUDIO_STAGE_MARK(state);
@@ -1912,13 +1958,36 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 
             int16_t chan_sample = (int16_t)(32767.99f * std::clamp(value, -0.99f, 0.99f));
 
+            // Both variants are pure bitmasks in real PICO-8 -- they clear
+            // low precision bits and leave the sample where it is. They do NOT
+            // rescale the quantized value back toward full scale, which is
+            // what this code used to do (/0x1000 * 0x1249); that made the
+            // effect louder as well as crunchier, and in the second variant it
+            // overflowed int16 and flipped sign on loud bass.
+            //
+            // Verified against PICO-8 0.2.7 by recording its own audio output
+            // (extcmd("audio_rec")) from a full-volume sawtooth and reading the
+            // sample values back: variant A produced exactly {0, +-4096, +-8192}
+            // and variant B produced values of the form (top nibble | 0..7).
+            // The old formula would have produced multiples of 4681, which
+            // appear nowhere in the recordings -- nor does the constant 0x1249
+            // appear anywhere in the PICO-8 binary.
             if (_memory->hwState.distort & (1 << chan))
             {
-                chan_sample = chan_sample / 0x1000 * 0x1249;
+                // Sign-magnitude: masks the magnitude, so the result can never
+                // grow. A plain AND would round away from zero for negatives
+                // and can *increase* magnitude -- the recording rules that out,
+                // since this variant never reached the -12288 that the plain-AND
+                // variant below does on the same input.
+                int32_t mag = chan_sample < 0 ? -(int32_t)chan_sample : (int32_t)chan_sample;
+                mag &= 0xf000;
+                chan_sample = (int16_t)(chan_sample < 0 ? -mag : mag);
             }
             else if (_memory->hwState.distort & (1 << (chan + 4)))
             {
-                chan_sample = (chan_sample - (chan_sample < 0 ? 0x1000 : 0)) / 0x1000 * 0x1249;
+                // Plain AND, deliberately not sign-aware -- that asymmetry is
+                // the difference between the two variants.
+                chan_sample = (int16_t)(chan_sample & 0xf007);
             }
             channel_mix += chan_sample;
         }

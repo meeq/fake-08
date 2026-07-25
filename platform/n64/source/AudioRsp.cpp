@@ -592,7 +592,10 @@ namespace {
             12288, -12288, 20480, -20480, 28672, -28672, 32439, -32439,
             2048, -2048, 6000, -6000, 16000, -16000, 24000, -24000, 30000,
         };
-        constexpr uint8_t kMask = 0b0101;
+        // Variant A on channels 0 and 2, variant B on 1 and 3: both variants
+        // and both per-lane selects exercised in one block.
+        constexpr uint8_t kMaskA = 0b0101;
+        constexpr uint8_t kMaskB = 0b1010;
 
         // These are pre-scaling sample values, so feed them in as the Q16.16
         // value that scales to exactly that int16: v such that trunc(32767*v)
@@ -610,7 +613,8 @@ namespace {
 
         rspq_highpri_begin();
         rspq_write(s_synthOverlayId, 4, PhysicalAddr(s_mixOutput),
-            PhysicalAddr(s_mixInput), ((uint32_t)kMask << 8) | (uint32_t)kMixSamples);
+            PhysicalAddr(s_mixInput),
+            ((uint32_t)kMaskB << 12) | ((uint32_t)kMaskA << 8) | (uint32_t)kMixSamples);
         rspq_highpri_end();
         rspq_highpri_sync();
 
@@ -621,11 +625,16 @@ namespace {
                 fixed16_t v = lane_get(s_mixInput[i], chan);
                 fixed16_t vc = fixed16_clamp(v, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
                 int16_t cs = (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), vc));
-                if (kMask & (1 << chan)) {
+                if (kMaskA & (1 << chan)) {
                     int16_t before = cs;
-                    cs = cs / 0x1000 * 0x1249;   // the reference, verbatim
+                    int32_t mag = cs < 0 ? -(int32_t)cs : (int32_t)cs;
+                    mag &= 0xf000;
+                    cs = (int16_t)(cs < 0 ? -mag : mag);
                     distorted++;
                     if (cs == 0 && before != 0) zeroed++;
+                } else if (kMaskB & (1 << chan)) {
+                    cs = (int16_t)(cs & 0xf007);
+                    distorted++;
                 }
                 channel_mix += cs;
             }
