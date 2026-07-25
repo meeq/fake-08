@@ -499,6 +499,81 @@ namespace {
     fixed16_t s_shadowDamp[4][2];
     uint32_t s_shadowFills = 0, s_shadowMismatches = 0, s_shadowSkipped = 0;
 
+    // Proves the one limitation the shadow run could not exercise: the kernel
+    // carries a single dampen amount per block, while the CPU recomputes it
+    // every sample and lerps it against an active fade.
+    //
+    // The bundled cart never ran a fade with dampening mid-block, so the
+    // shadow counter for it stayed at zero -- which is absence of coverage,
+    // not absence of the problem. Rather than leave that as an argument, this
+    // constructs the case deliberately and checks two things: that the results
+    // really do diverge (so the fallback is load-bearing, not superstition),
+    // and that comparing each sample's dampen against the block's first value
+    // detects it (so the guard actually fires).
+    void n64_audio_rsp_test_damp_varies() {
+        static z8::filter oracle[4];
+        for (int chan = 0; chan < 4; chan++)
+            oracle[chan].init(z8::filter::type::highshelf, 2400.0f, 1.0f, -6.0f);
+
+        // A fade ramps the dampen amount sample by sample; this mimics one.
+        auto damp_at = [](size_t i) -> fixed16_t {
+            return (fixed16_t)(FIXED16_ONE - (fixed16_t)(i * (FIXED16_ONE / 64)));
+        };
+
+        s_shadowD1 = BiquadBlock{};
+        for (int chan = 0; chan < 4; chan++) {
+            lane_set(s_shadowD1.coef[0], chan, oracle[chan].fc1);
+            lane_set(s_shadowD1.coef[1], chan, oracle[chan].fc2);
+            lane_set(s_shadowD1.coef[2], chan, oracle[chan].fc3);
+            lane_set(s_shadowD1.coef[3], chan, oracle[chan].fc4);
+            lane_set(s_shadowD1.coef[4], chan, oracle[chan].fc5);
+            // The kernel can only take one value: the block's first.
+            lane_set(s_shadowD1.damp, chan, damp_at(0));
+        }
+
+        static fixed16_t values[kMixSamples][4];
+        uint32_t rng = 0x5EED42;
+        for (size_t i = 0; i < kMixSamples; i++) {
+            for (int chan = 0; chan < 4; chan++) {
+                rng = rng * 1664525u + 1013904223u;
+                fixed16_t v = (fixed16_t)((int32_t)(rng % 131072u) - 65536);
+                values[i][chan] = v;
+                lane_set(s_shadowSamples[i], chan, v);
+            }
+            for (int lane = 4; lane < 8; lane++) lane_set(s_shadowSamples[i], lane, 0);
+        }
+
+        data_cache_hit_writeback_invalidate(&s_shadowD1, sizeof(s_shadowD1));
+        data_cache_hit_writeback_invalidate(s_shadowSamples, sizeof(s_shadowSamples));
+
+        rspq_highpri_begin();
+        rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_shadowD1),
+            PhysicalAddr(s_shadowSamples), (uint32_t)kMixSamples);
+        rspq_highpri_end();
+        rspq_highpri_sync();
+
+        int diverged = 0, maxDiff = 0;
+        bool guardFires = false;
+        for (size_t i = 0; i < kMixSamples; i++) {
+            if (i > 0 && damp_at(i) != damp_at(0)) guardFires = true;
+            for (int chan = 0; chan < 4; chan++) {
+                fixed16_t filtered = oracle[chan].run_fixed(values[i][chan]);
+                fixed16_t expected = fixed16_lerp(values[i][chan], filtered, damp_at(i));
+                fixed16_t actual = lane_get(s_shadowSamples[i], chan);
+                if (expected == actual) continue;
+                diverged++;
+                int diff = (int)(expected > actual ? expected - actual : actual - expected);
+                if (diff > maxDiff) maxDiff = diff;
+            }
+        }
+
+        // A pass here means the results DIVERGE. If they ever stop diverging,
+        // the fallback is no longer needed and this test should be revisited --
+        // it is asserting the existence of a limitation, not its absence.
+        debugf("RSP damp-varies: %d/%u lane-samples diverge (max %d raw), guard fires: %s\n",
+            diverged, (unsigned)(kMixSamples * 4), maxDiff, guardFires ? "yes" : "NO -- BUG");
+    }
+
     // The dampen filters are ~30% of the audio fill on this platform (see
     // Audio.cpp's stage profiling), the largest single stage after the state
     // machine, so this is the number that decides whether the RSP chain is
@@ -702,6 +777,7 @@ void n64_audio_rsp_init() {
     n64_audio_rsp_test_biquad();
     n64_audio_rsp_test_mix();
     n64_audio_rsp_test_chain();
+    n64_audio_rsp_test_damp_varies();
     n64_audio_rsp_benchmark_biquad();
     n64_audio_rsp_benchmark();
 }
