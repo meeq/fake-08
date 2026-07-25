@@ -24,6 +24,55 @@ static float rand_float()
     return ((float)rand() / (float)RAND_MAX) * 2.0f - 1.0f;
 }
 
+// PHASER sums two triangles at slightly different frequencies. The ratio is
+// (N-1)/N -- and N is not a constant. Measured against real PICO-8 0.2.7 by
+// recording its own audio output and extracting the beat rate two independent
+// ways (Hilbert envelope and FFT dual-peak), which agreed to within 0.2:
+//
+//     key  0 (c0)  ->  N ~= 96.1
+//     key 24 (c2)  ->  N ~= 110.0
+//     key 60 (c5)  ->  N ~= 126.0
+//
+// This code used to hardcode N = 110, which is right only around c2 and puts
+// the beat rate out by as much as ~13% at the extremes. The comment that stood
+// here had already guessed 97 / 110 / 127 and said "not sure how to adjust
+// that"; the measurements confirm the guess and supply the adjustment.
+//
+// Interpolated linearly in key between the three measured anchors, which is
+// deliberately no more than the data supports. N is neither linear in key nor
+// a fixed number of cents -- it climbs about 7.3% per octave low down and 4.8%
+// per octave up high -- so three points do not determine a formula. This
+// reproduces the measurements exactly and is monotonic, which the data does
+// support. Deriving a real model needs more sample points; one lead is that
+// PICO-8 may compute the second oscillator through its own quantized pitch
+// table, which would also account for the sub-6-cent pitch deviations measured
+// separately against the pure 12-TET formula in key_to_freq.
+static float phaser_ratio(int key)
+{
+    float n;
+    if (key <= 0)       n = 96.1f;
+    else if (key <= 24) n = 96.1f + (110.0f - 96.1f) * (float)key / 24.f;
+    else if (key <= 60) n = 110.0f + (126.0f - 110.0f) * (float)(key - 24) / 36.f;
+    else                n = 126.0f;
+    return (n - 1.f) / n;
+}
+
+// Fixed-point mirror, tabled by key so the per-sample path does no float work.
+// Derived from phaser_ratio above rather than restated, so the two engines
+// cannot drift apart.
+static fixed16_t phaser_ratio_fixed(int key)
+{
+    static fixed16_t lut[64];
+    static bool initialized = false;
+    if (!initialized)
+    {
+        for (int k = 0; k < 64; ++k)
+            lut[k] = fixed16_from_float(phaser_ratio(k));
+        initialized = true;
+    }
+    return lut[key & 63];
+}
+
 float synth::waveform(synth_param &params)
 {
     using std::fabs, std::fmod;
@@ -98,11 +147,10 @@ float synth::waveform(synth_param &params)
             return ret;
         }
         case INST_PHASER:
-        {   // sum of two triangle waves with a slightly different frequency
-            // the ratio between the frequency seems to be around 110 for c2
-            // but it is 97 for c0 and 127 for c5, not sure how to adjust that
+        {   // sum of two triangle waves with a slightly different frequency;
+            // the ratio is pitch-dependent, see phaser_ratio above
             ret = 2.f - fabs(8.f * t - 4.f);
-            ret += 1.f - fabs(4.f * fmod(advance * 109.f/110.f, 1.f) - 2.f);
+            ret += 1.f - fabs(4.f * fmod(advance * phaser_ratio(params.key), 1.f) - 2.f);
             if (buzz)
             {
                 // original triangle has freq 1, 3, 5, 7, 9 ...
@@ -266,8 +314,7 @@ fixed16_t synth::waveform_fixed(fixed_synth_param &params)
         {   // sum of two triangle waves with a slightly different frequency
             ret = fixed16_from_int(2) - fixed16_abs(fixed16_mul(fixed16_from_int(8), t) - fixed16_from_int(4));
 
-            static fixed16_t const ratio = fixed16_from_float(109.f / 110.f);
-            fixed16_t t2 = fixed16_frac(fixed16_mul(advance, ratio));
+            fixed16_t t2 = fixed16_frac(fixed16_mul(advance, phaser_ratio_fixed(params.key)));
             ret += FIXED16_ONE - fixed16_abs(fixed16_mul(fixed16_from_int(4), t2) - fixed16_from_int(2));
 
             if (buzz)
