@@ -33,6 +33,27 @@ N64_CXXFLAGS += -D__N64__
 N64_CFLAGS += -Wno-error
 N64_CXXFLAGS += -Wno-error
 
+# Well-defined signed overflow. fix32.h's arithmetic is now written in the
+# unsigned domain so it no longer *needs* this, but z8lua is a Lua 5.2 fork
+# carrying plenty of code nobody has audited for overflow UB, and the fix32
+# wraparound semantics PICO-8 depends on are pervasive. Measured cost on
+# lvm.c (the file that matters): 8 instructions out of 2093, 0.4%. Cheap
+# insurance against another silent miscompile of the kind that got
+# luaV_execute deoptimized wholesale.
+N64_CFLAGS += -fwrapv
+N64_CXXFLAGS += -fwrapv
+
+# `make AUDIO_STRESS=1` forces both dampen stages on, ramping per sample and
+# offset per channel (see FAKE08_AUDIO_STRESS in Audio.cpp). Carts rarely use
+# dampening -- the bundled one never does -- which leaves the RSP biquads a
+# transparent passthrough and any verification of them vacuous. This is the
+# workload that makes them load-bearing. Debug only: it overrides what the
+# cart asked for, so it does not sound like the cart.
+ifdef AUDIO_STRESS
+N64_CFLAGS += -DFAKE08_AUDIO_STRESS
+N64_CXXFLAGS += -DFAKE08_AUDIO_STRESS
+endif
+
 CORE_SRCS = source/Audio.cpp source/cart.cpp source/emojiconversion.cpp \
             source/filehelpers.cpp source/filter.cpp source/fontdata.cpp \
             source/graphics.cpp source/hostCommonFunctions.cpp \
