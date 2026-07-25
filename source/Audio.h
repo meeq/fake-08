@@ -112,12 +112,62 @@ struct musicChannel_fixed {
     fixed16_t length = 0;
 };
 
+// Memo for the note-invariant half of update_sfx_state_fixed. Everything a
+// note contributes -- its key, frequency, volume, instrument, the SFX's
+// advance rate, its loop range and its end condition -- holds still for as
+// long as the *integer* part of the SFX offset does, which is at least 183
+// samples. It was being re-derived for every channel of every sample, note
+// data and all, and on N64 that made the state machine about half of an audio
+// fill that was itself 65% of the frame.
+//
+// What is deliberately not memoized: the per-sample effects. Slide, vibrato,
+// drop, fade in/out and both arpeggios all read the *fractional* part of the
+// offset, so their outputs are supposed to change every sample; those notes
+// still take the full path each time. Only `fx == FX_NO_EFFECT` gets the
+// fully-precomputed phase step.
+struct sfx_note_cache {
+    // Identity of the note this was built for. A mismatch on any of these
+    // rebuilds it.
+    bool valid = false;
+    int16_t sfx = -1;
+    int note_id = -1;
+    fixed16_t freq_factor = 0;
+    fixed16_t length = 0;
+    int32_t rate_denom = 0;
+    bool half_rate = false;
+    bool is_music = false;
+
+    // Derived from the SFX as a whole.
+    fixed16_t offset_per_second = 0;
+    fixed16_t offset_per_frame = 0;
+    fixed16_t loop_start = 0;
+    fixed16_t loop_end = 0;
+    fixed16_t loop_range = 0;
+    bool has_end = false;
+    fixed16_t end_time = 0;
+    int speed = 1;
+
+    // Derived from the note itself. base_freq is before the effect and before
+    // the half-rate halving; freq/phi_step are the finished values, valid only
+    // when fx is FX_NO_EFFECT.
+    int fx = 0;
+    uint8_t key = 0;
+    uint8_t instrument = 0;
+    uint8_t filters = 0;
+    bool custom = false;
+    fixed16_t base_freq = 0;
+    fixed16_t base_volume = 0;
+    fixed16_t freq = 0;
+    fixed16_t phi_step = 0;
+};
+
 struct sfx_state_fixed {
     int16_t sfx = -1;
     fixed16_t offset = 0;
     fixed16_t time = 0;
     int8_t prev_key = 0;
     fixed16_t prev_vol = 0;
+    sfx_note_cache note_cache;
 };
 
 struct sfxChannel_fixed {
@@ -168,6 +218,9 @@ class Audio {
     void update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
                                 fixed16_t freq_factor, fixed16_t length, bool is_music,
                                 bool can_loop, bool half_rate, int32_t rate_denom);
+    void rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_in_range,
+                            fixed16_t freq_factor, fixed16_t length, bool is_music,
+                            bool half_rate, int32_t rate_denom);
     fixed16_t get_synth_sample_fixed(z8::fixed_synth_param& params);
     void launch_sfx_fixed(int16_t sfx, int16_t chan, fixed16_t offset, fixed16_t length, bool is_music);
 

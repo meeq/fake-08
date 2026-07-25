@@ -645,11 +645,11 @@ namespace {
 
     // Toggled per fill on N64 so the memo can be A/B'd inside a single binary
     // (see FillAudioBufferFixed). Always on everywhere else.
-    bool g_audioRateMemo = true;
+    bool g_audioMemo = true;
 
     sfx_rate sfx_rate_for(int speed, int32_t rate_denom)
     {
-        if (!g_audioRateMemo)
+        if (!g_audioMemo)
         {
             fixed16_t const per_second = fixed16_div_int(fixed16_from_int(22050), 183 * speed);
             return { per_second, fixed16_div_int(per_second, rate_denom) };
@@ -683,7 +683,7 @@ namespace {
     // bit-identical.
     fixed16_t note_volume_fixed(int raw_volume)
     {
-        if (!g_audioRateMemo)
+        if (!g_audioMemo)
             return fixed16_div_int(fixed16_from_int(raw_volume & 7), 7);
 
         static fixed16_t table[8];
@@ -859,58 +859,60 @@ void Audio::update_sfx_state(sfx_state& cur_sfx, z8::synth_param& new_synth,
 // sample rate divisor (22050, or 44100 under half_rate) -- see the note on
 // fixed16_div_int in fixedpoint.h for why this isn't a precomputed Q16.16
 // reciprocal like the float path's inv_frames_per_second.
-void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
-                                    fixed16_t freq_factor, fixed16_t length, bool is_music,
-                                    bool can_loop, bool half_rate, int32_t rate_denom)
+// Rebuilds the note memo (see sfx_note_cache in Audio.h). Everything here was
+// previously redone for every channel of every sample; it only actually
+// changes when the note index does.
+void Audio::rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_in_range,
+                               fixed16_t freq_factor, fixed16_t length, bool is_music,
+                               bool half_rate, int32_t rate_denom)
 {
-    if (cur_sfx.sfx == -1) return;
+    struct sfx const& sfx_data = _memory->sfx[cur_sfx.sfx];
+    sfx_note_cache &memo = cur_sfx.note_cache;
 
-    int const index = cur_sfx.sfx;
-    assert(index >= 0 && index < 64);
-    struct sfx const& sfx_data = _memory->sfx[index];
+    memo.valid = true;
+    memo.sfx = cur_sfx.sfx;
+    memo.note_id = note_id;
+    memo.freq_factor = freq_factor;
+    memo.length = length;
+    memo.rate_denom = rate_denom;
+    memo.half_rate = half_rate;
+    memo.is_music = is_music;
 
     // Speed must be 1—255 otherwise the SFX is invalid
-    int const speed = std::max(1, (int)sfx_data.speed);
+    memo.speed = std::max(1, (int)sfx_data.speed);
 
-    fixed16_t const offset = cur_sfx.offset;
-    fixed16_t const time = cur_sfx.time;
+    // See sfx_rate_for: the per-speed/per-rate advance constants.
+    sfx_rate const rate = sfx_rate_for(memo.speed, rate_denom);
+    memo.offset_per_second = rate.per_second;
+    memo.offset_per_frame = rate.per_frame;
 
-    // See sfx_rate_for: these are the per-speed/per-rate advance constants,
-    // tabled rather than divided out again for every single sample.
-    sfx_rate const &rate = sfx_rate_for(speed, rate_denom);
-    fixed16_t const offset_per_second = rate.per_second;
-    fixed16_t const offset_per_frame = rate.per_frame;
-    fixed16_t next_offset = offset + offset_per_frame;
-    fixed16_t next_time = time + offset_per_frame;
+    // From the documentation: "Looping is turned off when the start index >=
+    // end index".
+    memo.loop_start = fixed16_from_int(sfx_data.loopRangeStart);
+    memo.loop_end = fixed16_from_int(sfx_data.loopRangeEnd);
+    memo.loop_range = fixed16_from_int(sfx_data.loopRangeEnd - sfx_data.loopRangeStart);
 
-    // Handle SFX loops. From the documentation: "Looping is turned
-    // off when the start index >= end index".
-    fixed16_t const loop_range = fixed16_from_int(sfx_data.loopRangeEnd - sfx_data.loopRangeStart);
-    if (loop_range > 0 && next_offset >= fixed16_from_int(sfx_data.loopRangeEnd) && can_loop)
-    {
-        fixed16_t rel = next_offset - fixed16_from_int(sfx_data.loopRangeStart);
-        next_offset = fixed16_fmod(rel, loop_range) + fixed16_from_int(sfx_data.loopRangeStart);
-    }
-
-    bool has_end = false;
-    fixed16_t end_time = fixed16_from_int(32);
+    memo.has_end = false;
+    memo.end_time = fixed16_from_int(32);
     if (length > 0)
     {
-        has_end = true;
-        end_time = length;
+        memo.has_end = true;
+        memo.end_time = length;
     }
     // in pico 8, strangely, len is not applied to musical sfx except for pattern len calculation
     // it's probably a bug
     if (!is_music && sfx_data.loopRangeEnd == 0 && sfx_data.loopRangeStart > 0)
     {
-        has_end = true;
-        end_time = std::min(end_time, fixed16_from_int(sfx_data.loopRangeStart));
+        memo.has_end = true;
+        memo.end_time = std::min(memo.end_time, memo.loop_start);
     }
     // if there is no loop, we end after the length
-    if (loop_range <= 0)
+    if (memo.loop_range <= 0)
     {
-        has_end = true;
-        // if not a music sfx, check where is the last note to early stop
+        memo.has_end = true;
+        // if not a music sfx, check where is the last note to early stop.
+        // This 32-note scan is the single most expensive thing in here, and it
+        // used to run once per channel per sample.
         if (!is_music)
         {
             int last_note = 0;
@@ -921,22 +923,98 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
                     last_note = std::min(32, n + 1);
                 }
             }
-            end_time = std::min(end_time, fixed16_from_int(last_note));
+            memo.end_time = std::min(memo.end_time, fixed16_from_int(last_note));
         }
     }
 
-    if (offset < fixed16_from_int(32))
+    if (!note_in_range)
     {
-        int const note_id = fixed16_to_int(offset);
+        // Past the end of the note array; the caller never reads the note
+        // fields in this case, but leave them inert rather than indexing
+        // notes[note_id] out of bounds to fill them.
+        memo.fx = FX_NO_EFFECT;
+        memo.base_volume = 0;
+        return;
+    }
+
+    memo.fx = sfx_data.notes[note_id].getEffect();
+    memo.key = sfx_data.notes[note_id].getKey();
+    memo.instrument = sfx_data.notes[note_id].getWaveform();
+    memo.custom = sfx_data.notes[note_id].getCustom();
+    memo.filters = sfx_data.filters;
+    memo.base_volume = note_volume_fixed(sfx_data.notes[note_id].getVolume());
+    memo.base_freq = fixed16_mul(key_to_freq_fixed(memo.key), freq_factor);
+
+    // Only meaningful without an effect -- every other effect recomputes freq
+    // from the offset's fractional part on each sample.
+    memo.freq = half_rate ? fixed16_mul(memo.base_freq, fixed16_from_float(0.5f)) : memo.base_freq;
+    memo.phi_step = fixed16_div_int(memo.freq, rate_denom);
+}
+
+void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
+                                    fixed16_t freq_factor, fixed16_t length, bool is_music,
+                                    bool can_loop, bool half_rate, int32_t rate_denom)
+{
+    if (cur_sfx.sfx == -1) return;
+
+    assert(cur_sfx.sfx >= 0 && cur_sfx.sfx < 64);
+    struct sfx const& sfx_data = _memory->sfx[cur_sfx.sfx];
+
+    fixed16_t const offset = cur_sfx.offset;
+    fixed16_t const time = cur_sfx.time;
+    int const note_id = fixed16_to_int(offset);
+    bool const note_in_range = offset < fixed16_from_int(32);
+
+    sfx_note_cache &memo = cur_sfx.note_cache;
+    // !g_audioMemo forces the rebuild every sample, which is what this
+    // function used to do unconditionally. That is the "off" arm of the A/B in
+    // FillAudioBufferFixed, not a correctness switch -- output is identical
+    // either way, only the work differs.
+    if (!g_audioMemo || !memo.valid || memo.note_id != note_id || memo.sfx != cur_sfx.sfx
+        || memo.freq_factor != freq_factor || memo.length != length
+        || memo.rate_denom != rate_denom || memo.half_rate != half_rate
+        || memo.is_music != is_music)
+    {
+        rebuild_note_cache(cur_sfx, note_id, note_in_range, freq_factor, length,
+                           is_music, half_rate, rate_denom);
+    }
+
+    fixed16_t const offset_per_second = memo.offset_per_second;
+    fixed16_t next_offset = offset + memo.offset_per_frame;
+    fixed16_t next_time = time + memo.offset_per_frame;
+
+    if (memo.loop_range > 0 && next_offset >= memo.loop_end && can_loop)
+    {
+        fixed16_t rel = next_offset - memo.loop_start;
+        next_offset = fixed16_fmod(rel, memo.loop_range) + memo.loop_start;
+    }
+
+    if (note_in_range)
+    {
         int const next_note_id = fixed16_to_int(next_offset);
+        int const speed = memo.speed;
 
-        uint8_t key = sfx_data.notes[note_id].getKey();
-        fixed16_t volume = note_volume_fixed(sfx_data.notes[note_id].getVolume());
-        fixed16_t freq = fixed16_mul(key_to_freq_fixed(key), freq_factor);
+        uint8_t key = memo.key;
+        fixed16_t volume = memo.base_volume;
 
-        if (volume > 0)
+        if (volume > 0 && memo.fx == FX_NO_EFFECT)
         {
-            int const fx = sfx_data.notes[note_id].getEffect();
+            // The whole point of the memo: no note lookup, no key_to_freq, no
+            // half-rate multiply and no divide for the phase step.
+            new_synth.key = key;
+            new_synth.freq = memo.freq;
+            new_synth.instrument = memo.instrument;
+            new_synth.custom = memo.custom;
+            new_synth.filters = memo.filters;
+            new_synth.volume = volume;
+            new_synth.is_music = is_music;
+
+            new_synth.phi = new_synth.phi + memo.phi_step;
+        }
+        else if (volume > 0)
+        {
+            fixed16_t freq = memo.base_freq;
+            int const fx = memo.fx;
 
             // Apply effect, if any
             switch (fx)
@@ -991,9 +1069,9 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
 
             new_synth.key = key;
             new_synth.freq = freq;
-            new_synth.instrument = sfx_data.notes[note_id].getWaveform();
-            new_synth.custom = sfx_data.notes[note_id].getCustom();
-            new_synth.filters = sfx_data.filters;
+            new_synth.instrument = memo.instrument;
+            new_synth.custom = memo.custom;
+            new_synth.filters = memo.filters;
             new_synth.volume = volume;
             new_synth.is_music = is_music;
 
@@ -1002,15 +1080,15 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
 
         if (next_note_id != note_id)
         {
-            cur_sfx.prev_key = sfx_data.notes[note_id].getKey();
-            cur_sfx.prev_vol = note_volume_fixed(sfx_data.notes[note_id].getVolume());
+            cur_sfx.prev_key = memo.key;
+            cur_sfx.prev_vol = memo.base_volume;
         }
     }
 
     cur_sfx.offset = next_offset;
     cur_sfx.time = next_time;
 
-    if (has_end && next_time >= end_time)
+    if (memo.has_end && next_time >= memo.end_time)
     {
         cur_sfx.sfx = -1;
     }
@@ -1338,6 +1416,18 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         return;
     }
 
+    // Drop the per-note memos at the start of every fill. A cart can poke SFX
+    // memory (notes, speed, loop range) from Lua between frames, and the memo
+    // keys on the SFX *index*, not its contents, so it would otherwise keep
+    // serving the old note until the note index happened to change. Lua cannot
+    // run during a fill, so one fill is exactly the window over which the data
+    // is guaranteed to hold still. Costs one rebuild per note per fill.
+    for (int chan = 0; chan < 4; ++chan)
+    {
+        _audioStateFixed._sfxChannels[chan].main_sfx.note_cache.valid = false;
+        _audioStateFixed._sfxChannels[chan].custom_sfx.note_cache.valid = false;
+    }
+
 #if defined(__N64__)
     // Paired A/B of the rate memo: flip it on and off on alternate fills and
     // time both halves in the same binary. Comparing two separately-compiled
@@ -1349,7 +1439,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // difference that survives is the memo's and nothing else. The memo is
     // bit-exact either way (see sfx_rate_for), so this changes timing only,
     // never output.
-    g_audioRateMemo = (s_audioStageProfile.calls & 1) == 0;
+    g_audioMemo = (s_audioStageProfile.calls & 1) == 0;
     uint32_t const fillStart = TICKS_READ();
 #endif
 
@@ -1581,16 +1671,16 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     {
         static uint32_t memoOn = 0, memoOff = 0, pairs = 0;
         uint32_t const elapsed = TICKS_SINCE(fillStart);
-        if (g_audioRateMemo) memoOn += elapsed; else memoOff += elapsed;
+        if (g_audioMemo) memoOn += elapsed; else memoOff += elapsed;
         if (++pairs >= 256) {
-            debugf("audio rate memo A/B: on=%dus off=%dus per fill (%lu fills each)\n",
+            debugf("audio memo A/B: on=%dus off=%dus per fill (%lu fills each)\n",
                 TIMER_MICROS(memoOn / (pairs / 2)), TIMER_MICROS(memoOff / (pairs / 2)),
                 pairs / 2);
             memoOn = memoOff = pairs = 0;
         }
         // Leave it on outside the measured window, so what actually ships is
         // the fast path rather than whichever parity the loop stopped at.
-        g_audioRateMemo = true;
+        g_audioMemo = true;
     }
 
     if (++s_audioStageProfile.calls >= 128) {
