@@ -574,6 +574,73 @@ namespace {
             diverged, (unsigned)(kMixSamples * 4), maxDiff, guardFires ? "yes" : "NO -- BUG");
     }
 
+    // Hardware distort (PICO-8's 0x5f42), variant A. Enabled on channels 0 and
+    // 2 only, so the per-lane select is exercised in both directions in the
+    // same block -- a mask that is all-on would pass just as well with the
+    // select stuck.
+    //
+    // The values are chosen, not random. The effect quantizes to levels of
+    // 4096 and the C reference divides *toward zero*, so everything that can
+    // go wrong lives at the level boundaries and around zero: +-4095/+-4096/
+    // +-4097 straddle a boundary, and the whole open interval (-4096, 4096)
+    // collapses to silence, which is the asymmetry an arithmetic shift would
+    // get wrong. Random sampling would hit these only by luck.
+    void n64_audio_rsp_test_distort() {
+        static const fixed16_t kEdges[] = {
+            0, 1, -1, 4095, 4096, 4097, -4095, -4096, -4097,
+            8191, 8192, 8193, -8191, -8192, -8193,
+            12288, -12288, 20480, -20480, 28672, -28672, 32439, -32439,
+            2048, -2048, 6000, -6000, 16000, -16000, 24000, -24000, 30000,
+        };
+        constexpr uint8_t kMask = 0b0101;
+
+        // These are pre-scaling sample values, so feed them in as the Q16.16
+        // value that scales to exactly that int16: v such that trunc(32767*v)
+        // is the edge. Dividing by 32767 in Q16.16 gets there.
+        for (size_t i = 0; i < kMixSamples; i++) {
+            for (int chan = 0; chan < 4; chan++) {
+                fixed16_t target = kEdges[(i + chan * 7) % (sizeof(kEdges) / sizeof(kEdges[0]))];
+                lane_set(s_mixInput[i], chan, fixed16_div_int(target << 16, 32767));
+            }
+            for (int lane = 4; lane < 8; lane++) lane_set(s_mixInput[i], lane, 0);
+        }
+
+        data_cache_hit_writeback_invalidate(s_mixInput, sizeof(s_mixInput));
+        data_cache_hit_writeback_invalidate(s_mixOutput, sizeof(s_mixOutput));
+
+        rspq_highpri_begin();
+        rspq_write(s_synthOverlayId, 4, PhysicalAddr(s_mixOutput),
+            PhysicalAddr(s_mixInput), ((uint32_t)kMask << 8) | (uint32_t)kMixSamples);
+        rspq_highpri_end();
+        rspq_highpri_sync();
+
+        int failures = 0, distorted = 0, zeroed = 0;
+        for (size_t i = 0; i < kMixSamples; i++) {
+            int32_t channel_mix = 0;
+            for (int chan = 0; chan < 4; chan++) {
+                fixed16_t v = lane_get(s_mixInput[i], chan);
+                fixed16_t vc = fixed16_clamp(v, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
+                int16_t cs = (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), vc));
+                if (kMask & (1 << chan)) {
+                    int16_t before = cs;
+                    cs = cs / 0x1000 * 0x1249;   // the reference, verbatim
+                    distorted++;
+                    if (cs == 0 && before != 0) zeroed++;
+                }
+                channel_mix += cs;
+            }
+            int32_t sample = channel_mix < -32767 ? -32767 : (channel_mix > 32767 ? 32767 : channel_mix);
+            uint32_t expected = ((uint32_t)(uint16_t)sample << 16) | (uint16_t)sample;
+            if (s_mixOutput[i] == expected) continue;
+            if (++failures <= 4) {
+                debugf("RSP distort FAIL[%u]: expected=%08lx actual=%08lx\n",
+                    (unsigned)i, (unsigned long)expected, (unsigned long)s_mixOutput[i]);
+            }
+        }
+        debugf("RSP distort: %u/%u frames match CPU oracle (%d values crushed, %d fell into the dead zone)\n",
+            (unsigned)(kMixSamples - failures), (unsigned)kMixSamples, distorted, zeroed);
+    }
+
     // The dampen filters are ~30% of the audio fill on this platform (see
     // Audio.cpp's stage profiling), the largest single stage after the state
     // machine, so this is the number that decides whether the RSP chain is
@@ -778,6 +845,7 @@ void n64_audio_rsp_init() {
     n64_audio_rsp_test_mix();
     n64_audio_rsp_test_chain();
     n64_audio_rsp_test_damp_varies();
+    n64_audio_rsp_test_distort();
     n64_audio_rsp_benchmark_biquad();
     n64_audio_rsp_benchmark();
 }

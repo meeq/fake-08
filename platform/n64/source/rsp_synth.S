@@ -20,6 +20,12 @@ RSPQ_EmptySavedState
     .align 4
 SYNTH_LANE_INDEX: .half 0, 1, 2, 3, 4, 5, 6, 7
 
+    # Lane bit weights, for turning a scalar per-channel bitmask into a
+    # per-lane select without eight scalar branches: vand against this, then
+    # vne against zero, leaves VCC holding "this lane is enabled".
+    .align 4
+SYNTH_LANE_BIT: .half 1, 2, 4, 8, 16, 32, 64, 128
+
 #define SYNTH_CHUNK_SIZE 512
 
     # Samples per SynthCmd_WaveformBlock invocation. Must match
@@ -1107,6 +1113,11 @@ SynthBiquadLoop:
 #define vliml   $v20
 #define vnlimh  $v21    // -32767
 #define vnliml  $v22
+#define vm4095  $v23    // 0x0FFF, the distort remainder mask
+#define vk4681  $v24    // 0x1249, the distort level scale
+#define vseld   $v25    // per-lane distort enable
+#define vbits   $v26    // lane bit weights
+#define vdist   $v27    // the distorted sample
 
     # v = min(v, bound): keep v when v - bound is negative.
 .macro clamp_upper vh, vl, bh, bl
@@ -1127,7 +1138,7 @@ SynthBiquadLoop:
 .endm
 
 SynthCmd_MixBlock:
-    move s7, a2
+    andi s7, a2, 0xFF               # sample count
 
     move s0, a1
     li s4, %lo(SYNTH_MIX_BUFFER)
@@ -1148,6 +1159,18 @@ SynthCmd_MixBlock:
     vor   vlimh, vzero, vzero
     vbroadcast vnliml, 0x8001, t3       # low half of -32767
     vnor  vnlimh, vzero, vzero
+
+    # Per-channel hardware distort (PICO-8's 0x5f42, low nibble). Turn the
+    # scalar mask into a per-lane select once, outside the loop.
+    li t4, %lo(SYNTH_LANE_BIT)
+    lqv vbits, 0x00,t4
+    srl t2, a2, 8
+    andi t2, t2, 0xF
+    mtc2 t2, vseld.e0
+    vor  vseld, vzero, vseld.e0
+    vand vseld, vseld, vbits
+    vbroadcast vm4095, 0xFFF, t3
+    vbroadcast vk4681, 0x1249, t3
 
     li t5, %lo(SYNTH_MIX_BUFFER)
     li t6, %lo(MIX_OUT_BUFFER)
@@ -1183,6 +1206,24 @@ SynthMixLoop:
     vne   vacc, vscal, vzero
     vmrg  vfix, vfix, vzero
     vadd  vsamp, vscah, vfix
+
+    # Hardware distort, variant A: sample / 0x1000 * 0x1249, a ~4-bit crusher.
+    # The divide truncates toward zero in the C reference, which is NOT the
+    # arithmetic shift the accumulator hands back -- getting that wrong would
+    # put every negative non-multiple one whole level out, an error of 4681.
+    # So the same sign-and-remainder correction as above is applied to the
+    # shift. vscah/vscal are dead by here and get reused.
+    vmudm vscah, vsamp, K16             # floor(sample / 4096)
+    vand  vscal, vsamp, vm4095          # remainder, for the toward-zero fixup
+    vlt   vacc, vsamp, vzero
+    vmrg  vfix, vunit, vzero
+    vne   vacc, vscal, vzero
+    vmrg  vfix, vfix, vzero
+    vadd  vscah, vscah, vfix
+    vmudh vacc, vscah, vk4681
+    vsar  vdist, COP2_ACC_MD
+    vne   vacc, vseld, vzero
+    vmrg  vsamp, vdist, vsamp
 
     vlt   vacc, vsamp, vzero
     vmrg  vsext, vallf, vzero
