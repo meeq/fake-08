@@ -5,6 +5,7 @@
 #include <libdragon.h>
 
 #include "../../../source/Audio.h"
+#include "../../../source/filter.h"
 #include "../../../source/fixedpoint.h"
 #include "../../../source/synth.h"
 
@@ -198,6 +199,162 @@ namespace {
         }
     }
 
+    // One vector register's worth of Q16.16: a signed high half and an
+    // unsigned low half, eight lanes each. Every RSP-side buffer in this file
+    // that carries Q16.16 uses this shape, because it is what the vector unit
+    // consumes without a transpose.
+    struct LanePair {
+        int16_t hi[8];
+        uint16_t lo[8];
+    };
+    static_assert(sizeof(LanePair) == 32, "must match the RSP's 8-lane hi/lo pair");
+
+    inline void lane_set(LanePair &p, int lane, fixed16_t v) {
+        p.hi[lane] = (int16_t)(v >> 16);
+        p.lo[lane] = (uint16_t)(v & 0xFFFF);
+    }
+    inline fixed16_t lane_get(LanePair const &p, int lane) {
+        return ((int32_t)p.hi[lane] << 16) | (uint32_t)p.lo[lane];
+    }
+
+    // Layout must match BIQUAD_BLOCK in rsp_synth.S.
+    struct BiquadBlock {
+        LanePair coef[5];   // fc1..fc5
+        LanePair state[4];  // flinput, fllinput, floutput, flloutput
+    };
+    static_assert(sizeof(BiquadBlock) == 288, "must match RSP BIQUAD_BLOCK layout");
+
+    // Must match SYNTH_BIQUAD_SAMPLES in rsp_synth.S.
+    constexpr size_t kBiquadSamples = 32;
+
+    alignas(16) BiquadBlock s_biquadBlock;
+    alignas(16) LanePair s_biquadSamples[kBiquadSamples];
+
+    // Checks the 8-lane biquad kernel against filter::run_fixed. This is the
+    // most demanding bit-exactness check in this file: unlike the oscillator,
+    // whose constants all fit in 16 bits, biquad coefficients reach ~4, so
+    // every product needs a full 32x32 chain -- and all five have to be
+    // truncated *separately* before summing, which is the part that would
+    // silently drift if the kernel folded them into one accumulator.
+    void n64_audio_rsp_test_biquad() {
+        static z8::filter oracle[8];
+
+        // Eight deliberately different filters. Identical ones would hide a
+        // lane mix-up completely, and the mixture of shelf and lowpass spreads
+        // the coefficients across both signs and both sides of magnitude 1.
+        for (int lane = 0; lane < 8; lane++) {
+            oracle[lane].init(lane < 4 ? z8::filter::type::highshelf : z8::filter::type::lpf,
+                              1200.0f + 300.0f * lane, 1.0f, -6.0f + 1.5f * lane);
+        }
+
+        for (int lane = 0; lane < 8; lane++) {
+            lane_set(s_biquadBlock.coef[0], lane, oracle[lane].fc1);
+            lane_set(s_biquadBlock.coef[1], lane, oracle[lane].fc2);
+            lane_set(s_biquadBlock.coef[2], lane, oracle[lane].fc3);
+            lane_set(s_biquadBlock.coef[3], lane, oracle[lane].fc4);
+            lane_set(s_biquadBlock.coef[4], lane, oracle[lane].fc5);
+            lane_set(s_biquadBlock.state[0], lane, oracle[lane].flinput);
+            lane_set(s_biquadBlock.state[1], lane, oracle[lane].fllinput);
+            lane_set(s_biquadBlock.state[2], lane, oracle[lane].floutput);
+            lane_set(s_biquadBlock.state[3], lane, oracle[lane].flloutput);
+        }
+
+        // Pseudo-random input rather than a ramp: a biquad fed a smooth ramp
+        // barely exercises the sign and carry paths, which is exactly where a
+        // 32-bit hi/lo split goes wrong. Kept inside roughly +-1.0, the range
+        // the real engine works in.
+        static fixed16_t inputs[kBiquadSamples][8];
+        uint32_t rng = 0x1234567;
+        for (size_t i = 0; i < kBiquadSamples; i++) {
+            for (int lane = 0; lane < 8; lane++) {
+                rng = rng * 1664525u + 1013904223u;
+                inputs[i][lane] = (fixed16_t)((int32_t)(rng >> 15) - 65536);
+                lane_set(s_biquadSamples[i], lane, inputs[i][lane]);
+            }
+        }
+
+        // Both buffers are written by the RSP, so both are evicted before the
+        // dispatch, never after -- see n64_audio_rsp_test_waveforms.
+        data_cache_hit_writeback_invalidate(&s_biquadBlock, sizeof(s_biquadBlock));
+        data_cache_hit_writeback_invalidate(s_biquadSamples, sizeof(s_biquadSamples));
+
+        rspq_highpri_begin();
+        rspq_write(s_synthOverlayId, 3,
+            PhysicalAddr(&s_biquadBlock),
+            PhysicalAddr(s_biquadSamples),
+            (uint32_t)kBiquadSamples);
+        rspq_highpri_end();
+        rspq_highpri_sync();
+
+        int failures = 0;
+        for (size_t i = 0; i < kBiquadSamples; i++) {
+            for (int lane = 0; lane < 8; lane++) {
+                fixed16_t expected = oracle[lane].run_fixed(inputs[i][lane]);
+                fixed16_t actual = lane_get(s_biquadSamples[i], lane);
+                if (actual == expected) continue;
+                if (++failures <= 4) {
+                    debugf("RSP biquad FAIL[s=%u,l=%d]: in=%d expected=%d actual=%d\n",
+                        (unsigned)i, lane, (int)inputs[i][lane], (int)expected, (int)actual);
+                }
+            }
+        }
+
+        // The filters carry state, so a kernel that got the arithmetic right
+        // but failed to write its state back would still pass the sample
+        // comparison above on a single block. Check it explicitly.
+        int stateFailures = 0;
+        for (int lane = 0; lane < 8; lane++) {
+            if (lane_get(s_biquadBlock.state[0], lane) != oracle[lane].flinput) stateFailures++;
+            if (lane_get(s_biquadBlock.state[1], lane) != oracle[lane].fllinput) stateFailures++;
+            if (lane_get(s_biquadBlock.state[2], lane) != oracle[lane].floutput) stateFailures++;
+            if (lane_get(s_biquadBlock.state[3], lane) != oracle[lane].flloutput) stateFailures++;
+        }
+
+        debugf("RSP biquad: %u/%u lane-samples match CPU oracle, state %d/32 wrong\n",
+            (unsigned)(kBiquadSamples * 8 - failures), (unsigned)(kBiquadSamples * 8),
+            stateFailures);
+    }
+
+    // The dampen filters are ~30% of the audio fill on this platform (see
+    // Audio.cpp's stage profiling), the largest single stage after the state
+    // machine, so this is the number that decides whether the RSP chain is
+    // worth building out. Batched rather than dispatch-and-wait per block,
+    // since a real fill wants a whole buffer at once.
+    void n64_audio_rsp_benchmark_biquad() {
+        constexpr int kBlocks = 32;
+        constexpr int kTotal = kBlocks * (int)kBiquadSamples;
+        static z8::filter cpuFilters[8];
+        for (int lane = 0; lane < 8; lane++) {
+            cpuFilters[lane].init(lane < 4 ? z8::filter::type::highshelf : z8::filter::type::lpf,
+                                  1200.0f + 300.0f * lane, 1.0f, -6.0f + 1.5f * lane);
+        }
+
+        fixed16_t acc = 0;
+        uint32_t start = TICKS_READ();
+        for (int i = 0; i < kTotal; i++) {
+            for (int lane = 0; lane < 8; lane++) {
+                acc += cpuFilters[lane].run_fixed((fixed16_t)((i * 7919) & 0xFFFF) - 32768);
+            }
+        }
+        int cpuTicks = TICKS_SINCE(start);
+
+        start = TICKS_READ();
+        data_cache_hit_writeback_invalidate(&s_biquadBlock, sizeof(s_biquadBlock));
+        data_cache_hit_writeback_invalidate(s_biquadSamples, sizeof(s_biquadSamples));
+        rspq_highpri_begin();
+        for (int block = 0; block < kBlocks; block++) {
+            rspq_write(s_synthOverlayId, 3,
+                PhysicalAddr(&s_biquadBlock), PhysicalAddr(s_biquadSamples),
+                (uint32_t)kBiquadSamples);
+        }
+        rspq_highpri_end();
+        rspq_highpri_sync();
+        int rspTicks = TICKS_SINCE(start);
+
+        debugf("RSP biquad bench, %d samples x 8 filters: cpu=%dus rsp=%dus (sum=%d)\n",
+            kTotal, TIMER_MICROS(cpuTicks), TIMER_MICROS(rspTicks), (int)acc);
+    }
+
     // Bit-exactness says nothing about throughput, and throughput is the only
     // reason to move this work off the CPU at all. An 8-lane vector unit only
     // pays off if the per-block dispatch and DMA round trip don't eat the
@@ -266,6 +423,8 @@ void n64_audio_rsp_init() {
 
     n64_audio_rsp_test_fixed_mul();
     n64_audio_rsp_test_waveforms();
+    n64_audio_rsp_test_biquad();
+    n64_audio_rsp_benchmark_biquad();
     n64_audio_rsp_benchmark();
 }
 

@@ -9,6 +9,7 @@ RSPQ_BeginOverlayHeader
     RSPQ_DefineCommand SynthCmd_Passthrough, 12
     RSPQ_DefineCommand SynthCmd_TestFixedMul, 8
     RSPQ_DefineCommand SynthCmd_WaveformBlock, 16
+    RSPQ_DefineCommand SynthCmd_BiquadBlock, 12
 RSPQ_EndOverlayHeader
 
 RSPQ_EmptySavedState
@@ -33,6 +34,23 @@ SYNTH_LANE_INDEX: .half 0, 1, 2, 3, 4, 5, 6, 7
     # dispatch-bound -- and DMEM is only 4K in total.
 #define SYNTH_WAVE_SAMPLES 256
 
+    # Samples per SynthCmd_BiquadBlock invocation. Each one is eight lanes of
+    # Q16.16 held as a hi[8]/lo[8] pair, so 32 bytes -- which is why this is
+    # capped by the oscillator's staging buffer rather than chosen freely.
+    # DMEM is 4K in total and rspq wants a share of it, so the biquad block
+    # borrows SYNTH_WAVE_BUFFER instead of claiming its own: the two commands
+    # are never in flight at the same time (rspq runs one command to
+    # completion before the next), so nothing is live across the reuse.
+#define SYNTH_BIQUAD_SAMPLES 32
+#define BIQUAD_SAMPLE_BUFFER SYNTH_WAVE_BUFFER
+
+    # Coefficient + state block, matching struct BiquadBlock in AudioRsp.cpp.
+    # Five coefficients then four state words, each an 8-lane hi[8]/lo[8]
+    # pair. Coefficients are read-only; only the state tail is written back.
+#define BIQUAD_STATE_OFFSET 160
+#define BIQUAD_STATE_SIZE   128
+#define BIQUAD_BLOCK_SIZE   (BIQUAD_STATE_OFFSET + BIQUAD_STATE_SIZE)
+
     .bss
     .align 3
 SYNTH_CHUNK_BUFFER: .ds.b SYNTH_CHUNK_SIZE
@@ -42,6 +60,9 @@ TESTMUL_BUFFER: .ds.b 32
 
     .align 4
 SYNTH_WAVE_BUFFER: .ds.b (SYNTH_WAVE_SAMPLES * 2 * 2)
+
+    .align 4
+BIQUAD_BLOCK: .ds.b BIQUAD_BLOCK_SIZE
 
     .text
 
@@ -819,6 +840,180 @@ SynthWaveBlockStore:
 
     add s0, a0, t1
     li s4, %lo(SYNTH_WAVE_BUFFER + SYNTH_WAVE_SAMPLES * 2)
+    jal DMAOut
+    addi t0, t1, -1
+
+    j RSPQ_Loop
+    nop
+
+    #############################################################
+    # SynthCmd_BiquadBlock
+    #
+    # Runs eight independent biquads -- one per vector lane -- over a block of
+    # samples, bit-exact against filter::run_fixed (source/filter.cpp):
+    #
+    #   out = c1*in + c2*lin + c3*llin - c4*lout - c5*llout
+    #
+    # Eight lanes is exactly the shape the audio chain wants: four channels
+    # times two dampen stages. They are not eight *independent* filters there
+    # -- damp2 consumes damp1's output -- so the caller runs this twice with
+    # four lanes live each time. The kernel itself does not care; it just runs
+    # whatever eight filters it is handed.
+    #
+    # Each of the five products is truncated *separately*, because that is what
+    # fixed16_mul does before they are summed. Accumulating all five into one
+    # RSP accumulator would floor their sum instead, which differs whenever the
+    # discarded fractions carry past 1 -- so this is five independent 32x32
+    # chains plus explicit 32-bit adds, not one long multiply-accumulate. That
+    # is the whole reason this kernel is as long as it is.
+    #
+    # The 32x32 chain is exact for (a*b)>>16. The four partial products land at
+    # exactly the right accumulator weights, and the only rounding is the
+    # >>16 of the unsigned lo*lo term, which matches the arithmetic shift in
+    # fixed16_mul. Unlike the oscillator's constants, the full 32x32 form is
+    # needed here: biquad coefficients routinely exceed magnitude 0.5 (they
+    # reach ~4), so neither operand fits the 16-bit shortcut.
+    #
+    # ARGS:
+    #   a0: RDRAM addr of the coefficient+state block (BIQUAD_BLOCK_SIZE bytes)
+    #   a1: RDRAM addr of the sample block, filtered in place
+    #   a2: sample count (<= SYNTH_BIQUAD_SAMPLES)
+    #############################################################
+
+#define vc1h    $v01
+#define vc1l    $v02
+#define vc2h    $v03
+#define vc2l    $v04
+#define vc3h    $v05
+#define vc3l    $v06
+#define vc4h    $v07
+#define vc4l    $v08
+#define vc5h    $v09
+#define vc5l    $v10
+#define vlih    $v11    // linput
+#define vlil    $v12
+#define vllih   $v13    // llinput
+#define vllil   $v14
+#define vloh    $v15    // loutput
+#define vlol    $v16
+#define vlloh   $v17    // lloutput
+#define vllol   $v18
+#define vinh    $v19    // the sample being filtered
+#define vinl    $v20
+#define vph     $v21    // one product, before it joins the sum
+#define vpl     $v22
+#define vsh     $v23    // the running sum, i.e. the output
+#define vsl     $v24
+
+    # One product of the biquad: dst = (src * coef) >> 16, truncated on its
+    # own, as a Q16.16 hi/lo pair.
+.macro biquad_mul dsth, dstl, srch, srcl, coefh, coefl
+    vmudl vacc, \srcl, \coefl
+    vmadm vacc, \srch, \coefl
+    vmadn vacc, \srcl, \coefh
+    vmadh vacc, \srch, \coefh
+    vsar \dstl, COP2_ACC_LO
+    vsar \dsth, COP2_ACC_MD
+.endm
+
+SynthCmd_BiquadBlock:
+    move s7, a2
+
+    move s0, a0
+    li s4, %lo(BIQUAD_BLOCK)
+    jal DMAIn
+    li t0, BIQUAD_BLOCK_SIZE - 1
+
+    # 32 bytes per sample: hi[8] then lo[8].
+    sll t1, s7, 5
+    move s0, a1
+    li s4, %lo(BIQUAD_SAMPLE_BUFFER)
+    jal DMAIn
+    addi t0, t1, -1
+
+    li t4, %lo(BIQUAD_BLOCK)
+    lqv vc1h,  0x00,t4
+    lqv vc1l,  0x10,t4
+    lqv vc2h,  0x20,t4
+    lqv vc2l,  0x30,t4
+    lqv vc3h,  0x40,t4
+    lqv vc3l,  0x50,t4
+    lqv vc4h,  0x60,t4
+    lqv vc4l,  0x70,t4
+    lqv vc5h,  0x80,t4
+    lqv vc5l,  0x90,t4
+    lqv vlih,  0xA0,t4
+    lqv vlil,  0xB0,t4
+    lqv vllih, 0xC0,t4
+    lqv vllil, 0xD0,t4
+    lqv vloh,  0xE0,t4
+    lqv vlol,  0xF0,t4
+    lqv vlloh, 0x100,t4
+    lqv vllol, 0x110,t4
+
+    li t5, %lo(BIQUAD_SAMPLE_BUFFER)
+    move t8, s7
+
+SynthBiquadLoop:
+    lqv vinh, 0x00,t5
+    lqv vinl, 0x10,t5
+
+    biquad_mul vsh, vsl, vinh, vinl, vc1h, vc1l
+
+    biquad_mul vph, vpl, vlih, vlil, vc2h, vc2l
+    vaddc vsl, vsl, vpl
+    vadd  vsh, vsh, vph
+
+    biquad_mul vph, vpl, vllih, vllil, vc3h, vc3l
+    vaddc vsl, vsl, vpl
+    vadd  vsh, vsh, vph
+
+    biquad_mul vph, vpl, vloh, vlol, vc4h, vc4l
+    vsubc vsl, vsl, vpl
+    vsub  vsh, vsh, vph
+
+    biquad_mul vph, vpl, vlloh, vllol, vc5h, vc5l
+    vsubc vsl, vsl, vpl
+    vsub  vsh, vsh, vph
+
+    # Shift the delay line along. Order matters: the older word has to be
+    # copied before the newer one overwrites it.
+    vor vllih, vzero, vlih
+    vor vllil, vzero, vlil
+    vor vlih,  vzero, vinh
+    vor vlil,  vzero, vinl
+    vor vlloh, vzero, vloh
+    vor vllol, vzero, vlol
+    vor vloh,  vzero, vsh
+    vor vlol,  vzero, vsl
+
+    sqv vsh, 0x00,t5
+    sqv vsl, 0x10,t5
+
+    addi t8, t8, -1
+    bgtz t8, SynthBiquadLoop
+    addi t5, t5, 32
+
+    # Only the state tail goes back; the coefficients were never written.
+    li t4, %lo(BIQUAD_BLOCK)
+    sqv vlih,  0xA0,t4
+    sqv vlil,  0xB0,t4
+    sqv vllih, 0xC0,t4
+    sqv vllil, 0xD0,t4
+    sqv vloh,  0xE0,t4
+    sqv vlol,  0xF0,t4
+    sqv vlloh, 0x100,t4
+    sqv vllol, 0x110,t4
+
+    sll t1, s7, 5
+
+    addi s0, a0, BIQUAD_STATE_OFFSET
+    li s4, %lo(BIQUAD_BLOCK + BIQUAD_STATE_OFFSET)
+    jal DMAOut
+    li t0, BIQUAD_STATE_SIZE - 1
+
+    move s0, a1
+    li s4, %lo(BIQUAD_SAMPLE_BUFFER)
     jal DMAOut
     addi t0, t1, -1
 
