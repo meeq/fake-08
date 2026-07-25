@@ -14,6 +14,7 @@
 
 #if defined(__N64__)
 #include <libdragon.h>
+#include "../platform/n64/source/AudioRsp.h"
 
 // Where the N64's audio budget actually goes. libdragon's profile.h puts
 // FillAudioBufferFixed at ~65% of a whole frame (vm.cpp's kProfileAudio),
@@ -1644,6 +1645,14 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             ++channel_state.reverb_index;
             AUDIO_STAGE_MARK(reverb);
 
+#if defined(__N64__)
+            // Shadow-capture the value entering the dampen filters, so the RSP
+            // chain can be checked against the live engine on real cart audio
+            // rather than only on synthetic blocks. Purely observational.
+            n64_audio_rsp_shadow_sample(chan, i, value, chan_damp1_value, chan_damp2_value,
+                                        &shared_filters.damp1, &shared_filters.damp2);
+#endif
+
             fixed16_t value_damp1 = shared_filters.damp1.run_fixed(value);
             if (chan_damp1_value > 0) value = fixed16_lerp(value, value_damp1, chan_damp1_value);
 
@@ -1674,6 +1683,8 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     }
 
 #if defined(__N64__)
+    n64_audio_rsp_shadow_verify(buffer, size);
+
     {
         static uint32_t memoOn = 0, memoOff = 0, pairs = 0;
         uint32_t const elapsed = TICKS_SINCE(fillStart);

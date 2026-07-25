@@ -491,6 +491,14 @@ namespace {
             (unsigned)(kMixSamples - failures), (unsigned)kMixSamples);
     }
 
+    // --- Shadow validation state (see AudioRsp.h) ------------------------
+    alignas(16) BiquadBlock s_shadowD1, s_shadowD2;
+    alignas(16) LanePair s_shadowSamples[kMixSamples];
+    alignas(8) uint32_t s_shadowOutput[kMixSamples];
+    bool s_shadowDampVaries = false;
+    fixed16_t s_shadowDamp[4][2];
+    uint32_t s_shadowFills = 0, s_shadowMismatches = 0, s_shadowSkipped = 0;
+
     // The dampen filters are ~30% of the audio fill on this platform (see
     // Audio.cpp's stage profiling), the largest single stage after the state
     // machine, so this is the number that decides whether the RSP chain is
@@ -591,6 +599,94 @@ namespace {
         debugf("RSP bench, %d triangle samples: cpu=%dus rsp_per_block=%dus rsp_batched=%dus (sum=%d)\n",
             kSamples, TIMER_MICROS(cpuTicks), TIMER_MICROS(rspPerBlockTicks),
             TIMER_MICROS(rspBatchedTicks), (int)acc);
+    }
+}
+
+void n64_audio_rsp_shadow_sample(int chan, size_t index, fixed16_t value,
+                                 fixed16_t damp1, fixed16_t damp2,
+                                 const z8::filter *f1, const z8::filter *f2) {
+    if (index >= kMixSamples) return;
+
+    if (index == 0) {
+        if (chan == 0) s_shadowDampVaries = false;
+        // Snapshot the filters before this block runs. The CPU is about to
+        // advance their state, so this is the only moment the RSP's starting
+        // point is available.
+        lane_set(s_shadowD1.coef[0], chan, f1->fc1);
+        lane_set(s_shadowD1.coef[1], chan, f1->fc2);
+        lane_set(s_shadowD1.coef[2], chan, f1->fc3);
+        lane_set(s_shadowD1.coef[3], chan, f1->fc4);
+        lane_set(s_shadowD1.coef[4], chan, f1->fc5);
+        lane_set(s_shadowD1.state[0], chan, f1->flinput);
+        lane_set(s_shadowD1.state[1], chan, f1->fllinput);
+        lane_set(s_shadowD1.state[2], chan, f1->floutput);
+        lane_set(s_shadowD1.state[3], chan, f1->flloutput);
+        lane_set(s_shadowD2.coef[0], chan, f2->fc1);
+        lane_set(s_shadowD2.coef[1], chan, f2->fc2);
+        lane_set(s_shadowD2.coef[2], chan, f2->fc3);
+        lane_set(s_shadowD2.coef[3], chan, f2->fc4);
+        lane_set(s_shadowD2.coef[4], chan, f2->fc5);
+        lane_set(s_shadowD2.state[0], chan, f2->flinput);
+        lane_set(s_shadowD2.state[1], chan, f2->fllinput);
+        lane_set(s_shadowD2.state[2], chan, f2->floutput);
+        lane_set(s_shadowD2.state[3], chan, f2->flloutput);
+        lane_set(s_shadowD1.damp, chan, damp1);
+        lane_set(s_shadowD2.damp, chan, damp2);
+        s_shadowDamp[chan][0] = damp1;
+        s_shadowDamp[chan][1] = damp2;
+        for (int lane = 4; lane < 8; lane++) {
+            lane_set(s_shadowD1.damp, lane, 0);
+            lane_set(s_shadowD2.damp, lane, 0);
+        }
+    } else if (damp1 != s_shadowDamp[chan][0] || damp2 != s_shadowDamp[chan][1]) {
+        // The kernel carries one dampen amount for a whole block, but the CPU
+        // recomputes it per sample and lerps it against the fade. When a fade
+        // is running mid-block the two cannot agree, and that is a real
+        // limitation to record rather than a mismatch to explain away.
+        s_shadowDampVaries = true;
+    }
+
+    lane_set(s_shadowSamples[index], chan, value);
+    for (int lane = 4; lane < 8; lane++) lane_set(s_shadowSamples[index], lane, 0);
+}
+
+void n64_audio_rsp_shadow_verify(const void *cpuOutput, size_t size) {
+    if (size < kMixSamples) return;
+    s_shadowFills++;
+
+    if (s_shadowDampVaries) {
+        s_shadowSkipped++;
+    } else {
+        data_cache_hit_writeback_invalidate(&s_shadowD1, sizeof(s_shadowD1));
+        data_cache_hit_writeback_invalidate(&s_shadowD2, sizeof(s_shadowD2));
+        data_cache_hit_writeback_invalidate(s_shadowSamples, sizeof(s_shadowSamples));
+        data_cache_hit_writeback_invalidate(s_shadowOutput, sizeof(s_shadowOutput));
+
+        rspq_highpri_begin();
+        rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_shadowD1),
+            PhysicalAddr(s_shadowSamples), (uint32_t)kMixSamples);
+        rspq_write(s_synthOverlayId, 3, PhysicalAddr(&s_shadowD2),
+            PhysicalAddr(s_shadowSamples), (uint32_t)kMixSamples);
+        rspq_write(s_synthOverlayId, 4, PhysicalAddr(s_shadowOutput),
+            PhysicalAddr(s_shadowSamples), (uint32_t)kMixSamples);
+        rspq_highpri_end();
+        rspq_highpri_sync();
+
+        const uint32_t *cpu = (const uint32_t *)cpuOutput;
+        for (size_t i = 0; i < kMixSamples; i++) {
+            if (cpu[i] == s_shadowOutput[i]) continue;
+            if (s_shadowMismatches++ < 4) {
+                debugf("RSP shadow MISMATCH fill=%lu frame=%u cpu=%08lx rsp=%08lx\n",
+                    s_shadowFills, (unsigned)i, (unsigned long)cpu[i],
+                    (unsigned long)s_shadowOutput[i]);
+            }
+            break;
+        }
+    }
+
+    if ((s_shadowFills % 128) == 0) {
+        debugf("RSP shadow: %lu fills, %lu with a mismatched frame, %lu skipped (per-sample dampen)\n",
+            s_shadowFills, s_shadowMismatches, s_shadowSkipped);
     }
 }
 
