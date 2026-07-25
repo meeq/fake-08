@@ -592,16 +592,9 @@ int mset(lua_State *L) {
 }
 
 int gfx_map(lua_State *L) {
-    const bool bigMap = _ramForLuaApi->hwState.mapMemMapping >= 0x80;
-	const int bigMapLocation = _ramForLuaApi->hwState.mapMemMapping << 8;
-	const int mapSize = bigMap 
-		? 0x10000 - bigMapLocation
-		: 8192;
+    const Graphics::MapGeometry& geo = _graphicsForLuaApi->getMapGeometry();
 
-	const int mapW = _ramForLuaApi->hwState.widthOfTheMap == 0 ? 256 : _ramForLuaApi->hwState.widthOfTheMap;
-	const int mapH = mapSize / mapW;
-
-    int celx = 0, cely = 0, sx = 0, sy = 0, celw = mapW, celh = mapH, argc;
+    int celx = 0, cely = 0, sx = 0, sy = 0, celw = geo.mapW, celh = geo.mapH, argc;
     argc = lua_gettop(L);
     if (argc > 0) {
         celx = lua_tonumber(L,1);

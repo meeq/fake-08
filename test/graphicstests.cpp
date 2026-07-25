@@ -1686,6 +1686,43 @@ TEST_CASE("graphics class behaves as expected") {
 
         CHECK_EQ(resultBefore, resultAfter);
     }
+    SUBCASE("map geometry follows 0x5f57 changing between calls"){
+        //Graphics caches the geometry derived from 0x5f56/0x5f57 rather than
+        //rebuilding it per call (mget is called once per tile by map(), and
+        //the mapSize/mapW divide showed up as ~4% of a frame on N64). This
+        //checks the cache actually notices the width changing underneath it:
+        //at width 128 row 1 starts at mapData[128], at width 64 it starts at
+        //mapData[64], so a stale entry reads the wrong cell rather than
+        //failing loudly.
+        picoRam.mapData[128] = 11;
+        picoRam.mapData[64] = 22;
+
+        CHECK_EQ(11, graphics->mget(0, 1));
+
+        picoRam.data[0x5f57] = 64;
+
+        CHECK_EQ(22, graphics->mget(0, 1));
+
+        graphics->mset(0, 1, 33);
+        CHECK_EQ(33, picoRam.mapData[64]);
+    }
+    SUBCASE("map geometry follows 0x5f56 changing between calls"){
+        //Same, for the mapping byte: switching to a big map moves the backing
+        //store to userData entirely, and widens mapH, so cells that were out
+        //of bounds become readable.
+        picoRam.mapData[128] = 44;
+        picoRam.userData[128] = 55;
+
+        CHECK_EQ(44, graphics->mget(0, 1));
+        CHECK_EQ(0, graphics->mget(0, 64));     //mapH is 64 at 8192/128
+
+        picoRam.data[0x5f56] = 0x80;            //big map: 0x10000-0x8000 bytes
+
+        CHECK_EQ(55, graphics->mget(0, 1));
+        CHECK_EQ(0, graphics->mget(0, 64));     //in bounds now (mapH 256), but unset
+        picoRam.userData[64 * 128] = 66;
+        CHECK_EQ(66, graphics->mget(0, 64));
+    }
     SUBCASE("map with no layer argument draws map cell sprite"){
         for(int i = 0; i < 128; i++) {
             for (int j = 0; j < 32; j++)

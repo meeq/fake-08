@@ -24,7 +24,9 @@ using namespace z8;
 //call initialize to make sure defaults are correct
 Graphics::Graphics(std::string fontdata, PicoRam* memory) {
 	_memory = memory;
-	
+
+	_mapGeometry.key = -1;
+
 	copy_string_to_sprite_memory(fontSpriteData, fontdata);
 
 	//set default clip
@@ -1818,27 +1820,38 @@ std::tuple<uint8_t, uint8_t, uint8_t, uint8_t> Graphics::clip(int x, int y, int 
 }
 
 
-uint8_t Graphics::mget(int celx, int cely){
-	const bool bigMap = _memory->hwState.mapMemMapping >= 0x80;
-	const int bigMapLocation = _memory->hwState.mapMemMapping << 8;
-	const int mapSize = bigMap 
-		? 0x10000 - bigMapLocation
+const Graphics::MapGeometry& Graphics::getMapGeometry(){
+	const uint8_t mapping = _memory->hwState.mapMemMapping;
+	const uint8_t width = _memory->hwState.widthOfTheMap;
+	const int key = (mapping << 8) | width;
+
+	if (key == _mapGeometry.key) {
+		return _mapGeometry;
+	}
+	_mapGeometry.key = key;
+
+	_mapGeometry.bigMap = mapping >= 0x80;
+	_mapGeometry.mapSize = _mapGeometry.bigMap
+		? 0x10000 - (mapping << 8)
 		: 8192;
+	_mapGeometry.mapW = width == 0 ? 256 : width;
+	_mapGeometry.mapH = _mapGeometry.mapSize / _mapGeometry.mapW;
+	_mapGeometry.bigMapOffset = 0x8000 - _mapGeometry.mapSize;
 
-	const int mapW = _memory->hwState.widthOfTheMap == 0 ? 256 : _memory->hwState.widthOfTheMap;
-	const int mapH = mapSize / mapW;
-	const int maxXIdx = mapW - 1;
-	const int maxYIdx = mapH - 1;
+	return _mapGeometry;
+}
 
-	const int idx = cely * mapW + celx;
+uint8_t Graphics::mget(int celx, int cely){
+	const MapGeometry& geo = getMapGeometry();
 
-	if (celx < 0 || celx > maxXIdx || cely < 0 || cely > maxYIdx) {
+	if (celx < 0 || celx >= geo.mapW || cely < 0 || cely >= geo.mapH) {
         return 0;
 	}
-	
-	if (bigMap){
-		const int offset = 0x8000 - mapSize;
-		return _memory->userData[offset + idx];
+
+	const int idx = cely * geo.mapW + celx;
+
+	if (geo.bigMap){
+		return _memory->userData[geo.bigMapOffset + idx];
 	}
 	else {
 		if (idx < 4096) {
@@ -1853,27 +1866,16 @@ uint8_t Graphics::mget(int celx, int cely){
 }
 
 void Graphics::mset(int celx, int cely, uint8_t snum){
-	const bool bigMap = _memory->hwState.mapMemMapping >= 0x80;
-	const int bigMapLocation = _memory->hwState.mapMemMapping << 8;
-	const int mapSize = bigMap 
-		? 0x10000 - bigMapLocation
-		: 8192;
+	const MapGeometry& geo = getMapGeometry();
 
-	const int mapW = _memory->hwState.widthOfTheMap == 0 ? 256 : _memory->hwState.widthOfTheMap;
-	const int mapH = mapSize / mapW;
-
-	const int maxXIdx = mapW - 1;
-	const int maxYIdx = mapH - 1;
-
-	if (celx < 0 || celx > maxXIdx || cely < 0 || cely > maxYIdx) {
+	if (celx < 0 || celx >= geo.mapW || cely < 0 || cely >= geo.mapH) {
         return;
 	}
 
-	const int idx = cely * mapW + celx;
+	const int idx = cely * geo.mapW + celx;
 
-	if (bigMap){
-		const int offset = 0x8000 - mapSize;
-		_memory->userData[offset + idx] = snum;
+	if (geo.bigMap){
+		_memory->userData[geo.bigMapOffset + idx] = snum;
 	}
 	else {
 		if (idx < 4096)  {

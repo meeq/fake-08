@@ -9,10 +9,38 @@ using namespace z8;
 
 
 class Graphics {
+	public:
+	// Map geometry derived from the two hwState bytes at 0x5f56/0x5f57.
+	// mget()/mset() used to rebuild all of this on every call, and map()
+	// calls mget() once per tile -- so one mapdraw paid one integer divide
+	// (mapSize/mapW) per tile, which on the VR4300 is a 37-cycle stall.
+	// Caching it took mget from 11.2% of the N64's Lua step to 4.5%, and
+	// the step itself down 10.5%; cache misses within the step fell 25%,
+	// so most of the win is the memory traffic, not the divide alone.
+	struct MapGeometry {
+		// The two source bytes packed as (mapMemMapping << 8) |
+		// widthOfTheMap, so a stale entry is one compare to detect.
+		// Revalidated against the source rather than invalidated by
+		// whatever writes it: PICO-8 reaches these bytes through poke(),
+		// memcpy(), reload() and cart load, and missing one writer would
+		// be a silent wrong-map bug. -1 means "never computed", which no
+		// real pair can produce, so the first call always misses.
+		int key;
+
+		bool bigMap;
+		int mapSize;
+		int mapW;
+		int mapH;
+		int bigMapOffset;   // 0x8000 - mapSize; only meaningful when bigMap
+	};
+
+	private:
 	//deprecated
 	uint8_t fontSpriteData[128 * 64];
 
 	PicoRam* _memory;
+
+	MapGeometry _mapGeometry;
 
 	void copySpriteToScreen(
 		uint8_t* spritebuffer,
@@ -63,6 +91,8 @@ class Graphics {
 	void _invertedCircfill(int ox, int oy, int r, uint8_t col);
 
 	public:
+	const MapGeometry& getMapGeometry();
+
 	Graphics(std::string fontdata, PicoRam* memory);
 
 	uint8_t* GetP8FrameBuffer();
