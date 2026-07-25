@@ -236,6 +236,23 @@ SynthCmd_TestFixedMul:
     # variant, PHASER) would need a full 32-bit phase pair, and are not
     # implemented yet.
     #
+    # For PHASER specifically, when it is ported: the pitch-dependent detune
+    # ratio is NOT a table lookup out here. It is one Q16.16 constant per
+    # note, so the CPU looks it up (phaser_ratio_fixed in source/synth.cpp)
+    # while building the note's parameter block and hands it over as a plain
+    # argument -- no 64-entry table in DMEM, no divide, no exp2 on the RSP.
+    # The second oscillator then costs two instructions, not the usual
+    # four-instruction 32x32 chain, because only frac() of the product is
+    # ever needed: with the ratio's high half zero and its low half >= 0x8000
+    # (hence vmudl/vmadm, whose multiplier is unsigned -- vmudn/vmadh would
+    # read it as negative),
+    #
+    #     vmudl vtmp, vadvlo, vratio    # (advance_lo * ratio) >> 16
+    #     vmadm vt2,  vadvhi, vratio    # += advance_hi * ratio, ACC_LO slice
+    #
+    # leaves frac(advance * ratio) in vt2 directly, since Q16.16 frac() is
+    # just the low 16 bits of the product's Q16.16 result.
+    #
     # ARGS:
     #   a0: dst RDRAM addr -- int16_t hi[count] followed by uint16_t lo[count]
     #       (two parallel arrays rather than interleaved int32, because that

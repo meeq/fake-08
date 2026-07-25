@@ -295,3 +295,165 @@ TEST_CASE("fixed-point audio oracle matches float engine") {
     delete cart;
     delete audio;
 }
+
+// PHASER's second oscillator runs at a slightly detuned frequency, and the
+// difference sets an audible beat rate. Those beat rates were measured off real
+// PICO-8 0.2.7 at all 64 sfx pitches (see the table and derivation in
+// source/synth.cpp), and every one of them landed on an exact integer multiple
+// of 22050/65536 Hz -- one LSB of a 16-bit phase accumulator at PICO-8's mix
+// rate.
+//
+// That gives this test an unusually clean expectation. If the beat rate is
+// q * 22050/65536 Hz, then the beat *period* is 65536/q samples -- the note
+// frequency cancels out entirely, so one formula covers every key. This
+// measures the period back out of the rendered waveform, which is what makes it
+// a real check on the synth rather than a restatement of the table: nothing here
+// consults phaser_ratio, it just renders audio and times the envelope.
+//
+// The window length is deliberately a fixed sample count rather than a multiple
+// of the expected period, so the measurement can't be accused of being handed
+// its own answer.
+namespace
+{
+    // Beat period in samples, recovered from the amplitude envelope of a
+    // rendered PHASER note.
+    //
+    // The envelope is a block-max of |sample|, which works because the carrier
+    // is orders of magnitude faster than the beat. Summing two triangles of
+    // amplitude 2 and 1 makes that envelope a clean triangle wave in relative
+    // phase, running from 3/6 at perfect alignment down to 1/6 at anti-phase and
+    // back, so there is exactly one downward midpoint crossing per beat.
+    //
+    // Two details are load-bearing, both found by measuring rather than
+    // guessing. The block has to span *two* carrier periods, not one: at the top
+    // of the range the carrier is only ~8.9 samples long, and a one-period block
+    // samples it too sparsely to catch its true peak, which aliases into a fast
+    // ripple on the envelope. And the crossing detector needs hysteresis, since
+    // whatever ripple survives sits right where the threshold is and a bare
+    // comparison then counts a single beat two or three times. With a 5-tap
+    // smooth and a +/-25%-of-range Schmitt trigger this recovers every key's
+    // period to better than 0.25%.
+    double measure_phaser_beat_period(int key, bool use_fixed)
+    {
+        double const freq = 440.0 * std::pow(2.0, (key - 33) / 12.0);
+        int const window = std::max(8, (int)std::lround(2.0 * 22050.0 / freq));
+        int const num_samples = 160000;
+
+        std::vector<double> env;
+        env.reserve(num_samples / window + 1);
+
+        z8::synth_param fp;
+        z8::fixed_synth_param xp;
+        fp.instrument = xp.instrument = z8::synth::INST_PHASER;
+        fp.key = xp.key = (uint8_t)key;
+
+        double const dphi = freq / 22050.0;
+        fixed16_t const dphi_fixed = fixed16_div_int(fixed16_from_float((float)freq), 22050);
+
+        double block_peak = 0.0;
+        for (int i = 0; i < num_samples; i++)
+        {
+            double sample;
+            if (use_fixed)
+            {
+                xp.phi = xp.phi + dphi_fixed;
+                sample = fixed16_to_float(z8::synth::waveform_fixed(xp));
+            }
+            else
+            {
+                fp.phi = (float)(fp.phi + dphi);
+                sample = z8::synth::waveform(fp);
+            }
+
+            block_peak = std::max(block_peak, std::fabs(sample));
+            if ((i + 1) % window == 0)
+            {
+                env.push_back(block_peak);
+                block_peak = 0.0;
+            }
+        }
+
+        // Knock down what residual carrier-aliasing ripple is left, so the
+        // threshold below only ever sees the beat.
+        int const kSmooth = 5;
+        std::vector<double> smoothed(env.size());
+        for (size_t i = 0; i < env.size(); i++)
+        {
+            size_t const a = i >= (size_t)(kSmooth / 2) ? i - kSmooth / 2 : 0;
+            size_t const b = std::min(env.size(), i + kSmooth / 2 + 1);
+            double sum = 0.0;
+            for (size_t j = a; j < b; j++) sum += env[j];
+            smoothed[i] = sum / (double)(b - a);
+        }
+
+        // Skip the first few blocks: the envelope's leading edge starts mid-beat
+        // and the smoothing window is one-sided there.
+        size_t const skip = 3;
+        REQUIRE(smoothed.size() > skip + 8);
+        double lo = smoothed[skip], hi = smoothed[skip];
+        for (size_t i = skip; i < smoothed.size(); i++)
+        {
+            lo = std::min(lo, smoothed[i]);
+            hi = std::max(hi, smoothed[i]);
+        }
+        REQUIRE(hi > lo * 1.2); // there must actually be a beat to measure
+
+        double const mid = 0.5 * (lo + hi);
+        double const hyst = 0.25 * (hi - lo);
+        std::vector<size_t> crossings;
+        int state = 0; // +1 above the upper rail, -1 below the lower rail
+        for (size_t i = skip; i < smoothed.size(); i++)
+        {
+            if (smoothed[i] > mid + hyst)
+            {
+                state = 1;
+            }
+            else if (smoothed[i] < mid - hyst)
+            {
+                if (state == 1) crossings.push_back(i);
+                state = -1;
+            }
+        }
+
+        REQUIRE(crossings.size() >= 3);
+        double const span = (double)(crossings.back() - crossings.front());
+        return span / (double)(crossings.size() - 1) * (double)window;
+    }
+}
+
+TEST_CASE("PHASER beat rate matches PICO-8 measurements") {
+    // (key, beat rate in phase-accumulator LSBs) taken from the measured table,
+    // spanning the whole pitch range. Key 4 is included deliberately: it is
+    // where the previous three-anchor interpolation was worst, predicting a beat
+    // ~24% too fast, so this case is what would have caught it.
+    struct { int key; int q; } const cases[] = {
+        { 0, 2}, { 4, 2}, {12, 4}, {24, 7}, {36, 13}, {48, 25}, {60, 49}, {63, 58},
+    };
+
+    for (auto const &c : cases)
+    {
+        double const expected = 65536.0 / c.q;
+
+        double const got_float = measure_phaser_beat_period(c.key, false);
+        double const err_float = 100.0 * (got_float - expected) / expected;
+        MESSAGE("key ", c.key, " q=", c.q, ": expected ", expected,
+                " samples/beat, float engine measured ", got_float,
+                " (", err_float, "%)");
+        // Measured worst case across these keys is 0.24%, so 1% is ~4x margin
+        // for the estimator itself while still being tight enough to fail on a
+        // real regression: the previous implementation missed by 19.6% here.
+        CHECK(std::fabs(err_float) < 1.0);
+
+        double const got_fixed = measure_phaser_beat_period(c.key, true);
+        double const err_fixed = 100.0 * (got_fixed - expected) / expected;
+        MESSAGE("key ", c.key, " q=", c.q, ": fixed engine measured ",
+                got_fixed, " (", err_fixed, "%)");
+        // Looser than the float path, and for a reason worth stating: the
+        // fixed engine's per-sample phase increment is itself quantized to
+        // Q16.16, which at low keys is a ~0.2% error in the carrier and so a
+        // ~0.2% error in the beat derived from it. Real PICO-8 quantizes its
+        // increment the same way -- that is where this whole LSB grid came
+        // from -- so this is agreement in kind, not a tolerance fudge.
+        CHECK(std::fabs(err_fixed) < 2.0);
+    }
+}

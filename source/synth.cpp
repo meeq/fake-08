@@ -12,7 +12,7 @@
 
 #include "synth.h"
 
-#include <cmath>     // std::fabs, std::fmod
+#include <cmath>     // std::fabs, std::fmod, std::exp2
 #include <cstdlib>   // rand
 
 namespace z8
@@ -24,42 +24,75 @@ static float rand_float()
     return ((float)rand() / (float)RAND_MAX) * 2.0f - 1.0f;
 }
 
-// PHASER sums two triangles at slightly different frequencies. The ratio is
-// (N-1)/N -- and N is not a constant. Measured against real PICO-8 0.2.7 by
-// recording its own audio output and extracting the beat rate two independent
-// ways (Hilbert envelope and FFT dual-peak), which agreed to within 0.2:
+// PHASER sums two triangles at slightly different frequencies. The detuning was
+// measured against real PICO-8 0.2.7 at every one of the 64 sfx pitches, by
+// recording its own audio output and extracting the beat rate three independent
+// ways (Hilbert-envelope zero crossings, envelope autocorrelation, and FFT
+// dual-peak) that agree to better than 0.1% on every key.
 //
-//     key  0 (c0)  ->  N ~= 96.1
-//     key 24 (c2)  ->  N ~= 110.0
-//     key 60 (c5)  ->  N ~= 126.0
+// The beat rate is not a smooth function of pitch. At all 64 keys it lands on an
+// exact integer multiple of 22050/65536 Hz = 0.33645630 Hz -- PICO-8's mix rate
+// over a 16-bit phase accumulator, i.e. one increment LSB per sample. Both
+// oscillators evidently step by a whole number of LSBs, so the difference of
+// their frequencies is quantized to that grid as well: keys 0-4 all beat at
+// exactly 2 LSB, keys 5-11 all at exactly 3, and so on up to 58 at key 63. No
+// monotonic function of pitch can repeat one value across seven consecutive
+// semitones, so this has to be tabled -- and since the sfx pitch field is a
+// 6-bit integer, 64 entries is the entire domain and the table is exact rather
+// than a sampling of some curve. RMS residual across the 64 keys is 0.045% of
+// one LSB, worst case 0.2%.
 //
-// This code used to hardcode N = 110, which is right only around c2 and puts
-// the beat rate out by as much as ~13% at the extremes. The comment that stood
-// here had already guessed 97 / 110 / 127 and said "not sure how to adjust
-// that"; the measurements confirm the guess and supply the adjustment.
+// The (N-1)/N ratio that this quantizes is consistent with a monotonic N rising
+// from about 98 to about 128 across the range -- which is what the comment that
+// used to stand here guessed ("97 for c0 and 127 for c5"). But no constant N
+// fits (the per-key intervals implied by the 64 beat rates have empty
+// intersection), and N is not recoverable from a quantized beat rate anyway:
+// any formula for it would still have to be re-quantized to reproduce what
+// PICO-8 actually emits. The measured grid positions are the ground truth.
 //
-// Interpolated linearly in key between the three measured anchors, which is
-// deliberately no more than the data supports. N is neither linear in key nor
-// a fixed number of cents -- it climbs about 7.3% per octave low down and 4.8%
-// per octave up high -- so three points do not determine a formula. This
-// reproduces the measurements exactly and is monotonic, which the data does
-// support. Deriving a real model needs more sample points; one lead is that
-// PICO-8 may compute the second oscillator through its own quantized pitch
-// table, which would also account for the sub-6-cent pitch deviations measured
-// separately against the pure 12-TET formula in key_to_freq.
+// This replaces a hardcoded N = 110, which was right only around c2 and put the
+// beat rate out by up to ~24% low down.
+static uint8_t const phaser_beat_lsb[64] =
+{
+     2,  2,  2,  2,  2,  3,  3,  3,  3,  3,  3,  3,  4,  4,  4,  4,
+     4,  5,  5,  5,  5,  6,  6,  6,  7,  7,  7,  8,  8,  9,  9, 10,
+    10, 11, 11, 12, 13, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+    25, 26, 28, 29, 31, 33, 35, 37, 39, 41, 44, 46, 49, 52, 55, 58,
+};
+
+// Tabled by key: the per-sample path does one load, not an exp2 and a divide.
 static float phaser_ratio(int key)
 {
-    float n;
-    if (key <= 0)       n = 96.1f;
-    else if (key <= 24) n = 96.1f + (110.0f - 96.1f) * (float)key / 24.f;
-    else if (key <= 60) n = 110.0f + (126.0f - 110.0f) * (float)(key - 24) / 36.f;
-    else                n = 126.0f;
-    return (n - 1.f) / n;
+    static float lut[64];
+    static bool initialized = false;
+    if (!initialized)
+    {
+        for (int k = 0; k < 64; ++k)
+        {
+            // Same 12-TET frequency the primary oscillator runs at (this is
+            // key_to_freq in Audio.cpp; the two must agree or the beat rate
+            // comes out scaled).
+            float const freq = 440.f * std::exp2(((float)k - 33.f) / 12.f);
+            float const beat = (float)phaser_beat_lsb[k] * (22050.f / 65536.f);
+            lut[k] = 1.f - beat / freq;
+        }
+        initialized = true;
+    }
+    return lut[key & 63];
 }
 
 // Fixed-point mirror, tabled by key so the per-sample path does no float work.
 // Derived from phaser_ratio above rather than restated, so the two engines
 // cannot drift apart.
+//
+// Rounded, not truncated: the ratio sits just under 1.0, so Q16.16's quantum is
+// 0.0015% of the ratio but ~0.15% of the (1 - ratio) detuning that actually sets
+// the beat rate. Truncating always shortens the ratio and so always overshoots
+// the beat, by up to 0.199% measured against all 64 recorded rates; rounding
+// makes the error two-sided and bounds it at 0.10%. That is the precision floor
+// of Q16.16 here, and it is far below audibility -- 0.1% of a ~1 Hz beat is a
+// drift of one cycle over several minutes -- but it is a real bound and worth
+// naming rather than leaving as an accident of the conversion helper.
 static fixed16_t phaser_ratio_fixed(int key)
 {
     static fixed16_t lut[64];
@@ -67,7 +100,7 @@ static fixed16_t phaser_ratio_fixed(int key)
     if (!initialized)
     {
         for (int k = 0; k < 64; ++k)
-            lut[k] = fixed16_from_float(phaser_ratio(k));
+            lut[k] = (fixed16_t)(phaser_ratio(k) * (float)FIXED16_ONE + 0.5f);
         initialized = true;
     }
     return lut[key & 63];
