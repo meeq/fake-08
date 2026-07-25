@@ -220,9 +220,10 @@ namespace {
     // Layout must match BIQUAD_BLOCK in rsp_synth.S.
     struct BiquadBlock {
         LanePair coef[5];   // fc1..fc5
+        LanePair damp;      // the dampen mix amount this stage lerps toward
         LanePair state[4];  // flinput, fllinput, floutput, flloutput
     };
-    static_assert(sizeof(BiquadBlock) == 288, "must match RSP BIQUAD_BLOCK layout");
+    static_assert(sizeof(BiquadBlock) == 320, "must match RSP BIQUAD_BLOCK layout");
 
     // Must match SYNTH_BIQUAD_SAMPLES in rsp_synth.S.
     constexpr size_t kBiquadSamples = 32;
@@ -236,6 +237,12 @@ namespace {
     // every product needs a full 32x32 chain -- and all five have to be
     // truncated *separately* before summing, which is the part that would
     // silently drift if the kernel folded them into one accumulator.
+    // Per-lane dampen mix used by both the biquad test and its benchmark.
+    constexpr fixed16_t kDampMix[8] = {
+        0, FIXED16_ONE, FIXED16_ONE / 2, FIXED16_ONE / 4,
+        0, FIXED16_ONE, FIXED16_ONE / 3, (fixed16_t)(FIXED16_ONE * 3 / 4),
+    };
+
     void n64_audio_rsp_test_biquad() {
         static z8::filter oracle[8];
 
@@ -253,6 +260,11 @@ namespace {
             lane_set(s_biquadBlock.coef[2], lane, oracle[lane].fc3);
             lane_set(s_biquadBlock.coef[3], lane, oracle[lane].fc4);
             lane_set(s_biquadBlock.coef[4], lane, oracle[lane].fc5);
+            // Spread the mix across the interesting values: fully dry (where
+            // the CPU skips the lerp entirely), fully wet, and partial. Dry is
+            // the case most likely to expose a wrong lerp, since the kernel
+            // computes it unconditionally where the CPU branches around it.
+            lane_set(s_biquadBlock.damp, lane, kDampMix[lane]);
             lane_set(s_biquadBlock.state[0], lane, oracle[lane].flinput);
             lane_set(s_biquadBlock.state[1], lane, oracle[lane].fllinput);
             lane_set(s_biquadBlock.state[2], lane, oracle[lane].floutput);
@@ -289,7 +301,10 @@ namespace {
         int failures = 0;
         for (size_t i = 0; i < kBiquadSamples; i++) {
             for (int lane = 0; lane < 8; lane++) {
-                fixed16_t expected = oracle[lane].run_fixed(inputs[i][lane]);
+                // Mirrors Audio.cpp: the filter runs on the raw value, then
+                // the result is mixed back in by the dampen amount.
+                fixed16_t filtered = oracle[lane].run_fixed(inputs[i][lane]);
+                fixed16_t expected = fixed16_lerp(inputs[i][lane], filtered, kDampMix[lane]);
                 fixed16_t actual = lane_get(s_biquadSamples[i], lane);
                 if (actual == expected) continue;
                 if (++failures <= 4) {
@@ -333,7 +348,11 @@ namespace {
         uint32_t start = TICKS_READ();
         for (int i = 0; i < kTotal; i++) {
             for (int lane = 0; lane < 8; lane++) {
-                acc += cpuFilters[lane].run_fixed((fixed16_t)((i * 7919) & 0xFFFF) - 32768);
+                // Must include the dampen lerp, or this times strictly less
+                // work than the kernel it is being compared against.
+                fixed16_t in = (fixed16_t)((i * 7919) & 0xFFFF) - 32768;
+                fixed16_t filtered = cpuFilters[lane].run_fixed(in);
+                acc += fixed16_lerp(in, filtered, kDampMix[lane]);
             }
         }
         int cpuTicks = TICKS_SINCE(start);

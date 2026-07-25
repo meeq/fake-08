@@ -45,9 +45,10 @@ SYNTH_LANE_INDEX: .half 0, 1, 2, 3, 4, 5, 6, 7
 #define BIQUAD_SAMPLE_BUFFER SYNTH_WAVE_BUFFER
 
     # Coefficient + state block, matching struct BiquadBlock in AudioRsp.cpp.
-    # Five coefficients then four state words, each an 8-lane hi[8]/lo[8]
-    # pair. Coefficients are read-only; only the state tail is written back.
-#define BIQUAD_STATE_OFFSET 160
+    # Five coefficients, then the dampen mix amount, then four state words,
+    # each an 8-lane hi[8]/lo[8] pair. Everything before the state is
+    # read-only; only the state tail is written back.
+#define BIQUAD_STATE_OFFSET 192
 #define BIQUAD_STATE_SIZE   128
 #define BIQUAD_BLOCK_SIZE   (BIQUAD_STATE_OFFSET + BIQUAD_STATE_SIZE)
 
@@ -902,8 +903,10 @@ SynthWaveBlockStore:
 #define vinl    $v20
 #define vph     $v21    // one product, before it joins the sum
 #define vpl     $v22
-#define vsh     $v23    // the running sum, i.e. the output
+#define vsh     $v23    // the running sum, i.e. the raw filter output
 #define vsl     $v24
+#define vdh     $v25    // dampen mix amount
+#define vdl     $v26
 
     # One product of the biquad: dst = (src * coef) >> 16, truncated on its
     # own, as a Q16.16 hi/lo pair.
@@ -942,14 +945,16 @@ SynthCmd_BiquadBlock:
     lqv vc4l,  0x70,t4
     lqv vc5h,  0x80,t4
     lqv vc5l,  0x90,t4
-    lqv vlih,  0xA0,t4
-    lqv vlil,  0xB0,t4
-    lqv vllih, 0xC0,t4
-    lqv vllil, 0xD0,t4
-    lqv vloh,  0xE0,t4
-    lqv vlol,  0xF0,t4
-    lqv vlloh, 0x100,t4
-    lqv vllol, 0x110,t4
+    lqv vdh,   0xA0,t4
+    lqv vdl,   0xB0,t4
+    lqv vlih,  0xC0,t4
+    lqv vlil,  0xD0,t4
+    lqv vllih, 0xE0,t4
+    lqv vllil, 0xF0,t4
+    lqv vloh,  0x100,t4
+    lqv vlol,  0x110,t4
+    lqv vlloh, 0x120,t4
+    lqv vllol, 0x130,t4
 
     li t5, %lo(BIQUAD_SAMPLE_BUFFER)
     move t8, s7
@@ -987,8 +992,22 @@ SynthBiquadLoop:
     vor vloh,  vzero, vsh
     vor vlol,  vzero, vsl
 
-    sqv vsh, 0x00,t5
-    sqv vsl, 0x10,t5
+    # What the chain actually wants is the dampen mix, not the raw filter
+    # output: value = lerp(value, filtered, damp). Note the state above was
+    # updated with the *raw* output, which is what filter::run_fixed feeds back
+    # -- mixing into the feedback path would make this a different filter.
+    #
+    # The CPU guards this with `if (damp > 0)`, but the guard is redundant:
+    # lerp(a, b, 0) is a + (b-a)*0, and the product is exactly zero, so the
+    # unconditional form matches bit-for-bit and costs no select.
+    vsubc vpl, vsl, vinl
+    vsub  vph, vsh, vinh
+    biquad_mul vph, vpl, vph, vpl, vdh, vdl
+    vaddc vpl, vinl, vpl
+    vadd  vph, vinh, vph
+
+    sqv vph, 0x00,t5
+    sqv vpl, 0x10,t5
 
     addi t8, t8, -1
     bgtz t8, SynthBiquadLoop
@@ -996,14 +1015,14 @@ SynthBiquadLoop:
 
     # Only the state tail goes back; the coefficients were never written.
     li t4, %lo(BIQUAD_BLOCK)
-    sqv vlih,  0xA0,t4
-    sqv vlil,  0xB0,t4
-    sqv vllih, 0xC0,t4
-    sqv vllil, 0xD0,t4
-    sqv vloh,  0xE0,t4
-    sqv vlol,  0xF0,t4
-    sqv vlloh, 0x100,t4
-    sqv vllol, 0x110,t4
+    sqv vlih,  0xC0,t4
+    sqv vlil,  0xD0,t4
+    sqv vllih, 0xE0,t4
+    sqv vllil, 0xF0,t4
+    sqv vloh,  0x100,t4
+    sqv vlol,  0x110,t4
+    sqv vlloh, 0x120,t4
+    sqv vllol, 0x130,t4
 
     sll t1, s7, 5
 
