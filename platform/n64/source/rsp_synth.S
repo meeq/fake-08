@@ -10,6 +10,7 @@ RSPQ_BeginOverlayHeader
     RSPQ_DefineCommand SynthCmd_TestFixedMul, 8
     RSPQ_DefineCommand SynthCmd_WaveformBlock, 16
     RSPQ_DefineCommand SynthCmd_BiquadBlock, 12
+    RSPQ_DefineCommand SynthCmd_MixBlock, 12
 RSPQ_EndOverlayHeader
 
 RSPQ_EmptySavedState
@@ -41,6 +42,11 @@ SYNTH_LANE_INDEX: .half 0, 1, 2, 3, 4, 5, 6, 7
     # borrows SYNTH_WAVE_BUFFER instead of claiming its own: the two commands
     # are never in flight at the same time (rspq runs one command to
     # completion before the next), so nothing is live across the reuse.
+    # Samples per SynthCmd_MixBlock invocation. Four channels of hi[N]/lo[N]
+    # is 4*N*4 bytes, so 64 samples exactly fills the shared staging buffer.
+#define SYNTH_MIX_SAMPLES 64
+#define SYNTH_MIX_BUFFER  SYNTH_WAVE_BUFFER
+
 #define SYNTH_BIQUAD_SAMPLES 32
 #define BIQUAD_SAMPLE_BUFFER SYNTH_WAVE_BUFFER
 
@@ -64,6 +70,9 @@ SYNTH_WAVE_BUFFER: .ds.b (SYNTH_WAVE_SAMPLES * 2 * 2)
 
     .align 4
 BIQUAD_BLOCK: .ds.b BIQUAD_BLOCK_SIZE
+
+    .align 4
+MIX_OUT_BUFFER: .ds.b (SYNTH_MIX_SAMPLES * 4)
 
     .text
 
@@ -1033,6 +1042,182 @@ SynthBiquadLoop:
 
     move s0, a1
     li s4, %lo(BIQUAD_SAMPLE_BUFFER)
+    jal DMAOut
+    addi t0, t1, -1
+
+    j RSPQ_Loop
+    nop
+
+    #############################################################
+    # SynthCmd_MixBlock
+    #
+    # The tail of the audio chain: takes four channels of Q16.16 post-filter
+    # values and produces the finished stereo buffer, matching the closing
+    # lines of Audio::FillAudioBufferFixed exactly:
+    #
+    #   v  = clamp(value, -0.99, 0.99)
+    #   cs = trunc(32767 * v)                 // toward zero, not floor
+    #   mix = sum of cs over four channels
+    #   out = clamp(mix, -32767, 32767), duplicated into both stereo halves
+    #
+    # Unlike the filters, nothing here depends on the previous sample, so all
+    # eight lanes go to *samples* rather than channels and the four channels
+    # are folded in as four passes over the same group of eight.
+    #
+    # Two things need care. The clamp is a genuine 32-bit compare, done by
+    # subtracting and testing the sign of the result's high half (both operands
+    # are far inside 32 bits, so the subtraction cannot overflow and the sign is
+    # exact). And the conversion truncates *toward zero*, which is not the >>16
+    # floor the rest of this ucode gets for free from an accumulator read -- for
+    # a negative value with a non-zero fraction the two differ by one, so the
+    # sign and the fraction are tested separately and the correction added back.
+    #
+    # NOT handled: the hardware distort passes (hwState.distort). A caller with
+    # distort enabled on any channel must use the CPU path -- this would return
+    # a wrong result rather than an approximate one.
+    #
+    # ARGS:
+    #   a0: dst RDRAM addr -- SYNTH_MIX_SAMPLES stereo uint32 frames
+    #   a1: src RDRAM addr -- 4 channels, each hi[N] (int16) then lo[N] (uint16)
+    #   a2: sample count (<= SYNTH_MIX_SAMPLES, and a multiple of 8)
+    #############################################################
+
+#define vmixh   $v01
+#define vmixl   $v02
+#define vposh   $v03    // +0.99
+#define vposl   $v04
+#define vnegh   $v05    // -0.99
+#define vnegl   $v06
+#define vcmph   $v07    // v - bound, for the 32-bit compares
+#define vcmpl   $v08
+#define vscah   $v09    // 32767 * v
+#define vscal   $v10
+#define vfix    $v11    // toward-zero correction
+#define vsamp   $v12
+#define vsext   $v13    // sign extension of vsamp
+#define vsumh   $v14
+#define vsuml   $v15
+#define vunit   $v16    // 1
+#define vallf   $v17    // 0xFFFF
+#define vfull   $v18    // 32767
+#define vlimh   $v19    // +32767
+#define vliml   $v20
+#define vnlimh  $v21    // -32767
+#define vnliml  $v22
+
+    # v = min(v, bound): keep v when v - bound is negative.
+.macro clamp_upper vh, vl, bh, bl
+    vsubc vcmpl, \vl, \bl
+    vsub  vcmph, \vh, \bh
+    vlt   vacc, vcmph, vzero
+    vmrg  \vh, \vh, \bh
+    vmrg  \vl, \vl, \bl
+.endm
+
+    # v = max(v, bound): take the bound when v - bound is negative.
+.macro clamp_lower vh, vl, bh, bl
+    vsubc vcmpl, \vl, \bl
+    vsub  vcmph, \vh, \bh
+    vlt   vacc, vcmph, vzero
+    vmrg  \vh, \bh, \vh
+    vmrg  \vl, \bl, \vl
+.endm
+
+    # One channel's contribution, accumulated into {vsumh:vsuml}.
+.macro mix_channel hi_off, lo_off
+    lqv vmixh, \hi_off,t5
+    lqv vmixl, \lo_off,t5
+
+    clamp_upper vmixh, vmixl, vposh, vposl
+    clamp_lower vmixh, vmixl, vnegh, vnegl
+
+    # 32767 * v, read unshifted from {ACC_MD:ACC_LO} -- the constant's own low
+    # half is zero, so the two-instruction form is enough.
+    vmudn vacc, vmixl, vfull
+    vmadh vacc, vmixh, vfull
+    vsar  vscal, COP2_ACC_LO
+    vsar  vscah, COP2_ACC_MD
+
+    # Truncate toward zero: floor is in the high half already, and a negative
+    # value with a non-zero fraction needs one added back.
+    vlt   vacc, vscah, vzero
+    vmrg  vfix, vunit, vzero
+    vne   vacc, vscal, vzero
+    vmrg  vfix, vfix, vzero
+    vadd  vsamp, vscah, vfix
+
+    vlt   vacc, vsamp, vzero
+    vmrg  vsext, vallf, vzero
+    vaddc vsuml, vsuml, vsamp
+    vadd  vsumh, vsumh, vsext
+.endm
+
+SynthCmd_MixBlock:
+    move s7, a2
+
+    move s0, a1
+    li s4, %lo(SYNTH_MIX_BUFFER)
+    jal DMAIn
+    li t0, (SYNTH_MIX_SAMPLES * 4 * 4) - 1
+
+    vbroadcast vposl, 64880, t3         # fixed16_from_float(0.99f)
+    vor   vposh, vzero, vzero
+    vbroadcast vnegl, 0x0290, t3        # low half of -64880
+    vnor  vnegh, vzero, vzero
+    vbroadcast vunit, 1, t3
+    vnor  vallf, vzero, vzero
+    vbroadcast vfull, 32767, t3
+    vbroadcast vliml, 32767, t3
+    vor   vlimh, vzero, vzero
+    vbroadcast vnliml, 0x8001, t3       # low half of -32767
+    vnor  vnlimh, vzero, vzero
+
+    li t5, %lo(SYNTH_MIX_BUFFER)
+    li t6, %lo(MIX_OUT_BUFFER)
+    move t8, s7
+
+SynthMixLoop:
+    vor vsumh, vzero, vzero
+    vor vsuml, vzero, vzero
+
+    mix_channel 0x00, 0x80
+    mix_channel 0x100, 0x180
+    mix_channel 0x200, 0x280
+    mix_channel 0x300, 0x380
+
+    clamp_upper vsumh, vsuml, vlimh, vliml
+    clamp_lower vsumh, vsuml, vnlimh, vnliml
+
+    # Mono to stereo. Both halves of each frame carry the same sample, so this
+    # is a lane-by-lane double store -- the same idiom libdragon's own
+    # rsp_opus_dsp.S uses to interleave, since the vector unit has no shuffle
+    # that produces (s0,s0,s1,s1,...) from (s0..s7).
+    ssv vsuml.e0, 0x00,t6
+    ssv vsuml.e0, 0x02,t6
+    ssv vsuml.e1, 0x04,t6
+    ssv vsuml.e1, 0x06,t6
+    ssv vsuml.e2, 0x08,t6
+    ssv vsuml.e2, 0x0A,t6
+    ssv vsuml.e3, 0x0C,t6
+    ssv vsuml.e3, 0x0E,t6
+    ssv vsuml.e4, 0x10,t6
+    ssv vsuml.e4, 0x12,t6
+    ssv vsuml.e5, 0x14,t6
+    ssv vsuml.e5, 0x16,t6
+    ssv vsuml.e6, 0x18,t6
+    ssv vsuml.e6, 0x1A,t6
+    ssv vsuml.e7, 0x1C,t6
+    ssv vsuml.e7, 0x1E,t6
+
+    addi t5, t5, 16
+    addi t6, t6, 32
+    addi t8, t8, -8
+    bgtz t8, SynthMixLoop
+    nop
+
+    sll t1, s7, 2
+    move s0, a0
+    li s4, %lo(MIX_OUT_BUFFER)
     jal DMAOut
     addi t0, t1, -1
 

@@ -330,6 +330,74 @@ namespace {
             stateFailures);
     }
 
+    // Must match SYNTH_MIX_SAMPLES in rsp_synth.S.
+    constexpr size_t kMixSamples = 64;
+
+    struct MixChannel {
+        int16_t hi[kMixSamples];
+        uint16_t lo[kMixSamples];
+    };
+    static_assert(sizeof(MixChannel) == 256, "must match RSP SYNTH_MIX_BUFFER layout");
+
+    alignas(16) MixChannel s_mixInput[4];
+    alignas(8) uint32_t s_mixOutput[kMixSamples];
+
+    // Checks the output stage against the closing lines of
+    // Audio::FillAudioBufferFixed. The inputs deliberately run to +-1.5, well
+    // outside the +-0.99 clamp, because the clamp is a 32-bit compare done by
+    // sign-testing a subtraction and an input that never trips it would prove
+    // nothing. Negative values with fractions matter just as much: the
+    // conversion truncates toward zero, not toward -infinity, and those two
+    // differ by exactly one there.
+    void n64_audio_rsp_test_mix() {
+        static fixed16_t values[4][kMixSamples];
+        uint32_t rng = 0xC0FFEE;
+        for (int chan = 0; chan < 4; chan++) {
+            for (size_t i = 0; i < kMixSamples; i++) {
+                rng = rng * 1664525u + 1013904223u;
+                fixed16_t v = (fixed16_t)((int32_t)(rng % 196608u) - 98304);
+                values[chan][i] = v;
+                s_mixInput[chan].hi[i] = (int16_t)(v >> 16);
+                s_mixInput[chan].lo[i] = (uint16_t)(v & 0xFFFF);
+            }
+        }
+
+        data_cache_hit_writeback_invalidate(s_mixInput, sizeof(s_mixInput));
+        data_cache_hit_writeback_invalidate(s_mixOutput, sizeof(s_mixOutput));
+
+        rspq_highpri_begin();
+        rspq_write(s_synthOverlayId, 4,
+            PhysicalAddr(s_mixOutput),
+            PhysicalAddr(s_mixInput),
+            (uint32_t)kMixSamples);
+        rspq_highpri_end();
+        rspq_highpri_sync();
+
+        int failures = 0;
+        int clamped = 0;
+        for (size_t i = 0; i < kMixSamples; i++) {
+            int32_t channel_mix = 0;
+            for (int chan = 0; chan < 4; chan++) {
+                fixed16_t v = values[chan][i];
+                if (v > fixed16_from_float(0.99f) || v < fixed16_from_float(-0.99f)) clamped++;
+                fixed16_t vc = fixed16_clamp(v, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
+                int16_t cs = (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), vc));
+                channel_mix += cs;
+            }
+            int32_t sample = channel_mix < -32767 ? -32767 : (channel_mix > 32767 ? 32767 : channel_mix);
+            uint32_t expected = ((uint32_t)(uint16_t)sample << 16) | (uint16_t)sample;
+            if (s_mixOutput[i] == expected) continue;
+            if (++failures <= 4) {
+                debugf("RSP mix FAIL[%u]: expected=%08lx actual=%08lx (mix=%d)\n",
+                    (unsigned)i, (unsigned long)expected, (unsigned long)s_mixOutput[i],
+                    (int)channel_mix);
+            }
+        }
+        debugf("RSP mix: %u/%u frames match CPU oracle (%d of %u channel values needed clamping)\n",
+            (unsigned)(kMixSamples - failures), (unsigned)kMixSamples,
+            clamped, (unsigned)(kMixSamples * 4));
+    }
+
     // The dampen filters are ~30% of the audio fill on this platform (see
     // Audio.cpp's stage profiling), the largest single stage after the state
     // machine, so this is the number that decides whether the RSP chain is
@@ -443,6 +511,7 @@ void n64_audio_rsp_init() {
     n64_audio_rsp_test_fixed_mul();
     n64_audio_rsp_test_waveforms();
     n64_audio_rsp_test_biquad();
+    n64_audio_rsp_test_mix();
     n64_audio_rsp_benchmark_biquad();
     n64_audio_rsp_benchmark();
 }
