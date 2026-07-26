@@ -1710,18 +1710,23 @@ TEST_CASE("graphics class behaves as expected") {
         //Same, for the mapping byte: switching to a big map moves the backing
         //store to userData entirely, and widens mapH, so cells that were out
         //of bounds become readable.
+        //Every cell this case reads gets seeded, including the one it expects
+        //to reach only after the switch: PicoRam::Reset clears 0..0x4300 and
+        //0x5f00..0x8000 but NOT userData (which starts at 0x8000), so
+        //asserting an unwritten big-map cell reads 0 is really asserting
+        //something about uninitialized memory. It held until -DLUA_USE_LONGJMP
+        //changed the allocation pattern enough to leave 100 there.
         picoRam.mapData[128] = 44;
         picoRam.userData[128] = 55;
+        picoRam.userData[64 * 128] = 66;
 
         CHECK_EQ(44, graphics->mget(0, 1));
-        CHECK_EQ(0, graphics->mget(0, 64));     //mapH is 64 at 8192/128
+        CHECK_EQ(0, graphics->mget(0, 64));     //out of bounds: mapH is 64 at 8192/128
 
         picoRam.data[0x5f56] = 0x80;            //big map: 0x10000-0x8000 bytes
 
         CHECK_EQ(55, graphics->mget(0, 1));
-        CHECK_EQ(0, graphics->mget(0, 64));     //in bounds now (mapH 256), but unset
-        picoRam.userData[64 * 128] = 66;
-        CHECK_EQ(66, graphics->mget(0, 64));
+        CHECK_EQ(66, graphics->mget(0, 64));    //in bounds now (mapH 256)
     }
     SUBCASE("map with no layer argument draws map cell sprite"){
         for(int i = 0; i < 128; i++) {
