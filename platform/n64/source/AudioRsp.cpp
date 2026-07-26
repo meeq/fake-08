@@ -825,11 +825,11 @@ namespace {
     // worth doing is exactly what makes one buffer unsafe. Wrapping is handled
     // by syncing before a slot is reused, so any size is correct.
     //
-    // Three is measured, not chosen for headroom, and the first version got
-    // this badly wrong. Sixteen slots looked obviously right -- a whole
-    // 448-frame fill is 14 chunks, so the ring never wraps and the CPU never
-    // waits. It made the switchover a net LOSS: 28.6ms per fill against the
-    // pure-CPU path's 25.0ms, with cache misses in the audio region up 67%.
+    // Two is measured, not chosen for headroom, and this has now been wrong
+    // twice in opposite directions. Sixteen slots looked obviously right -- a
+    // whole 448-frame fill is 14 chunks, so the ring never wraps and the CPU
+    // never waits. It made the switchover a net LOSS: 28.6ms per fill against
+    // the pure-CPU path's 25.0ms, with cache misses in the audio region up 67%.
     // Three buffers per slot at 1K each means sixteen slots stream 48K through
     // an 8K direct-mapped D-cache every fill, and the misses cost more than
     // the biquads the RSP had just taken away.
@@ -839,12 +839,28 @@ namespace {
     //      4 slots  26.4ms  72.0%  30.0
     //      3 slots  22.0ms  68.3%  34.9
     //      2 slots  22.1ms  68.5%  34.7
-    // The cliff between 3 and 4 is the cache, not the queue: 9K fits where 12K
-    // does not. Two costs more waiting (126us/fill against 82us) than the one
-    // extra slot's footprint. If this buffer ever grows, re-measure -- the
-    // right size is whatever keeps the working set under the D-cache, not
-    // whatever avoids a wrap.
-    constexpr size_t kLiveStageChunks = 3;
+    //
+    // That table picked 3, and it was measured through a mistake: mix_chunk
+    // ended with an unconditional rspq_highpri_sync(), so the CPU never
+    // actually ran ahead and no slot was ever live but the one in hand. The
+    // ring's whole cost -- its footprint against the D-cache -- was being paid
+    // while none of its benefit was, and the 126us-vs-82us waiting gap that
+    // made 2 look worse than 3 was measuring queue drain, not overlap. With
+    // that sync gone (see mix_chunk) the ordering inverts, because now all the
+    // slots really are live at once and 9K does not fit in 8K where 6K does:
+    //      3 slots  12.56ms/fill   lootslime: Step +5.2%, Step misses +8.7%
+    //      2 slots  12.75ms/fill   lootslime: Step -5.2%, Step misses -9.6%
+    // Three is marginally the faster fill and decisively the slower frame --
+    // the extra 3K comes straight out of the cache the Lua step is using, and
+    // Step is far bigger than the fill it was stealing from. Whole-frame, 2
+    // slots: bundled cart 26.96ms -> 22.73ms and 33.7 -> 42.9 fps; lootslime
+    // 192.1ms -> 183.2ms and 5.1 -> 5.5 fps.
+    //
+    // If this buffer ever grows, re-measure -- the right size is whatever keeps
+    // the working set under the D-cache, not whatever avoids a wrap. And
+    // measure it on the frame, not on the fill: this constant trades against
+    // every other cache user in the program, not just against itself.
+    constexpr size_t kLiveStageChunks = 2;
     alignas(16) LanePair s_liveStage[kLiveStageChunks][kMixSamples];
     // The per-sample dampen amounts ride the same ring, and for the same
     // reason: the RSP is still reading chunk N's while the CPU writes N+1's.
@@ -1176,8 +1192,19 @@ void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
     rspq_write(s_synthOverlayId, 4, PhysicalAddr(out), PhysicalAddr(stage),
         ((uint32_t)distortB << 12) | ((uint32_t)distortA << 8) | (uint32_t)len);
     rspq_highpri_end();
-    rspq_highpri_sync();
 
+    // There is deliberately no rspq_highpri_sync() here. There used to be, and
+    // it undid the handoff the comment above describes: libdragon documents
+    // that call as a spin-lock "meant for debugging purposes", so draining the
+    // queue every chunk serialized each back half against the CPU's next front
+    // half and made the staging ring pointless -- the ring exists precisely so
+    // a slot can still be in flight. Nothing needed it: the wrap check above
+    // covers slot reuse, live_sync_out covers the end of the fill, and the
+    // verifier below reads no RSP output (it records `out` and models the
+    // expected samples; the diff happens in live_verify_fill, after the
+    // fill-end sync). It hid from the instrumentation too -- s_liveSyncTicks
+    // is sampled at the wrap and at fill_end, not here, so the "waiting on
+    // RSP" figure read healthy *because* the wait sat where nothing timed it.
     s_liveChunksRsp++;
 
     if (kVerifyLiveChunks)
