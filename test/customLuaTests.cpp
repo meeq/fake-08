@@ -673,3 +673,135 @@ TEST_CASE("table reads keep their semantics on the fast path") {
 
     lua_close(L);
 }
+
+
+// Each of these reads a key, changes it by a *different* route, and reads
+// again. They pass on stock z8lua, and exist to catch the one optimisation
+// that keeps looking attractive here: memoising t[k] to skip the hash probe.
+// Any such cache has to be invalidated from every site that writes a table
+// value, and the failure mode of missing one is silent -- the first value
+// comes back twice, with no crash and no assertion. That is what these pin.
+//
+// (One was built and measured: see the FAKE-08 performance notes. It cost
+// 6-14% of Step rather than saving any, because the node lines it avoided
+// were already resident. The tests are worth keeping even though the cache
+// is not, since the next attempt will start from the same premise.)
+TEST_CASE("table reads see writes made by every route") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    auto eval = [&](const char* code) {
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        return result;
+    };
+
+    SUBCASE("reassigning a global is visible (OP_GETTABUP, luaV_settable)") {
+        eval("function f() return 1 end\n"
+             "local a = f()\n"
+             "function f() return 2 end\n"
+             "return a .. ',' .. f()");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "1,2");
+    }
+
+    SUBCASE("overwriting a field in place is visible (luaV_settable)") {
+        eval("local t = {x = 1}\n"
+             "local a = t.x\n"
+             "t.x = 2\n"
+             "return a .. ',' .. t.x");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "1,2");
+    }
+
+    SUBCASE("clearing a cached field yields nil, then reaches __index") {
+        eval("local base = {x = 'base'}\n"
+             "local t = setmetatable({x = 'own'}, {__index = base})\n"
+             "local a = t.x\n"
+             "t.x = nil\n"
+             "return a .. ',' .. t.x");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "own,base");
+    }
+
+    SUBCASE("rawset is visible (luaH_set)") {
+        eval("local t = {x = 1}\n"
+             "local a = t.x\n"
+             "rawset(t, 'x', 2)\n"
+             "return a .. ',' .. t.x");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "1,2");
+    }
+
+    SUBCASE("a rehash relocates nodes without stranding a cached read") {
+        // Inserting past the free positions runs luaH_newkey's Brent variation
+        // and then rehash(), both of which move existing nodes.
+        eval("local t = {a = 1}\n"
+             "local before = t.a\n"
+             "for i = 1, 200 do t['k' .. i] = i end\n"
+             "local during = t.a\n"
+             "t.a = 99\n"
+             "return before .. ',' .. during .. ',' .. t.a");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "1,1,99");
+    }
+
+    SUBCASE("the same key on different tables does not alias") {
+        eval("local a = {x = 'a'}\n"
+             "local b = {x = 'b'}\n"
+             "return a.x .. b.x .. a.x .. b.x");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "abab");
+    }
+
+    SUBCASE("reassigning a method is visible (OP_SELF)") {
+        eval("local o = {}\n"
+             "function o:m() return 1 end\n"
+             "local a = o:m()\n"
+             "function o:m() return 2 end\n"
+             "return a .. ',' .. o:m()");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "1,2");
+    }
+
+    SUBCASE("an own method added later shadows the inherited one") {
+        eval("local base = {}\n"
+             "function base:m() return 'base' end\n"
+             "local o = setmetatable({}, {__index = base})\n"
+             "local a = o:m()\n"
+             "o.m = function() return 'own' end\n"
+             "return a .. ',' .. o:m()");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "base,own");
+    }
+
+    SUBCASE("a local _ENV routes globals through OP_GETTABLE and still updates") {
+        eval("local function run()\n"
+             "  local _ENV = {y = 1}\n"
+             "  local a = y\n"
+             "  y = 2\n"
+             "  return a .. ',' .. y\n"
+             "end\n"
+             "return run()");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "1,2");
+    }
+
+    SUBCASE("more live (table, key) pairs than the cache holds") {
+        // Far more than LUAI_STRCACHESIZE entries, read repeatedly, so entries
+        // are evicted and refilled constantly. Checked per-read rather than by
+        // summing: these are PICO-8 fix32 numbers, and a sum over 500 entries
+        // would wrap 16.16 and hide a wrong value behind an expected one.
+        eval("local ts = {}\n"
+             "for i = 1, 500 do ts[i] = {v = i} end\n"
+             "for pass = 1, 3 do\n"
+             "  for i = 1, 500 do\n"
+             "    if ts[i].v ~= i then return 'wrong at ' .. i end\n"
+             "  end\n"
+             "end\n"
+             "return 'ok'");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "ok");
+    }
+
+    SUBCASE("a collected table does not resurrect through a stale entry") {
+        eval("local keep = {x = 'keep'}\n"
+             "for i = 1, 200 do local dead = {x = 'dead:' .. i} local _ = dead.x end\n"
+             "collectgarbage('collect')\n"
+             "for i = 1, 200 do local fresh = {x = 'fresh'} assert(fresh.x == 'fresh') end\n"
+             "return keep.x");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "keep");
+    }
+
+    lua_close(L);
+}
