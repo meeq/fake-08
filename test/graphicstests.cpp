@@ -1753,6 +1753,109 @@ TEST_CASE("graphics class behaves as expected") {
 
         checkPoints(graphics, expectedPoints);
     }
+    SUBCASE("full-map draw matches a screen-sized one pixel for pixel"){
+        //Graphics::map walks only the cells that can reach the clip rectangle,
+        //so a full 128x64 request and a request covering just the visible area
+        //have to put exactly the same thing on screen -- that equivalence is
+        //the whole justification for the narrowing. Mixed empty/filled cells so
+        //a range error cannot hide behind uniform fill.
+        for(int i = 0; i < 128; i++) {
+            for (int j = 0; j < 32; j++)
+                graphics->sset(i, j, 5);
+        }
+        for(int x = 0; x < 128; x++) {
+            for (int y = 0; y < 64; y++)
+                graphics->mset(x, y, (x + y) % 3 == 0 ? 0 : 1);
+        }
+        const size_t fbSize = 128 * 64;
+
+        graphics->cls();
+        graphics->map(0, 0, 0, 0, 128, 64);
+        std::vector<uint8_t> fullMap(graphics->GetP8FrameBuffer(), graphics->GetP8FrameBuffer() + fbSize);
+
+        graphics->cls();
+        graphics->map(0, 0, 0, 0, 17, 17);
+        std::vector<uint8_t> screenSized(graphics->GetP8FrameBuffer(), graphics->GetP8FrameBuffer() + fbSize);
+
+        CHECK(fullMap == screenSized);
+        //and prove the comparison is not just matching two blank screens
+        CHECK(fullMap != std::vector<uint8_t>(fbSize, 0));
+    }
+    SUBCASE("map draws cells left partially visible by the camera"){
+        //The failure mode of deriving a cell range is dropping the row or
+        //column that is only half on screen. camera(4,4) puts cell (0,0) four
+        //pixels off the top left, and the cell at index 16 four pixels off the
+        //bottom right, so both edges must still contribute pixels.
+        for(int i = 0; i < 128; i++) {
+            for (int j = 0; j < 32; j++)
+                graphics->sset(i, j, 5);
+        }
+        for(int x = 0; x < 128; x++) {
+            for (int y = 0; y < 64; y++)
+                graphics->mset(x, y, 1);
+        }
+
+        graphics->cls();
+        graphics->camera(4, 4);
+        graphics->map(0, 0, 0, 0, 128, 64);
+        //pget is camera-relative, so drop the camera before reading back and
+        //the expected points stay in plain framebuffer coordinates
+        graphics->camera(0, 0);
+
+        std::vector<coloredPoint> expectedPoints = {
+            {0, 0, 5},          //right half of cell (0,0)
+            {127, 127, 5},      //left half of cell (16,16)
+            {64, 64, 5},
+        };
+        checkPoints(graphics, expectedPoints);
+    }
+    SUBCASE("map draws nothing outside a clip rectangle"){
+        for(int i = 0; i < 128; i++) {
+            for (int j = 0; j < 32; j++)
+                graphics->sset(i, j, 5);
+        }
+        for(int x = 0; x < 128; x++) {
+            for (int y = 0; y < 64; y++)
+                graphics->mset(x, y, 1);
+        }
+
+        graphics->cls();
+        graphics->clip(32, 32, 32, 32);
+        graphics->map(0, 0, 0, 0, 128, 64);
+
+        std::vector<coloredPoint> expectedPoints = {
+            {31, 31, 0},        //outside
+            {32, 32, 5},        //first cell inside, and only partly
+            {63, 63, 5},        //last pixel inside
+            {64, 64, 0},        //outside again
+        };
+        checkPoints(graphics, expectedPoints);
+    }
+    SUBCASE("map honours a negative camera and a shifted destination"){
+        //sx/sy and the camera are independent and either can be negative, so
+        //the derived range has to come out of both rather than assuming the
+        //map starts at the screen origin.
+        for(int i = 0; i < 128; i++) {
+            for (int j = 0; j < 32; j++)
+                graphics->sset(i, j, 5);
+        }
+        for(int x = 0; x < 128; x++) {
+            for (int y = 0; y < 64; y++)
+                graphics->mset(x, y, 1);
+        }
+
+        graphics->cls();
+        graphics->camera(-16, -16);
+        graphics->map(0, 0, 8, 8, 128, 64);
+        graphics->camera(0, 0);     //pget is camera-relative; see above
+
+        std::vector<coloredPoint> expectedPoints = {
+            {23, 23, 0},        //before the map's top left (8 + 16 = 24)
+            {24, 24, 5},
+            {127, 127, 5},
+        };
+        checkPoints(graphics, expectedPoints);
+    }
     SUBCASE("map with unfilled layer argument doesn't draw"){
         for(int i = 0; i < 128; i++) {
             for (int j = 0; j < 32; j++)

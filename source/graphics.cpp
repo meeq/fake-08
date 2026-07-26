@@ -1892,8 +1892,45 @@ void Graphics::map(int celx, int cely, int sx, int sy, int celw, int celh) {
 }
 
 void Graphics::map(int celx, int cely, int sx, int sy, int celw, int celh, uint8_t layer) {
-	for (int y = 0; y < celh; y++) {
-		for (int x = 0; x < celw; x++) {
+	// Walk only the cells that can land inside the clip rectangle. The cells
+	// outside it were never drawn -- copySpriteToScreen threw them away -- but
+	// reaching that decision cost an mget, usually an fget, and a call whose
+	// prologue computes the camera transform and four clip edges. PICO-8's
+	// idiomatic full-map draw asks for the whole 128x64 map when a 128x128
+	// screen can show at most 17x17 cells, and carts issue several of those
+	// per frame for parallax layers, so the overwhelming majority of that work
+	// produced nothing. It was not just wasted cycles either: walking the full
+	// map streamed the map and sprite sheet through an 8K direct-mapped
+	// D-cache on every call, evicting whatever the Lua interpreter had live.
+	//
+	// A cell drawn at (sx + 8x, sy + 8y) covers screen columns
+	// [sx + 8x - camera_x, +8) once copySpriteToScreen applies the camera, and
+	// survives its clip test iff that span overlaps [clip_xb, clip_xe) -- xb
+	// inclusive, xe exclusive, matching the comparisons there. Inverting that
+	// gives the cell range. The bounds are derived rather than assumed because
+	// sx/sy and the camera are independent and either may be negative; a
+	// degenerate clip (xb >= xe, or the zeroed state before the first cls)
+	// falls out as an empty range, which is what the per-sprite test did too.
+	auto floorDiv8 = [](int a) { return a >= 0 ? a / 8 : -((-a + 7) / 8); };
+	auto ceilDiv8 = [](int a) { return a >= 0 ? (a + 7) / 8 : -((-a) / 8); };
+
+	const auto &drawState = _memory->drawState;
+
+	const int baseX = sx - drawState.camera_x;
+	const int baseY = sy - drawState.camera_y;
+
+	int xStart = ceilDiv8(drawState.clip_xb - baseX - 7);
+	int yStart = ceilDiv8(drawState.clip_yb - baseY - 7);
+	int xEnd = floorDiv8(drawState.clip_xe - baseX - 1);
+	int yEnd = floorDiv8(drawState.clip_ye - baseY - 1);
+
+	if (xStart < 0) xStart = 0;
+	if (yStart < 0) yStart = 0;
+	if (xEnd > celw - 1) xEnd = celw - 1;
+	if (yEnd > celh - 1) yEnd = celh - 1;
+
+	for (int y = yStart; y <= yEnd; y++) {
+		for (int x = xStart; x <= xEnd; x++) {
 			uint8_t cell = mget(celx + x, cely + y);
 			if (cell && ((layer == 0) || (fget(cell) & layer))) {
 				spr(cell, sx + x * 8, sy + y * 8);
