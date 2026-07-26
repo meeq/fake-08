@@ -59,6 +59,22 @@ N64_CXXFLAGS += -fwrapv
 N64_CFLAGS += -DLUA_USE_LONGJMP
 N64_CXXFLAGS += -DLUA_USE_LONGJMP -fno-exceptions
 
+# Compile out Lua's debug hooks. The count/line hook check is the first thing
+# luaV_execute does for *every* bytecode instruction -- a load of L->hookmask
+# and a test before any opcode work -- and luaD_precall/poscall each carry
+# their own. Nothing in FAKE-08 installs a hook, and no cart can: real PICO-8
+# exposes no `debug` table at all, so a cart calling debug.sethook is already
+# running on a nonstandard API. With LUA_NOHOOKS, lua_sethook refuses (returns
+# 0) and debug.sethook raises, rather than accepting a callback that could
+# never fire.
+#
+# Deliberately N64-only: the desktop test build keeps hooks compiled in, so
+# the upstream paths stay exercised. That does mean the tests never cover this
+# configuration -- acceptable only because every guard is a pure deletion of a
+# branch whose condition is constantly false when no hook is installed.
+N64_CFLAGS += -DLUA_NOHOOKS
+N64_CXXFLAGS += -DLUA_NOHOOKS
+
 # Lua profiling (libs/z8lua/luaprof.h). Step() is otherwise a single opaque
 # bucket in kProfileStep, which cannot tell a VM problem from a graphics
 # problem. Three levels, each perturbing a different thing -- don't read two

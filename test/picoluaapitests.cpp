@@ -244,3 +244,90 @@ TEST_CASE("peek with large count") {
   delete input;
   delete stubHost;
 }
+
+
+// picoluaapi.cpp reads its arguments through the inline accessors in
+// libs/z8lua/luafastarg.h rather than through lapi.c. Those are meant to be
+// indistinguishable from the real API, so what is worth pinning here is the
+// handful of cases the fast path deliberately does not handle itself -- if
+// any of them stops falling back correctly, the failure is silent and
+// data-dependent rather than a crash.
+TEST_CASE("api argument fetch") {
+  PicoRam picoRam;
+  picoRam.Reset();
+  Audio* audio = new Audio(&picoRam);
+  std::string fontdata = get_font_data();
+  Graphics* graphics = new Graphics(fontdata, &picoRam);
+  Input* input = new Input(&picoRam);
+  StubHost* stubHost = new StubHost();
+  Vm* vm = new Vm(stubHost, &picoRam, graphics, input, audio);
+  initPicoApi(&picoRam, graphics, input, vm, audio);
+  lua_State *L = luaL_newstate();
+
+  SUBCASE("an argument that was not passed reads as zero, not as a stale slot") {
+    // Shrinking the stack moves L->top without clearing what is above it, so
+    // the slot a previous call left at index 3 still holds a live-looking
+    // number. Reading it would paint with a colour the caller never asked
+    // for -- the bounds test in luafast_slot's callers is what prevents it.
+    graphics->sset(4, 5, 3);
+    REQUIRE_EQ(graphics->sget(4, 5), 3);
+
+    lua_pushnumber(L, 4);
+    lua_pushnumber(L, 5);
+    lua_pushnumber(L, 12);
+    lua_settop(L, 2);
+    REQUIRE_EQ(lua_gettop(L), 2);
+
+    sset(L);  // sset(4, 5) -- the colour argument is absent
+
+    CHECK_EQ(graphics->sget(4, 5), 0);
+  }
+
+  SUBCASE("string arguments still coerce to numbers") {
+    graphics->sset(6, 7, 9);
+
+    lua_pushstring(L, "6");
+    lua_pushstring(L, "7");
+    sget(L);
+
+    CHECK_EQ((int) lua_tonumber(L, -1), 9);
+  }
+
+  SUBCASE("the table form of pal reaches its arguments by negative index") {
+    // pal(t) walks the table with lua_next and reads the key and value at
+    // -2 and -1, which no fast path covers.
+    lua_newtable(L);
+    lua_pushnumber(L, 1);
+    lua_pushnumber(L, 12);
+    lua_settable(L, -3);
+
+    pal(L);
+
+    CHECK_EQ(picoRam.drawState.drawPaletteMap[1], 12);
+  }
+
+  SUBCASE("argument count still selects the overload") {
+    // fget returns the whole flag byte for one argument and a boolean for
+    // two, so lua_gettop has to agree with lapi.c about where the frame
+    // starts, not just about how many values are on the stack.
+    graphics->fset(3, 0x02);
+
+    lua_pushnumber(L, 3);
+    fget(L);
+    CHECK_EQ((int) lua_tonumber(L, -1), 0x02);
+
+    lua_settop(L, 0);
+    lua_pushnumber(L, 3);
+    lua_pushnumber(L, 1);
+    fget(L);
+    CHECK(lua_isboolean(L, -1));
+    CHECK(lua_toboolean(L, -1));
+  }
+
+  lua_close(L);
+  delete vm;
+  delete audio;
+  delete graphics;
+  delete input;
+  delete stubHost;
+}

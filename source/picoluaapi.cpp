@@ -19,6 +19,15 @@ using namespace std;
   #include <lauxlib.h>
 //}
 
+// NOTE this redefines lua_tonumber, lua_tointeger, lua_toboolean and
+// lua_gettop for the rest of the file, to inline stack accessors that skip
+// index2addr and the out-of-line call into lapi.c. Argument fetching is a
+// measurable slice of the frame here -- every one of the ~90 functions below
+// starts with it, and an API-heavy cart makes thousands of these calls per
+// frame. Behaviour is unchanged: anything the fast path does not handle falls
+// back to the real API. See libs/z8lua/luafastarg.h.
+#include <luafastarg.h>
+
 Graphics* _graphicsForLuaApi;
 Input* _inputForLuaApi;
 Vm* _vmForLuaApi;
