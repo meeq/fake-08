@@ -56,6 +56,24 @@
 // fraction of the frame each one ate. RSP/RDP/VI/joybus wait time is broken
 // out automatically by profile.h itself (see its "[sys] ..." rows) and
 // deliberately isn't double-counted here.
+//
+// READ THE AUDIO BUCKET WITH CARE: it is not an independent cost, and diffing
+// it between two builds will mislead you. Audio has to produce one frame's
+// worth of samples per frame, so a longer frame needs proportionally more of
+// them -- Audio is very nearly a fixed fraction k of Frame, and
+//
+//     Frame = (Step + Draw) / (1 - k)
+//
+// holds to within 0.05% on both reference carts. Two consequences:
+//
+//   - Only Step+Draw is under the code's control, and only a change in *k*
+//     means the audio code itself got cheaper or dearer. A build where Step
+//     grew 12% and Audio grew 8% did not regress in two places; it regressed
+//     in one, and the Audio row is that same regression counted twice.
+//   - A Step delta lands in the frame multiplied by 1/(1-k). That is 1.13x on
+//     a Lua-bound cart but 6.2x on ld45, which is ~84% audio -- so ld45's fps
+//     swings violently on Lua changes that barely touch its 2.3ms of Step, and
+//     it is the wrong cart to judge one on. Use a Lua-bound cart for that.
 enum VmProfileSlot {
     kProfileFrame,
     kProfileStep,
