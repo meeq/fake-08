@@ -805,3 +805,105 @@ TEST_CASE("table reads see writes made by every route") {
 
     lua_close(L);
 }
+
+
+// Node packs its collision link as a *self-relative* offset (see the Node
+// comment in lobject.h), which means copying a Node does not copy a valid
+// link -- luaH_newkey has to rebase it after moving a colliding node into a
+// free slot. Get that wrong and a chain loses or duplicates entries, which is
+// invisible until a table happens to collide. So these deliberately build long
+// chains and then churn them.
+TEST_CASE("hash chains survive collision, deletion and rehash") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    auto eval = [&](const char* code) {
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        return result;
+    };
+
+    SUBCASE("every key is still readable after growth forces rehashes") {
+        eval("local t = {}\n"
+             "for i = 1, 500 do t['k' .. i] = i end\n"
+             "for i = 1, 500 do\n"
+             "  if t['k' .. i] ~= i then return 'lost k' .. i end\n"
+             "end\n"
+             "return 'ok'");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "ok");
+    }
+
+    SUBCASE("deleting half the keys leaves the other half reachable") {
+        // Deletion leaves dead keys in the chain; the survivors must still be
+        // found by walking past them.
+        eval("local t = {}\n"
+             "for i = 1, 400 do t['k' .. i] = i end\n"
+             "for i = 1, 400, 2 do t['k' .. i] = nil end\n"
+             "for i = 1, 400 do\n"
+             "  local want = (i % 2 == 0) and i or nil\n"
+             "  if t['k' .. i] ~= want then return 'wrong at ' .. i end\n"
+             "end\n"
+             "return 'ok'");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "ok");
+    }
+
+    SUBCASE("re-adding deleted keys reuses dead slots correctly") {
+        eval("local t = {}\n"
+             "for i = 1, 300 do t['k' .. i] = i end\n"
+             "for i = 1, 300 do t['k' .. i] = nil end\n"
+             "for i = 1, 300 do t['k' .. i] = i * 2 end\n"
+             "for i = 1, 300 do\n"
+             "  if t['k' .. i] ~= i * 2 then return 'wrong at ' .. i end\n"
+             "end\n"
+             "return 'ok'");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "ok");
+    }
+
+    SUBCASE("pairs visits every entry exactly once") {
+        // next() walks the node array by index and follows chains to resolve
+        // the current key, so a broken link shows up as a short or looping
+        // traversal.
+        eval("local t = {}\n"
+             "for i = 1, 300 do t['k' .. i] = i end\n"
+             "local seen, count = {}, 0\n"
+             "for k, v in pairs(t) do\n"
+             "  if seen[k] then return 'duplicate ' .. k end\n"
+             "  seen[k] = true\n"
+             "  count = count + 1\n"
+             "end\n"
+             "if count ~= 300 then return 'saw ' .. count end\n"
+             "return 'ok'");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "ok");
+    }
+
+    SUBCASE("keys of every type coexist in one table") {
+        // Exercises each arm of mainposition, and the getnodekey path that
+        // luaH_get uses for keys that are not short strings or numbers.
+        eval("local kt, kf = {}, function() end\n"
+             "local t = {}\n"
+             "t['s'] = 'str'  t[42] = 'num'  t[true] = 'bool'\n"
+             "t[kt] = 'table'  t[kf] = 'func'  t[1.5] = 'frac'\n"
+             "for i = 1, 200 do t['pad' .. i] = i end\n"
+             "return t['s'] .. t[42] .. t[true] .. t[kt] .. t[kf] .. t[1.5]");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "strnumbooltablefuncfrac");
+    }
+
+    SUBCASE("collected weak values clear without breaking the chain") {
+        eval("local t = setmetatable({}, {__mode = 'v'})\n"
+             "for i = 1, 200 do t['k' .. i] = {i} end\n"
+             "local keep = t.k7\n"
+             "collectgarbage('collect')\n"
+             "collectgarbage('collect')\n"
+             "if t.k7 ~= keep then return 'kept entry lost' end\n"
+             "local count = 0\n"
+             "for k, v in pairs(t) do count = count + 1 end\n"
+             "for i = 1, 200 do t['k' .. i] = i end\n"
+             "for i = 1, 200 do\n"
+             "  if t['k' .. i] ~= i then return 'wrong at ' .. i end\n"
+             "end\n"
+             "return 'ok'");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "ok");
+    }
+
+    lua_close(L);
+}
