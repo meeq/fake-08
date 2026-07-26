@@ -580,3 +580,96 @@ TEST_CASE("lua errors unwind and the state stays usable") {
 
     lua_close(L);
 }
+
+
+// lvm.c's fastgetstr shortcuts OP_GETTABUP/OP_GETTABLE/OP_SELF past
+// luaV_gettable when the table holds the short-string key being read. Every
+// case it declines to handle has to keep reaching the general path, and the
+// declines are what is worth pinning: a fast path that wrongly *answers* a
+// lookup returns a plausible wrong value rather than crashing.
+TEST_CASE("table reads keep their semantics on the fast path") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    auto eval = [&](const char* code) {
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        return result;
+    };
+
+    SUBCASE("a present key wins over __index, which is never consulted") {
+        eval("t = setmetatable({hit = 'raw'}, {__index = function() return 'meta' end})\n"
+             "return t.hit");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "raw");
+    }
+
+    SUBCASE("an absent key still reaches an __index function") {
+        eval("t = setmetatable({}, {__index = function(_, k) return 'meta:' .. k end})\n"
+             "return t.miss");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "meta:miss");
+    }
+
+    SUBCASE("an absent key still reaches an __index table") {
+        eval("t = setmetatable({}, {__index = {inherited = 42}})\n"
+             "return t.inherited");
+        CHECK_EQ((int) lua_tonumber(L, -1), 42);
+    }
+
+    SUBCASE("a key holding nil is absent, so __index still runs") {
+        // Distinct from "never set": the slot exists but reads as nil, and
+        // fastgetstr must treat that as a miss exactly as luaH_get does.
+        eval("t = setmetatable({}, {__index = function() return 'meta' end})\n"
+             "t.k = 'v' t.k = nil\n"
+             "return t.k");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "meta");
+    }
+
+    SUBCASE("long string keys are not short strings and still work") {
+        // LUAI_MAXSHORTLEN is 40; past that a string is LUA_TLNGSTR and is not
+        // interned, so ttisshrstring fails and the fast path must decline.
+        eval("local k = string.rep('x', 64)\n"
+             "local t = {}\n"
+             "t[k] = 'long'\n"
+             "return t[k]");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "long");
+    }
+
+    SUBCASE("numeric keys still work") {
+        eval("local t = {10, 20, 30}\n"
+             "return t[2] + t[3]");
+        CHECK_EQ((int) lua_tonumber(L, -1), 50);
+    }
+
+    SUBCASE("string indexing still works") {
+        // z8lua extension: luaV_gettable handles s[i] on a string before it
+        // ever looks at tables, so fastgetstr's ttistable guard is what keeps
+        // this reachable.
+        eval("local s = 'abc'\n"
+             "return s[2]");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "b");
+    }
+
+    SUBCASE("globals read through OP_GETTABUP, present and absent") {
+        eval("gpresent = 'here'\n"
+             "return gpresent");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "here");
+
+        eval("return gabsent");
+        CHECK(lua_isnil(L, -1));
+
+        eval("setmetatable(_G, {__index = function(_, k) return 'g:' .. k end})\n"
+             "return gstillabsent");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "g:gstillabsent");
+        eval("setmetatable(_G, nil) return 1");
+    }
+
+    SUBCASE("method lookup via OP_SELF, present and inherited") {
+        eval("local base = {greet = function(self) return 'base' end}\n"
+             "local obj = setmetatable({}, {__index = base})\n"
+             "local own = {greet = function(self) return 'own' end}\n"
+             "return obj:greet() .. ',' .. own:greet()");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "base,own");
+    }
+
+    lua_close(L);
+}
