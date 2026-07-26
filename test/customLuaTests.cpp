@@ -447,3 +447,136 @@ TEST_CASE("numeric for loop terminates when the counter wraps") {
 
     lua_close(L);
 }
+
+//Lua error propagation. This was previously untested, which mattered because
+//ldo.c implements it two entirely different ways depending on build flags:
+//C++ `throw`/`catch` by default when compiled as C++ (what this port does), or
+//setjmp/longjmp under LUA_USE_LONGJMP. The N64 build takes the longjmp path so
+//it can compile with -fno-exceptions, and nothing else in the suite raises a
+//Lua error, so a broken unwind there would have shown up only as a cart
+//crashing on hardware. Run the suite both ways to check the switch:
+//    make && ./testrunner.a
+//    make clean && make DEFINES=-DLUA_USE_LONGJMP && ./testrunner.a
+TEST_CASE("lua errors unwind and the state stays usable") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    SUBCASE("pcall catches error() and returns the message") {
+        const char* code =
+        "local ok, err = pcall(function() error('boom') end)\n"
+        "return tostring(ok) .. '|' .. tostring(err)";
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        if (result == LUA_OK) {
+            //the message carries a chunk:line prefix, so match on the tail
+            std::string got = lua_tostring(L, -1);
+            CHECK(got.rfind("false|", 0) == 0);
+            CHECK(got.find("boom") != std::string::npos);
+        }
+    }
+
+    SUBCASE("pcall catches a runtime error, not just an explicit error()") {
+        const char* code =
+        "local ok = pcall(function() local x = nil return x.y end)\n"
+        "return tostring(ok)";
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        if (result == LUA_OK) {
+            CHECK_EQ(std::string(lua_tostring(L, -1)), "false");
+        }
+    }
+
+    SUBCASE("error unwinds through several frames") {
+        const char* code =
+        "local function c() error('deep') end\n"
+        "local function b() c() end\n"
+        "local function a() b() end\n"
+        "local ok, err = pcall(a)\n"
+        "return tostring(ok) .. '|' .. tostring(err)";
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        if (result == LUA_OK) {
+            std::string got = lua_tostring(L, -1);
+            CHECK(got.rfind("false|", 0) == 0);
+            CHECK(got.find("deep") != std::string::npos);
+        }
+    }
+
+    SUBCASE("nested pcall: inner catches, outer sees success") {
+        const char* code =
+        "local ok = pcall(function()\n"
+        "  local inner = pcall(function() error('inner') end)\n"
+        "  if inner then error('inner should have failed') end\n"
+        "end)\n"
+        "return tostring(ok)";
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        if (result == LUA_OK) {
+            CHECK_EQ(std::string(lua_tostring(L, -1)), "true");
+        }
+    }
+
+    SUBCASE("a non-string error value survives the unwind") {
+        const char* code =
+        "local ok, err = pcall(function() error({code = 42}) end)\n"
+        "return tostring(ok) .. '|' .. tostring(type(err)) .. '|' .. tostring(err.code)";
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        if (result == LUA_OK) {
+            CHECK_EQ(std::string(lua_tostring(L, -1)), "false|table|42");
+        }
+    }
+
+    SUBCASE("an error raised inside a C function is catchable") {
+        //luaL_error is the path every PICO-8 API function uses to reject bad
+        //arguments, and it longjmps out of C rather than out of Lua.
+        lua_pushcfunction(L, [](lua_State *l) -> int {
+            return luaL_error(l, "from-c");
+        });
+        lua_setglobal(L, "boomc");
+
+        const char* code =
+        "local ok, err = pcall(boomc)\n"
+        "return tostring(ok) .. '|' .. tostring(err)";
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        if (result == LUA_OK) {
+            std::string got = lua_tostring(L, -1);
+            CHECK(got.rfind("false|", 0) == 0);
+            CHECK(got.find("from-c") != std::string::npos);
+        }
+    }
+
+    SUBCASE("the state still works after an uncaught error") {
+        //luaL_dostring's own pcall is what the VM's main loop relies on to
+        //survive a cart erroring in _update, so the state has to be reusable.
+        int failed = luaL_dostring(L, "error('uncaught')");
+        CHECK(failed != LUA_OK);
+        lua_pop(L, 1);
+
+        int result = luaL_dostring(L, "return 1 + 1");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        if (result == LUA_OK) {
+            CHECK_EQ((int)lua_tonumber(L, -1), 2);
+        }
+    }
+
+    SUBCASE("many caught errors in a row do not exhaust the stack") {
+        //a longjmp that failed to restore the C stack would drift here rather
+        //than fail on the first iteration
+        const char* code =
+        "local n = 0\n"
+        "for i = 1, 500 do\n"
+        "  local ok = pcall(function() error('x' .. i) end)\n"
+        "  if not ok then n = n + 1 end\n"
+        "end\n"
+        "return n";
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        if (result == LUA_OK) {
+            CHECK_EQ((int)lua_tonumber(L, -1), 500);
+        }
+    }
+
+    lua_close(L);
+}
