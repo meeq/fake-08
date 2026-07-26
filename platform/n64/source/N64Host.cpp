@@ -292,9 +292,20 @@ void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMod
     }
 
     // Nibble-swap picoFb into RDP's CI4 byte order (see s_ci4Buffer's comment).
-    for (int i = 0; i < kPicoCi4BufferSize; i++) {
-        uint8_t b = picoFb[i];
-        s_ci4Buffer[i] = (uint8_t)((b << 4) | (b >> 4));
+    // The swap is a per-byte bit permutation with no carry between bytes, so a
+    // word does four of them with the same three operations the byte version
+    // needed for one: 2048 iterations per frame instead of 8192, and a quarter
+    // the load/store traffic. Both sides are 4-aligned by construction --
+    // s_ci4Buffer is alignas(8), and PicoRam is alignas(8) with every mapping
+    // GetP8FrameBuffer can return sitting at a multiple of 8 within it (there
+    // are static_asserts on that in PicoRam.h). That alignment is load-bearing
+    // rather than incidental: an unaligned lw on MIPS traps.
+    static_assert(kPicoCi4BufferSize % 4 == 0, "nibble swap runs a word at a time");
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(picoFb);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(s_ci4Buffer);
+    for (int i = 0; i < kPicoCi4BufferSize / 4; i++) {
+        const uint32_t w = src[i];
+        dst[i] = ((w & 0x0f0f0f0fu) << 4) | ((w >> 4) & 0x0f0f0f0fu);
     }
 
     surface_t ci4Surf = surface_make_linear(s_ci4Buffer, FMT_CI4, kPicoScreenSize, kPicoScreenSize);

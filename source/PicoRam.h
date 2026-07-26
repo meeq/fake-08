@@ -276,7 +276,12 @@ struct hwState_t {
 
 
 
-struct PicoRam
+// alignas(8): every member of the union below is a uint8_t array or a struct
+// of them, so PicoRam's natural alignment would be 1. The N64 port's drawFrame
+// nibble-swaps the framebuffer a word at a time, and an unaligned lw on MIPS is
+// an address exception rather than merely a slow path -- so the alignment has
+// to be guaranteed, not incidental. Costs nothing on a 64KB struct.
+struct alignas(8) PicoRam
 {
     void Reset() {
         memset(data, 0, 0x4300);
@@ -322,3 +327,12 @@ struct PicoRam
         uint8_t data[0x10000];
     };
 };
+
+// Graphics::GetP8FrameBuffer can hand back a pointer to any of these three
+// (userData offset by a 256-byte multiple, per the screenDataMemMapping
+// decode), and the N64's drawFrame reads whichever it gets a word at a time.
+// alignas(8) above fixes the struct base; these fix the offsets within it, so
+// the word-at-a-time read stays legal no matter which mapping a cart selects.
+static_assert(offsetof(PicoRam, spriteSheetData) % 8 == 0, "framebuffer mapping must stay 8-aligned");
+static_assert(offsetof(PicoRam, screenBuffer) % 8 == 0, "framebuffer mapping must stay 8-aligned");
+static_assert(offsetof(PicoRam, userData) % 8 == 0, "framebuffer mapping must stay 8-aligned");
