@@ -43,6 +43,22 @@ N64_CXXFLAGS += -Wno-error
 N64_CFLAGS += -fwrapv
 N64_CXXFLAGS += -fwrapv
 
+# z8lua raises Lua errors with C++ `throw` whenever it is compiled as C++ (see
+# ldo.c's LUAI_THROW), which is exactly what this port does. That pulls the
+# whole unwinder in and makes every function in the program carry unwind tables.
+# LUA_USE_LONGJMP switches it back to setjmp/longjmp, which is what lets
+# -fno-exceptions apply to everything.
+#
+# Nothing here needs exceptions: our own code throws nowhere, lodepng's C++ API
+# reports failure through return codes rather than throwing, and the one
+# std::map::at in emojiconversion.cpp aborts instead of throwing out_of_range --
+# which is the same outcome it already had, since nobody catches it.
+#
+# The longjmp caveat that matters: it does not run destructors. A lua_CFunction
+# that holds a non-trivial C++ object when it raises a Lua error will leak it.
+N64_CFLAGS += -DLUA_USE_LONGJMP
+N64_CXXFLAGS += -DLUA_USE_LONGJMP -fno-exceptions
+
 # Lua profiling (libs/z8lua/luaprof.h). Step() is otherwise a single opaque
 # bucket in kProfileStep, which cannot tell a VM problem from a graphics
 # problem. Three levels, each perturbing a different thing -- don't read two
