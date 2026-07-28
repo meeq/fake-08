@@ -907,3 +907,110 @@ TEST_CASE("hash chains survive collision, deletion and rehash") {
 
     lua_close(L);
 }
+
+TEST_CASE("nested one-line if shorthands all end at the same newline") {
+    // The PICO-8 `if (cond) stmt` shorthand ends at the newline, which the
+    // lexer delivers as a single synthetic EOL token. When two shorthands
+    // share a line, the inner one used to eat that token, so the outer one
+    // swallowed every following statement up to a real `end`. In lootslime
+    // that gated the player's x update behind `grounded and hit_top`: the
+    // slime could turn and jump but never walk. LexState.shortstat now
+    // counts open short statements and only the outermost consumes the EOL.
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    SUBCASE("nested, both false: next line still runs") {
+        int result = luaL_dostring(L,
+            "local a,b = 0,0\n"
+            "if(false)if(false)a=1\n"
+            "b=1\n"
+            "return a, b");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -2), 0);
+        CHECK_EQ(lua_tointeger(L, -1), 1);
+    }
+
+    SUBCASE("nested with else, outer false: else is skipped, next line runs") {
+        int result = luaL_dostring(L,
+            "local a,b = 0,0\n"
+            "if(false)if(false)a=1 else a=2\n"
+            "b=1\n"
+            "return a, b");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -2), 0);
+        CHECK_EQ(lua_tointeger(L, -1), 1);
+    }
+
+    SUBCASE("nested with else, outer true inner false: else binds to inner") {
+        int result = luaL_dostring(L,
+            "local a,b = 0,0\n"
+            "if(true)if(false)a=1 else a=2\n"
+            "b=1\n"
+            "return a, b");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -2), 2);
+        CHECK_EQ(lua_tointeger(L, -1), 1);
+    }
+
+    SUBCASE("nested with else, both true: then-arm of inner runs") {
+        int result = luaL_dostring(L,
+            "local a,b = 0,0\n"
+            "if(true)if(true)a=1 else a=2\n"
+            "b=1\n"
+            "return a, b");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -2), 1);
+        CHECK_EQ(lua_tointeger(L, -1), 1);
+    }
+
+    SUBCASE("three deep") {
+        int result = luaL_dostring(L,
+            "local a,b = 0,0\n"
+            "if(false)if(false)if(false)a=1 else a=2\n"
+            "b=1\n"
+            "return a, b");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -2), 0);
+        CHECK_EQ(lua_tointeger(L, -1), 1);
+    }
+
+    SUBCASE("the lootslime em() shape: statements after the line still run") {
+        // shorthand-if line, then a normal if..end, then a call -- the call
+        // must execute (this exact shape froze the player's x).
+        int result = luaL_dostring(L,
+            "local moved = false\n"
+            "local function apply() moved = true end\n"
+            "local grounded, hit_top, vely = true, false, 0\n"
+            "if(grounded and hit_top)if(false)vely=1 else vely=2\n"
+            "if grounded and vely > 0 then vely = 0 end\n"
+            "apply()\n"
+            "return moved");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("short while nested in short if") {
+        int result = luaL_dostring(L,
+            "local c,b = 0,0\n"
+            "if(true)while(c<3)c+=1\n"
+            "b=1\n"
+            "return c, b");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -2), 3);
+        CHECK_EQ(lua_tointeger(L, -1), 1);
+    }
+
+    SUBCASE("shortprint inside a short if leaves the newline for the if") {
+        int result = luaL_dostring(L,
+            "function print(...) end\n"
+            "local a,b = 0,0\n"
+            "if(false)?'skipped'\n"
+            "b=1\n"
+            "return a, b");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -2), 0);
+        CHECK_EQ(lua_tointeger(L, -1), 1);
+    }
+
+    lua_close(L);
+}
