@@ -19,8 +19,10 @@ bin/
 .vscode/
 build/
 
-carts/*.p8
+carts/*
 !carts/ld45.p8
+
+__pycache__/
 
 test/testrunner.a
 test/*.o

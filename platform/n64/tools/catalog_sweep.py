@@ -22,6 +22,10 @@ this port's measurement discipline (see the perf memory notes):
 - Carts whose file ends inside __lua__ trip a direct-boot corruption bug
   (a stray byte enters the Lua source); such carts are staged as patched
   copies with a trailing __gfx__ section appended.
+- A catalog entry may be a single .p8/.p8.png, a .pod bundle, or a
+  DIRECTORY of loose carts belonging to one multi-cart game. Directories
+  are packed into a pod at staging time (see bundle_folder), so all four
+  shapes reduce to one appended payload.
 
 The user's cart catalog and the repository are read-only during the soak
 phase; builds restore cart.cpp's pad to zero on exit.
@@ -44,6 +48,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+import mkpod  # sibling tool; reused to bundle cart folders into pods
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -71,14 +77,25 @@ ROW_KEYS = {
 }
 
 
+def is_cart_file(p: Path) -> bool:
+    return p.is_file() and (
+        p.suffix.lower() in (".p8", ".pod")
+        or p.name.lower().endswith(".p8.png")
+    )
+
+
 def catalog_carts(catalog: Path) -> list[Path]:
-    # .pod files are PICO-8 multi-cart export bundles (data.pod), appended
-    # to the ROM verbatim and booted through the CartBundle path
+    # Four shapes live side by side in a catalog: a single .p8, a single
+    # .p8.png, a .pod (a PICO-8 multi-cart export's data.pod, appended to
+    # the ROM verbatim and booted through the CartBundle path), and a
+    # DIRECTORY holding a multi-cart game's loose carts -- which is how
+    # they arrive when the game was never exported as a bundle. Directories
+    # are bundled into a pod at staging time; see bundle_folder.
     return sorted(
         p for p in catalog.iterdir()
-        if p.is_file() and (
-            p.suffix.lower() in (".p8", ".pod")
-            or p.name.lower().endswith(".p8.png")
+        if not p.name.startswith(".") and (
+            is_cart_file(p)
+            or (p.is_dir() and any(is_cart_file(c) for c in p.iterdir()))
         )
     )
 
@@ -177,9 +194,61 @@ def set_layout_pad(n: int) -> None:
     CART_CPP.write_text(src)
 
 
+def bundle_folder(folder: Path, stage_dir: Path) -> Path:
+    """Pack a directory of loose carts into a pod so it can direct boot.
+
+    CartBundle takes the pod's FIRST named .p8 entry as the boot cart
+    (.p8.png names canonicalize to .p8), so the boot cart has to be
+    written first. Which one that is cannot be read off the files -- it is
+    the cart no other cart load()s, and proving that would mean decoding
+    and parsing every companion. Two naming conventions cover how these
+    games actually ship, and anything else is an error rather than a
+    guess, because booting the wrong cart of a set fails in confusing ways
+    (a level cart with no game state around it):
+      1. the cart named after its folder -- snekburd/snekburd.p8.png
+      2. else the single cart whose name ends in _0 -- poom_1.9/poom_0.p8,
+         PICO-8's own numbering for an exported multi-cart tree
+    #include .lua files are bundled too; CartBundle registers them so
+    includes resolve without a filesystem.
+    """
+    members = sorted(
+        p for p in folder.iterdir()
+        if not p.name.startswith(".")
+        and (is_cart_file(p) or p.suffix.lower() == ".lua")
+    )
+    carts = [p for p in members if is_cart_file(p)]
+
+    def stem(p: Path) -> str:
+        return p.name.removesuffix(".png").removesuffix(".p8")
+
+    boot = [p for p in carts if stem(p) == folder.name]
+    if not boot:
+        boot = [p for p in carts if stem(p).endswith("_0")]
+    if len(boot) != 1:
+        raise SystemExit(
+            f"{folder}: cannot tell which cart boots ("
+            + ("no candidate" if not boot else
+               "ambiguous: " + ", ".join(p.name for p in boot))
+            + f"). Rename the boot cart to {folder.name}.p8 (or .p8.png), "
+            "or pre-bundle the folder with mkpod.py and drop the .pod in "
+            "the catalog instead. Folder holds: "
+            + ", ".join(p.name for p in members))
+    ordered = boot[:1] + [p for p in members if p != boot[0]]
+    if len(ordered) > 63:  # mkpod's 64-entry cap, minus the checksum entry
+        raise SystemExit(f"{folder}: {len(ordered)} entries, pod cap is 63")
+    staged = stage_dir / f"{folder.name}.pod"
+    staged.write_bytes(mkpod.build_pod(ordered))
+    return staged
+
+
 def stage_cart(cart: Path, stage_dir: Path) -> tuple[Path, bool]:
     """Copy the cart, appending a __gfx__ tail when the file ends inside
     __lua__ (works around the direct-boot stray-byte corruption bug)."""
+    if cart.is_dir():
+        # a pod carries mkpod's checksum entry as its last bytes, so the
+        # tail-corruption bug this patches for surfaces as a loud checksum
+        # failure instead, and no per-cart patching is needed
+        return bundle_folder(cart, stage_dir), False
     staged = stage_dir / cart.name
     data = cart.read_bytes()
     patched = False
