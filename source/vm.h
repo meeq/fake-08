@@ -105,6 +105,7 @@ class Vm {
     string GetBiosError();
 
     bool ExecuteLua(string luaString, string callbackFunction);
+    bool ExecuteLuaGlobal(string luaString);
 
     PicoRam* getPicoRam();
 

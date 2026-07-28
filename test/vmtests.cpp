@@ -1052,3 +1052,32 @@ TEST_CASE("a press surfacing only in the post-draw scan still reaches _update") 
     delete audio;
     delete memory;
 }
+
+TEST_CASE("load() with a breadcrumb wires up the pause-menu entry") {
+    Host* host = new Host();
+    Vm* vm = new Vm(host);
+
+    vm->LoadCart("breadcrumb_a.p8");
+    vm->vm_run();
+    vm->Step(); // _init calls load("breadcrumb_b.p8", "back to a"); the
+                // queued change is processed at the end of this Step
+    vm->Step(); // first tick of cart B, which runs its top-level code
+
+    SUBCASE("the target cart is now running") {
+        CHECK_EQ(vm->CurrentCartFilename(), "carts/breadcrumb_b.p8");
+        CHECK(vm->ExecuteLuaGlobal("assert(__cart_sandbox.loaded_b)"));
+    }
+
+    SUBCASE("the breadcrumb landed in the real global menu table") {
+        // __addbreadcrumb lives outside the cart sandbox; running it there
+        // used to fail with "attempt to call global (a nil value)"
+        CHECK(vm->ExecuteLuaGlobal(
+            "assert(__f08_menu_items[8][1] == 'back to a')"));
+        CHECK(vm->ExecuteLuaGlobal(
+            "assert(type(__f08_menu_items[8][2]) == 'function')"));
+    }
+
+    vm->CloseCart();
+    delete vm;
+    delete host;
+}

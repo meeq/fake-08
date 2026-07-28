@@ -451,7 +451,11 @@ bool Vm::loadCart(Cart* cart) {
 
     //move this to cart glue code?
     if (_cartBreadcrumb.length() > 0) {
-        ExecuteLua("__addbreadcrumb(\"" + _cartBreadcrumb +"\", \"" + _prevCartKey +"\")", "");
+        // __addbreadcrumb and the __f08_menu_items table it mutates live in
+        // the real global environment; the cart sandbox ExecuteLua targets
+        // deliberately excludes them, so running this there always failed
+        // with "attempt to call global '__addbreadcrumb' (a nil value)".
+        ExecuteLuaGlobal("__addbreadcrumb(\"" + _cartBreadcrumb +"\", \"" + _prevCartKey +"\")");
     }
 
     // Only clear error if we successfully loaded a non-default cart
@@ -999,6 +1003,15 @@ void Vm::GameLoop() {
         profile_next_frame();
         #endif
     }
+}
+
+bool Vm::ExecuteLuaGlobal(string luaString) {
+    if (luaL_dostring(_luaState, luaString.c_str()) != LUA_OK) {
+        Logger_Write("Error executing global Lua code: %s\n", lua_tostring(_luaState, -1));
+        lua_pop(_luaState, 1);
+        return false;
+    }
+    return true;
 }
 
 bool Vm::ExecuteLua(string luaString, string callbackFunction) {
