@@ -1014,3 +1014,81 @@ TEST_CASE("nested one-line if shorthands all end at the same newline") {
 
     lua_close(L);
 }
+
+// The operators below (peek/rotate/shift family, and the constructor,
+// closure and vararg paths) had no direct coverage: an experiment that
+// relocated their luaV_execute bodies passed the whole suite before these
+// were written. The relocation was reverted on perf grounds, but any future
+// reshuffle of these opcodes has to keep this behavior.
+TEST_CASE("rare opcodes keep their semantics") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    SUBCASE("mod, pow and integer divide") {
+        int result = luaL_dostring(L, "return 7%3 + 2^10 + 7\\2");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -1), 1028);
+    }
+
+    SUBCASE("mod keeps the fraction") {
+        int result = luaL_dostring(L, "return (7.5 % 2) * 2");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -1), 3);
+    }
+
+    SUBCASE("band, bor and bxor") {
+        int result = luaL_dostring(L, "return (12&10) + (12|10) + (12~10)");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -1), 28);
+    }
+
+    SUBCASE("shifts and rotates") {
+        int result = luaL_dostring(L,
+            "return (3<<4) + (256>>4) + (2>>>1) + (1<<>1) + (2>><1)");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -1), 68);
+    }
+
+    SUBCASE("bnot round-trips") {
+        int result = luaL_dostring(L, "return ~~5");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -1), 5);
+    }
+
+    SUBCASE("peek operators read as zero with no memory attached") {
+        int result = luaL_dostring(L, "return @0 + %0 + $0");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -1), 0);
+    }
+
+    SUBCASE("concat") {
+        int result = luaL_dostring(L, "return 'a'..'b'..'c'");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "abc");
+    }
+
+    SUBCASE("setlist fills the constructor") {
+        int result = luaL_dostring(L, "local t={1,2,3,4,5} return t[5]");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -1), 5);
+    }
+
+    SUBCASE("closure captures its upvalue") {
+        int result = luaL_dostring(L,
+            "local function mk(n) return function() return n end end\n"
+            "return mk(7)()");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -1), 7);
+    }
+
+    SUBCASE("vararg, fixed and open") {
+        int result = luaL_dostring(L,
+            "local function f(...) local a,b = ... return b end\n"
+            "local function g(...) return select('#', ...) end\n"
+            "return f(10,20) + g(1,2,3)");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(lua_tointeger(L, -1), 23);
+    }
+
+    lua_close(L);
+}
