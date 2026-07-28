@@ -19,6 +19,7 @@ class Input{
     public:
     Input(PicoRam* memory);
     void SetState(uint8_t kdown, uint8_t kheld);
+    void SetHeld(uint8_t kheld);
     void SetMouse(int16_t mouseX, int16_t mouseY, uint8_t mouseBtnState);
 	
     void SetKeyboard(bool kbdown, std::string kbkey);

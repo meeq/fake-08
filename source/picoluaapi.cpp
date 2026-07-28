@@ -1311,8 +1311,9 @@ int srand(lua_State *L) {
 }
 
 int _update_buttons(lua_State *L) {
-    _vmForLuaApi->update_buttons();
-    
+    //truthy arg marks the scan whose presses the cart's _update consumes
+    _vmForLuaApi->update_buttons(lua_toboolean(L, 1));
+
     return 0;
 }
 

@@ -57,6 +57,17 @@ void Input::SetState(uint8_t kdown, uint8_t kheld){
     }
 }
 
+//refresh held state between game frames without registering a press edge or
+//advancing the btnp repeat counters -- those are per game frame, and this is
+//called by the extra input scans the glue makes mid-frame (after _draw)
+void Input::SetHeld(uint8_t kheld){
+    _currentKHeld = kheld;
+    if ((_currentKHeld & BITMASK(6)) && !(_currentKDown & BITMASK(6))) {
+        _currentKHeld = _currentKHeld & ~(BITMASK(6));
+    }
+    _memory->hwState.buttonStates[0] = kheld & 0x3F;
+}
+
 void Input::SetMouse(int16_t mouseX, int16_t mouseY, uint8_t mouseBtnState){
     _mouseX = mouseX;
     _mouseY = mouseY;

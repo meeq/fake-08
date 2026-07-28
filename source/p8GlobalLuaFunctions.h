@@ -396,7 +396,8 @@ dir = stub("dir")
 ls = dir
 
 function flip()
-    _update_buttons()
+    -- flip is a frame boundary for whoever calls it, so its scan consumes
+    _update_buttons(true)
     yield()
 end
 
@@ -539,16 +540,20 @@ function __z8_run_cart(cart_code)
         if _update or _update60 or _draw then
             while true do
                 if _update60 then
-                    _update_buttons()
+                    _update_buttons(true)
                     _update60()
                 else
                     yield() -- yield each other frame for 30fps
-                    _update_buttons()
+                    _update_buttons(true)
                     if (_update) _update()
                 end
                 if _draw then
                     _draw()
-                    flip()
+                    -- poll-only scan (not flip(), which would consume): a
+                    -- press landing in this half-frame stays buffered for
+                    -- the _update_buttons(true) before the next _update
+                    _update_buttons()
+                    yield()
                 else
                     yield()
                 end
@@ -601,7 +606,7 @@ function __z8_tick()
 
     -- Check if pause menu is active
     if __ispaused() then
-        _update_buttons()
+        _update_buttons(true)
         __f08_menu_update()
         __f08_menu_draw()
         return 0

@@ -41,6 +41,7 @@ class Vm {
     bool _cartChangeQueued;
     bool _pauseMenu;
     bool _clearInputOnResume;
+    uint8_t _pendingKDown = 0;
     string _prevCartKey;
     string _nextCartKey;
     const unsigned char* _nextCartData;
@@ -138,7 +139,7 @@ class Vm {
     fix32 api_rnd(fix32 inRange);
     void api_srand(fix32 seed);
 
-    void update_buttons();
+    void update_buttons(bool consumeFrameInput = false);
 
     // void vm_flip();
     void vm_run();

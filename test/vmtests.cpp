@@ -1005,3 +1005,50 @@ TEST_CASE("Vm memory functions") {
 
     delete memory;
 }
+
+TEST_CASE("a press surfacing only in the post-draw scan still reaches _update") {
+    // Edge-triggered hosts (N64 joypad, console SDKs) report a press in
+    // exactly one scan. The glue scans twice per 30fps cart frame -- once
+    // before _update and once after _draw -- and an edge surfacing in the
+    // post-draw scan used to be overwritten before the cart read it, eating
+    // ~half of all real taps. Vm::update_buttons now buffers edges across
+    // scans and delivers them on the consuming scan.
+    PicoRam* memory = new PicoRam();
+    memory->Reset();
+    Audio* audio = new Audio(memory);
+    std::string fontdata = get_font_data();
+    Graphics* graphics = new Graphics(fontdata, memory);
+    Input* input = new Input(memory);
+    StubHost* stubHost = new StubHost();
+    Vm* vm = new Vm(stubHost, memory, graphics, input, audio);
+
+    vm->LoadCart("btnpedgetest.p8");
+    vm->vm_run();
+    stubHost->stubInput(0, 0);
+    for (int i = 0; i < 4; i++) { vm->Step(); }
+
+    // scans alternate consume, poll, consume, ... and between Steps the next
+    // scan is always a consuming one, so entry 2 lands on the post-draw poll
+    stubHost->stubInputScanQueue({
+        {0x00, 0x00},  // consume scan: nothing yet
+        {0x10, 0x10},  // post-draw poll: the O press edge surfaces here
+        {0x00, 0x10},  // next consume scan: button now merely held
+        {0x00, 0x10},  // following poll: still held
+    });
+    stubHost->stubInput(0, 0x10);
+    for (int i = 0; i < 6; i++) { vm->Step(); }
+
+    bool caughtOnce = vm->ExecuteLua(
+        "function _qcaught()\n"
+        " return caught == 1\n"
+        "end\n", "_qcaught");
+    CHECK(caughtOnce);
+
+    vm->CloseCart();
+    delete vm;
+    delete stubHost;
+    delete input;
+    delete graphics;
+    delete audio;
+    delete memory;
+}

@@ -1301,10 +1301,18 @@ void Vm::api_srand(fix32 seed)
     }
 }
 
-void Vm::update_buttons() {
+void Vm::update_buttons(bool consumeFrameInput) {
     //get button states from hardware
     auto inputState = _host->scanInput();
-    
+
+    // Hosts whose scan reports edge-triggered presses (a press shows up in
+    // exactly one scan) interact badly with the glue scanning more than once
+    // per cart frame: an edge surfacing in the post-_draw scan was
+    // overwritten before the cart's _update ever read it, eating ~half of
+    // all real taps. Accumulate edges here and hand the batch to Input only
+    // on the scan the glue marks as the one _update consumes.
+    _pendingKDown |= inputState.KDown;
+
     // If we just resumed from pause menu, clear input so the button press
     // that closed the menu doesn't get passed to the cart.
     // Keep clearing until the user releases all buttons.
@@ -1313,13 +1321,23 @@ void Vm::update_buttons() {
         if ((inputState.KHeld & 0x30) == 0) {
             _clearInputOnResume = false;
         }
+        _pendingKDown = 0;
         _input->SetState(0, 0);
         _input->SetMouse(0, 0, 0);
         _input->SetKeyboard(false, "");
         return;
     }
-    
-    _input->SetState(inputState.KDown, inputState.KHeld);
+
+    if (!consumeFrameInput) {
+        // mid-frame scan: keep held state fresh (the pause-resume release
+        // check above reads it) but leave presses buffered, and don't let
+        // Input's per-game-frame btnp repeat counters advance
+        _input->SetHeld(inputState.KHeld);
+        return;
+    }
+
+    _input->SetState(_pendingKDown, inputState.KHeld);
+    _pendingKDown = 0;
     if (_memory->drawState.devkitMode) {
         _input->SetMouse(inputState.mouseX, inputState.mouseY, inputState.mouseBtnState);
         _input->SetKeyboard(inputState.KBdown,inputState.KBkey);

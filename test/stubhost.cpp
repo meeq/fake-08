@@ -53,7 +53,19 @@ void StubHost::stubInput(uint8_t kdown, uint8_t kheld) {
     stubCurrKHeld = kheld;
 }
 
+static std::vector<std::pair<uint8_t, uint8_t>> stubScanQueue;
+static size_t stubScanQueueIdx = 0;
+
+void StubHost::stubInputScanQueue(const std::vector<std::pair<uint8_t, uint8_t>>& states) {
+    stubScanQueue = states;
+    stubScanQueueIdx = 0;
+}
+
 InputState_t Host::scanInput(){
+    if (stubScanQueueIdx < stubScanQueue.size()) {
+        auto state = stubScanQueue[stubScanQueueIdx++];
+        return InputState_t {state.first, state.second, 0, 0, 0, stubCurrKBdown, stubCurrKBkey};
+    }
     return InputState_t {stubCurrKDown, stubCurrKHeld, 0, 0, 0, stubCurrKBdown, stubCurrKBkey};
 }
 
