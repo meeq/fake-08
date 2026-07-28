@@ -11,6 +11,10 @@
 #include "host.h"
 #include "hostVmShared.h"
 
+#if defined(__N64__)
+#include "cartbundle.h"
+#endif
+
 #if __VITA__
 
 #include <vitasdk.h>
@@ -94,8 +98,23 @@ int main(int argc, char* argv[])
 	}
 	#if defined(__N64__)
 	else if (loadDirectBootCart) {
-		Logger_Write("Loading direct-boot cart\n");
-		vm->LoadCart(directBootData, directBootSize, true);
+		// When the payload was a pod, load the boot cart by NAME rather than
+		// by the bytes the host handed back. Cart's filename constructor
+		// resolves it through CartBundle and records FullCartPath; the raw
+		// byte constructor cannot, and leaves it empty. That path is what
+		// CurrentCartFilename() reports and what extcmd "breadcrumb" jumps
+		// back to, so booting anonymously means nothing the boot cart
+		// load()s can ever return to it -- snekburd's spritesheet installer
+		// dead-ends on "please start from another snekburd cart".
+		std::string bootCart = CartBundle::bootCart();
+		if (bootCart.length() > 0) {
+			Logger_Write("Loading direct-boot pod cart %s\n", bootCart.c_str());
+			vm->LoadCart(bootCart, true);
+		}
+		else {
+			Logger_Write("Loading direct-boot cart\n");
+			vm->LoadCart(directBootData, directBootSize, true);
+		}
 	}
 	#endif
 	else {

@@ -92,6 +92,69 @@ TEST_CASE("multi-cart bundles resolve load and reload") {
     CartBundle::clear();
 }
 
+// A pod's boot cart has to be loaded by NAME. Only the filename
+// constructor resolves through CartBundle and records FullCartPath, which
+// is what CurrentCartFilename() reports and what extcmd("breadcrumb")
+// jumps back to. Booting the identical bytes anonymously leaves it empty,
+// and then nothing the boot cart load()s can return -- snekburd's
+// spritesheet installer dead-ended on "please start from another snekburd
+// cart" that way, on a pod whose carts were all present and correct.
+TEST_CASE("a pod's boot cart can be returned to with extcmd breadcrumb") {
+    auto pod = buildPod({
+        {"hub.p8", textCart(
+            "function _init()\n"
+            " if (peek(0x8000) == 0) load(\"installer.p8\", \"hub\")\n"
+            "end\n"
+            "function _update() end")},
+        {"installer.p8", textCart(
+            "poke(0x8000, 1)\n"
+            "extcmd(\"breadcrumb\")\n"
+            "function _update() end")},
+    });
+
+    std::string err;
+    REQUIRE_MESSAGE(CartBundle::loadPod(pod.data(), pod.size(), &err), err);
+    REQUIRE_EQ(CartBundle::bootCart(), "hub.p8");
+
+    Host* host = new Host();
+    Vm* vm = new Vm(host);
+
+    SUBCASE("booted by name, the installer comes back to the hub") {
+        vm->LoadCart(CartBundle::bootCart());
+        vm->vm_run();
+        CHECK_EQ(vm->CurrentCartFilename(), "hub.p8");
+
+        vm->Step(); // hub's _init loads the installer
+        REQUIRE_EQ(vm->CurrentCartFilename(), "installer.p8");
+        vm->Step(); // the installer's extcmd("breadcrumb") queues the return
+
+        CHECK_EQ(vm->CurrentCartFilename(), "hub.p8");
+        // and the hub does not bounce straight back out, because upper
+        // memory survived the round trip
+        CHECK_EQ(vm->vm_peek(0x8000), 1);
+    }
+
+    SUBCASE("booted from raw bytes, it has no name to come back to") {
+        auto boot = CartBundle::find(CartBundle::bootCart());
+        REQUIRE(boot != nullptr);
+        vm->LoadCart(boot->data(), boot->size());
+        vm->vm_run();
+        CHECK_EQ(vm->CurrentCartFilename(), "");
+
+        vm->Step();
+        REQUIRE_EQ(vm->CurrentCartFilename(), "installer.p8");
+        vm->Step();
+
+        // the breadcrumb has nowhere to go, so the installer is a dead end
+        CHECK_EQ(vm->CurrentCartFilename(), "installer.p8");
+    }
+
+    vm->CloseCart();
+    delete vm;
+    delete host;
+    CartBundle::clear();
+}
+
 TEST_CASE("pod parsing rejects garbage and skips non-cart entries") {
     std::string err;
 
