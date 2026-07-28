@@ -6,6 +6,8 @@
 
 Input::Input(PicoRam* memory):
     _currentKDown(0),
+    _currentKDown2(0),
+    _currentKHeld2(0),
     _currentKHeld(0)
 {
     _memory = memory;
@@ -60,6 +62,11 @@ void Input::SetState(uint8_t kdown, uint8_t kheld){
 //refresh held state between game frames without registering a press edge or
 //advancing the btnp repeat counters -- those are per game frame, and this is
 //called by the extra input scans the glue makes mid-frame (after _draw)
+void Input::SetPlayer2(uint8_t kdown, uint8_t kheld){
+    _currentKDown2 = kdown;
+    _currentKHeld2 = kheld;
+}
+
 void Input::SetHeld(uint8_t kheld){
     _currentKHeld = kheld;
     if ((_currentKHeld & BITMASK(6)) && !(_currentKDown & BITMASK(6))) {
@@ -98,14 +105,18 @@ bool Input::btnp(uint8_t i){
 }
 
 bool Input::btn(uint8_t i, uint8_t p){
-    //no multiplayer support for now
-    return p == 0 ? btn(i) : 0;
+    if (p == 0) {
+        return btn(i);
+    }
+    return p == 1 ? (BITMASK(i) & _currentKHeld2) != 0 : 0;
 }
 
 //todo: repetition behavior to match pico 8
 bool Input::btnp(uint8_t i, uint8_t p){
-    //no multiplayer support for now
-    return p == 0 ? btnp(i) : 0;
+    if (p == 0) {
+        return btnp(i);
+    }
+    return p == 1 ? (BITMASK(i) & _currentKDown2) != 0 : 0;
 }
 
 int16_t Input::getMouseX() {

@@ -1126,3 +1126,45 @@ TEST_CASE("extcmd breadcrumb returns to the loading cart") {
     delete vm;
     delete host;
 }
+
+// PICO-8's second button set (btn(i,1), keyboard SFED) is how carts like
+// POOM bind extra actions; the N64 host maps the C buttons there.
+TEST_CASE("player-2 buttons reach the cart") {
+    StubHost* host = new StubHost();
+    PicoRam* memory = new PicoRam();
+    memory->Reset();
+    Graphics* graphics = new Graphics(get_font_data(), memory);
+    Input* input = new Input(memory);
+    Audio* audio = new Audio(memory);
+    Vm* vm = new Vm(host, memory, graphics, input, audio);
+
+    vm->LoadCart("drillerinputtest.p8");
+    vm->vm_run();
+    vm->Step();
+
+    host->stubInputP2(1 << 2, 1 << 2); // press+hold P2 up
+    vm->Step();
+    vm->Step();
+    bool seen = vm->ExecuteLua(
+        "function p2test()\n"
+        " return btn(2,1) and not btn(2,0) and not btn(3,1)\n"
+        "end\n",
+        "p2test");
+    CHECK(seen);
+
+    host->stubInputP2(0, 0);
+    // one extra frame: an edge scanned before the release is buffered in
+    // _pendingKDown2 and delivered at the next consume scan
+    for (int i = 0; i < 4; i++) vm->Step();
+    bool released = vm->ExecuteLua(
+        "function p2test2()\n"
+        " return not btn(2,1) and not btnp(2,1)\n"
+        "end\n",
+        "p2test2");
+    CHECK(released);
+
+    vm->CloseCart();
+    delete vm;
+    delete input; delete graphics; delete audio; delete memory;
+    delete host;
+}

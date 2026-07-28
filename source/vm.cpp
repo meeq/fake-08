@@ -1325,6 +1325,7 @@ void Vm::update_buttons(bool consumeFrameInput) {
     // all real taps. Accumulate edges here and hand the batch to Input only
     // on the scan the glue marks as the one _update consumes.
     _pendingKDown |= inputState.KDown;
+    _pendingKDown2 |= inputState.KDown2;
 
     // If we just resumed from pause menu, clear input so the button press
     // that closed the menu doesn't get passed to the cart.
@@ -1335,7 +1336,9 @@ void Vm::update_buttons(bool consumeFrameInput) {
             _clearInputOnResume = false;
         }
         _pendingKDown = 0;
+        _pendingKDown2 = 0;
         _input->SetState(0, 0);
+        _input->SetPlayer2(0, 0);
         _input->SetMouse(0, 0, 0);
         _input->SetKeyboard(false, "");
         return;
@@ -1350,7 +1353,9 @@ void Vm::update_buttons(bool consumeFrameInput) {
     }
 
     _input->SetState(_pendingKDown, inputState.KHeld);
+    _input->SetPlayer2(_pendingKDown2, inputState.KHeld2);
     _pendingKDown = 0;
+    _pendingKDown2 = 0;
     if (_memory->drawState.devkitMode) {
         _input->SetMouse(inputState.mouseX, inputState.mouseY, inputState.mouseBtnState);
         _input->SetKeyboard(inputState.KBdown,inputState.KBkey);

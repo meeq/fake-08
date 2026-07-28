@@ -42,6 +42,7 @@ class Vm {
     bool _pauseMenu;
     bool _clearInputOnResume;
     uint8_t _pendingKDown = 0;
+    uint8_t _pendingKDown2 = 0;
     string _prevCartKey;
     string _nextCartKey;
     const unsigned char* _nextCartData;

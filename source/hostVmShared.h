@@ -77,6 +77,11 @@ struct InputState_t {
 	uint8_t mouseBtnState;
 	bool KBdown;
 	std::string KBkey;
+
+	// player 2 (PICO-8's second button set; carts like POOM bind extra
+	// keys there). Trailing so hosts that don't fill them get zeros.
+	uint8_t KDown2 = 0;
+	uint8_t KHeld2 = 0;
 };
 
 enum PrintMode_t

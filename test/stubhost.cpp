@@ -17,6 +17,8 @@ using namespace std;
 //ATTN: none of these statics are thread safe
 static uint8_t stubCurrKDown;
 static uint8_t stubCurrKHeld;
+static uint8_t stubCurrKDown2 = 0;
+static uint8_t stubCurrKHeld2 = 0;
 static bool stubCurrKBdown = false;
 static std::string stubCurrKBkey = "";
 static std::map<std::string, std::string> stubCartDataStorage;
@@ -48,6 +50,11 @@ void Host::forceStretch(StretchOption newStretch) {
     
 }
 
+void StubHost::stubInputP2(uint8_t kdown, uint8_t kheld) {
+    stubCurrKDown2 = kdown;
+    stubCurrKHeld2 = kheld;
+}
+
 void StubHost::stubInput(uint8_t kdown, uint8_t kheld) {
     stubCurrKDown = kdown;
     stubCurrKHeld = kheld;
@@ -62,11 +69,15 @@ void StubHost::stubInputScanQueue(const std::vector<std::pair<uint8_t, uint8_t>>
 }
 
 InputState_t Host::scanInput(){
+    InputState_t state {stubCurrKDown, stubCurrKHeld, 0, 0, 0, stubCurrKBdown, stubCurrKBkey};
     if (stubScanQueueIdx < stubScanQueue.size()) {
-        auto state = stubScanQueue[stubScanQueueIdx++];
-        return InputState_t {state.first, state.second, 0, 0, 0, stubCurrKBdown, stubCurrKBkey};
+        auto queued = stubScanQueue[stubScanQueueIdx++];
+        state.KDown = queued.first;
+        state.KHeld = queued.second;
     }
-    return InputState_t {stubCurrKDown, stubCurrKHeld, 0, 0, 0, stubCurrKBdown, stubCurrKBkey};
+    state.KDown2 = stubCurrKDown2;
+    state.KHeld2 = stubCurrKHeld2;
+    return state;
 }
 
 bool Host::shouldQuit() {
@@ -144,6 +155,11 @@ void Host::setSetting(std::string sname, int sval) {
 }
 
 std::string Host::getCartDirectory() {
+    // LoadCart with an absolute path records the cart's own directory so
+    // relative load()/reload() targets resolve next to it
+    if (_cartDirectory.length() > 0) {
+        return _cartDirectory;
+    }
     return "carts";
 }
 

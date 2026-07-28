@@ -9,6 +9,7 @@ class StubHost : public Host {
     public:
     StubHost();
     void stubInput(uint8_t kdown, uint8_t kheld);
+    void stubInputP2(uint8_t kdown, uint8_t kheld);
     //queue per-scan states: each scanInput() pops one entry (kdown, kheld)
     //until the queue drains, then the sticky stubInput values apply again.
     //lets a test model edge-triggered hosts, where a press shows up in

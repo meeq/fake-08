@@ -7,6 +7,8 @@ class Input{
     PicoRam* _memory;
 	uint8_t _currentKDown;
     uint8_t _currentKHeld;
+    uint8_t _currentKDown2;
+    uint8_t _currentKHeld2;
 
 	uint16_t _framesHeld[8];
 
@@ -20,6 +22,7 @@ class Input{
     Input(PicoRam* memory);
     void SetState(uint8_t kdown, uint8_t kheld);
     void SetHeld(uint8_t kheld);
+    void SetPlayer2(uint8_t kdown, uint8_t kheld);
     void SetMouse(int16_t mouseX, int16_t mouseY, uint8_t mouseBtnState);
 	
     void SetKeyboard(bool kbdown, std::string kbkey);

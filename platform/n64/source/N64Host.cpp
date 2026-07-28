@@ -324,26 +324,58 @@ InputState_t Host::scanInput() {
     joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
     joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
 
-    uint8_t kHeld = 0;
-    if (held.d_left  || inputs.stick_x < -32) kHeld |= P8_KEY_LEFT;
-    if (held.d_right || inputs.stick_x > 32)  kHeld |= P8_KEY_RIGHT;
-    if (held.d_up    || inputs.stick_y > 32)  kHeld |= P8_KEY_UP;
-    if (held.d_down  || inputs.stick_y < -32) kHeld |= P8_KEY_DOWN;
+    // The stick only sets level (held) state, so btnp() -- which menus
+    // navigate with -- never fired for it. Track threshold crossings and
+    // synthesize press edges ourselves.
+    static uint8_t prevStickDirs = 0;
+    uint8_t stickDirs = 0;
+    if (inputs.stick_x < -32) stickDirs |= P8_KEY_LEFT;
+    if (inputs.stick_x > 32)  stickDirs |= P8_KEY_RIGHT;
+    if (inputs.stick_y > 32)  stickDirs |= P8_KEY_UP;
+    if (inputs.stick_y < -32) stickDirs |= P8_KEY_DOWN;
+
+    uint8_t kHeld = stickDirs;
+    if (held.d_left)  kHeld |= P8_KEY_LEFT;
+    if (held.d_right) kHeld |= P8_KEY_RIGHT;
+    if (held.d_up)    kHeld |= P8_KEY_UP;
+    if (held.d_down)  kHeld |= P8_KEY_DOWN;
     if (held.a)     kHeld |= P8_KEY_O;
-    if (held.b)     kHeld |= P8_KEY_X;
+    // Z doubles as the second action button: PICO-8 shooters put fire on
+    // X, and an N64 thumb expects fire on the trigger.
+    if (held.b || held.z) kHeld |= P8_KEY_X;
     if (held.start) kHeld |= P8_KEY_PAUSE;
 
-    uint8_t kDown = 0;
+    uint8_t kDown = stickDirs & (uint8_t)~prevStickDirs;
+    prevStickDirs = stickDirs;
     if (pressed.d_left)  kDown |= P8_KEY_LEFT;
     if (pressed.d_right) kDown |= P8_KEY_RIGHT;
     if (pressed.d_up)    kDown |= P8_KEY_UP;
     if (pressed.d_down)  kDown |= P8_KEY_DOWN;
     if (pressed.a)       kDown |= P8_KEY_O;
-    if (pressed.b)       kDown |= P8_KEY_X;
+    if (pressed.b || pressed.z) kDown |= P8_KEY_X;
     if (pressed.start)   kDown |= P8_KEY_PAUSE;
 
-    return InputState_t { kDown, kHeld, 0, 0, 0, false, "" };
+    // C buttons map to PICO-8's player-2 button set (the "extra keys"
+    // convention: S/F/E/D on keyboard). POOM binds strafe left/right and
+    // forward/back there, which lands them DOOM64-style on the C pad.
+    uint8_t kHeld2 = 0;
+    if (held.c_left)  kHeld2 |= P8_KEY_LEFT;
+    if (held.c_right) kHeld2 |= P8_KEY_RIGHT;
+    if (held.c_up)    kHeld2 |= P8_KEY_UP;
+    if (held.c_down)  kHeld2 |= P8_KEY_DOWN;
+
+    uint8_t kDown2 = 0;
+    if (pressed.c_left)  kDown2 |= P8_KEY_LEFT;
+    if (pressed.c_right) kDown2 |= P8_KEY_RIGHT;
+    if (pressed.c_up)    kDown2 |= P8_KEY_UP;
+    if (pressed.c_down)  kDown2 |= P8_KEY_DOWN;
+
+    InputState_t state { kDown, kHeld, 0, 0, 0, false, "" };
+    state.KDown2 = kDown2;
+    state.KHeld2 = kHeld2;
+    return state;
 }
+
 void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMode) {
     (void)drawMode; // TODO(task 10): honor pause-menu shrink/rotate draw modes.
 
