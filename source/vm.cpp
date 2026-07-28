@@ -1455,7 +1455,7 @@ void Vm::vm_run() {
 }
 
 void Vm::vm_extcmd(std::string cmd){
-    //screenshots, recording, and breadcrumb not supported
+    //screenshots and recording not supported
     if (cmd == "reset"){
         QueueCartChange(CurrentCartFilename());
     }
@@ -1464,6 +1464,13 @@ void Vm::vm_extcmd(std::string cmd){
     }
     else if (cmd == "shutdown") {
         QueueCartChange(DefaultCartName);
+    }
+    else if (cmd == "breadcrumb") {
+        // jump back to the cart that load()ed us -- snekburd's installer
+        // cart returns to the hub this way after filling upper memory
+        if (_prevCartKey.length() > 0) {
+            QueueCartChange(_prevCartKey);
+        }
     }
 }
 

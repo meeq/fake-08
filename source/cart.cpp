@@ -473,7 +473,17 @@ Cart::Cart(std::string filename, std::string cartDirectory){
         FullCartPath = filename;
     }
     else if (cartDirectory.length() > 0 && ! isAbsolutePath(filename)) {
-        FullCartPath = cartDirectory + "/" + filename;
+        // Names that come back around from CurrentCartFilename() (extcmd
+        // reset/breadcrumb, the pause-menu breadcrumb) are already
+        // directory-qualified; prepending again would double the prefix
+        // and turn every such reload into "cart file not found".
+        std::string prefix = cartDirectory + "/";
+        if (filename.compare(0, prefix.length(), prefix) == 0) {
+            FullCartPath = filename;
+        }
+        else {
+            FullCartPath = prefix + filename;
+        }
     }
     else {
         FullCartPath = filename;

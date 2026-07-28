@@ -1104,3 +1104,25 @@ TEST_CASE("count on a non-table returns nil") {
     delete vm;
     delete host;
 }
+
+// snekburd's installer cart fills general-use memory (0x8000+, which
+// PicoRam::Reset deliberately leaves alone across load()) and then jumps
+// back to the hub with extcmd("breadcrumb"), which used to be a noop.
+TEST_CASE("extcmd breadcrumb returns to the loading cart") {
+    Host* host = new Host();
+    Vm* vm = new Vm(host);
+
+    vm->LoadCart("breadcrumb_ret_a.p8");
+    vm->vm_run();
+    vm->Step(); // a pokes 0x8000 and loads b
+    vm->Step(); // b reads 0x8000, pokes 0x8001, extcmd("breadcrumb")
+    vm->Step(); // back on a, whose guard sees 0x8000 already set
+
+    CHECK_EQ(vm->CurrentCartFilename(), "carts/breadcrumb_ret_a.p8");
+    CHECK_EQ(vm->vm_peek(0x8001), 8); // b saw a's poke across the load
+    CHECK_EQ(vm->vm_peek(0x8000), 7); // and the round trip preserved it
+
+    vm->CloseCart();
+    delete vm;
+    delete host;
+}
