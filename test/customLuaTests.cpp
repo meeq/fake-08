@@ -1092,3 +1092,101 @@ TEST_CASE("rare opcodes keep their semantics") {
 
     lua_close(L);
 }
+
+// The registry's __PICO8_SANDBOX table backs a VM-level fallback that keeps
+// the PICO-8 API reachable from code whose _ENV was replaced (real PICO-8
+// 0.2.7 behaves this way for its classic API -- measured 2026-07-28 with an
+// oracle cart). The fallback must fire ONLY for reads through a variable
+// named _ENV: applied to every table read it poisons ordinary tables with
+// API values, which broke samurise's parens8 symbol tables (t["deli"]
+// returned the deli function instead of nil).
+TEST_CASE("sandbox fallback applies to _ENV reads only") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+    int setup = luaL_dostring(L,
+        "debug.getregistry().__PICO8_SANDBOX = {circfill='SB'}");
+    REQUIRE(setup == LUA_OK);
+
+    SUBCASE("plain table read of an API name stays nil") {
+        int result = luaL_dostring(L,
+            "local t = {}\n"
+            "return t.circfill == nil");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("upvalue table read of an API name stays nil") {
+        int result = luaL_dostring(L,
+            "local t = {}\n"
+            "local function f() return t.circfill end\n"
+            "return f() == nil");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("read through a local _ENV falls back") {
+        int result = luaL_dostring(L,
+            "local function f() local _ENV = {} return circfill end\n"
+            "return f()");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "SB");
+    }
+
+    SUBCASE("read through an upvalue _ENV falls back") {
+        int result = luaL_dostring(L,
+            "local function outer()\n"
+            "  local _ENV = {}\n"
+            "  local function f() return circfill end\n"
+            "  return f()\n"
+            "end\n"
+            "return outer()");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "SB");
+    }
+
+    SUBCASE("missing global falls back too") {
+        int result = luaL_dostring(L, "return circfill");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "SB");
+    }
+
+    SUBCASE("names absent from the sandbox stay nil") {
+        int result = luaL_dostring(L,
+            "local function f() local _ENV = {} return notanapi end\n"
+            "return f() == nil");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    lua_close(L);
+}
+
+TEST_CASE("inext accepts a missing index") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    SUBCASE("one-argument call starts at the front") {
+        // samurise's parens8 code calls (inext fields) with no index
+        int result = luaL_dostring(L,
+            "local i, v = inext({7, 8})\n"
+            "return i == 1 and v == 7");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("explicit index still advances") {
+        int result = luaL_dostring(L,
+            "local i, v = inext({7, 8}, 1)\n"
+            "return i == 2 and v == 8");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("empty table yields nil") {
+        int result = luaL_dostring(L, "return inext({}) == nil");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    lua_close(L);
+}
