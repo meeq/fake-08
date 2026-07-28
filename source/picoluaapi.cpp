@@ -1273,7 +1273,14 @@ int printh(lua_State *L) {
         const char * str = "";
         str = lua_tolstring(L, 1, nullptr);
         std::string utf8str = charset::pico8_to_utf8(str);
+        #if defined(__N64__)
+        // Only stderr reaches libdragon's ISViewer/debugf device (see
+        // Logger_Initialize); stdout goes nowhere, which made cart Lua
+        // errors -- the BIOS reports them via printh -- invisible.
+        fprintf(stderr, "%s\n", utf8str.c_str());
+        #else
         printf("%s\n", utf8str.c_str());
+        #endif
     }
     return 0;
 }
