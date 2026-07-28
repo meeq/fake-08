@@ -16,6 +16,13 @@ $(BUILD_DIR)/libs/z8lua/%.o: $(SOURCE_DIR)/libs/z8lua/%.c
 
 include $(N64_INST)/include/n64.mk
 
+# 32KB of cartridge SRAM, which is where saves land when no SD card is mounted
+# (platform/n64/source/N64Storage.cpp). This has to be assigned AFTER the
+# include: n64.mk gives N64_ROM_* plain `=` defaults, so setting it above would
+# be silently clobbered back to "no save chip" and every write would vanish.
+# The token spelling is exact -- ed64romconfig rejects anything else.
+N64_ROM_SAVETYPE = sram256k
+
 FAKE08_INCLUDES = -I../../source -I../../libs/z8lua -I../../libs/simpleini \
                   -I../../libs/miniz -I../../libs/lodepng
 
@@ -127,7 +134,7 @@ CORE_SRCS = source/Audio.cpp source/cart.cpp source/cartbundle.cpp \
             source/graphics.cpp source/hostCommonFunctions.cpp \
             source/Input.cpp source/logger.cpp source/main.cpp \
             source/mathhelpers.cpp source/nibblehelpers.cpp \
-            source/picoluaapi.cpp source/printHelper.cpp \
+            source/picoluaapi.cpp source/printHelper.cpp source/SaveStore.cpp \
             source/stringToDataHelpers.cpp source/synth.cpp source/vm.cpp
 
 # linit/lcorolib/ldblib/eris are needed here (unlike the throwaway luabench
@@ -144,6 +151,7 @@ SIMPLEINI_SRCS = libs/simpleini/ConvertUTF.c
 LODEPNG_SRCS = libs/lodepng/lodepng.cpp
 
 N64PLAT_SRCS = platform/n64/source/N64Host.cpp \
+               platform/n64/source/N64Storage.cpp \
                platform/n64/source/n64_getopt_shim.c \
                platform/n64/source/AudioRsp.cpp
 

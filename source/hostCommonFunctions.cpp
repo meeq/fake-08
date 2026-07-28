@@ -125,8 +125,8 @@ void Host::unpackCarts(){
 }
 
 void Host::loadSettingsIni(){
-    std::string settingsIniStr = get_file_contents(_logFilePrefix + "settings.ini");
-	
+    std::string settingsIniStr = readSettingsBlob();
+
 	//File does not exist, fill string with defaults
 	if(settingsIniStr.length() == 0 ){
 		#if LOAD_PACK_INS
@@ -184,30 +184,30 @@ void Host::saveSettingsIni(){
     std::string settingsIniStr = "";
     settingsIni.Save(settingsIniStr, false);
 
-    std::string iniPath = _logFilePrefix + "settings.ini";
-
-    // freopen(path, mode, stderr) would work like fopen everywhere else, but
-    // on N64 stderr is wired to libdragon's debugf()/ISViewer device (see
-    // logger.cpp's Logger_Initialize) -- reusing that stream to open a
-    // regular file would sever it and silently kill all future debugf()
-    // output. Use a plain fopen there instead.
-    #if defined(__N64__)
-    FILE * file = fopen(iniPath.c_str(), "w");
-    #else
-    FILE * file = freopen(iniPath.c_str(), "w", stderr);
-    #endif
-    if( file != NULL ) {
-		//Initialize data
-        fprintf(file, "%s", settingsIniStr.c_str());
-		
-        fflush(file);
-        
-        fclose(file);
-	}
+    writeSettingsBlob(settingsIniStr);
 }
 
 std::string Host::getCartDataFile(std::string cartDataKey) {
     return _logFilePrefix + "cdata/" + cartDataKey + ".p8d.txt";
+}
+
+// N64 saves may have no filesystem behind them at all, so it implements these
+// four itself in platform/n64/source/N64Storage.cpp.
+#if !defined(__N64__)
+
+std::string Host::readSettingsBlob() {
+    return get_file_contents(_logFilePrefix + "settings.ini");
+}
+
+void Host::writeSettingsBlob(std::string contents) {
+    FILE * file = freopen((_logFilePrefix + "settings.ini").c_str(), "w", stderr);
+    if( file != NULL ) {
+        fprintf(file, "%s", contents.c_str());
+
+        fflush(file);
+
+        fclose(file);
+	}
 }
 
 std::string Host::getCartDataFileContents(std::string cartDataKey) {
@@ -215,20 +215,18 @@ std::string Host::getCartDataFileContents(std::string cartDataKey) {
 }
 
 void Host::saveCartData(std::string cartDataKey, std::string contents) {
-    #if defined(__N64__)
-    FILE * file = fopen(getCartDataFile(cartDataKey).c_str(), "w");
-    #else
     FILE * file = freopen(getCartDataFile(cartDataKey).c_str(), "w", stderr);
-    #endif
     if( file != NULL ) {
 		//Initialize data
         fprintf(file, "%s", contents.c_str());
-		
+
         fflush(file);
-        
+
         fclose(file);
 	}
 }
+
+#endif
 
 size_t Host::getFileContents(std::string fileName, char* buffer) {
 	std::string absPath = _logFilePrefix + "cdata/" + fileName;

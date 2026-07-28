@@ -57,6 +57,8 @@ class Vm {
     //cartdata a cart wrote, kept for the life of the session so it survives
     //load() even where the host has nowhere to write it (see saveCurrentCartData)
     map<string, string> _cartdataCache;
+    bool _cartdataDirty = false;
+    int _cartdataIdleFrames = 0;
 
     string _cartBreadcrumb;
     string _cartParam;

@@ -692,6 +692,14 @@ bool Vm::Step(){
     }
     lua_pop(_luaState, 1);
 
+    // A console gets powered off mid-game rather than quit from a menu, so a
+    // save that only lands at a cart boundary would lose the run that earned
+    // it. Commit a couple of seconds after the writing stops instead, which
+    // collapses a burst of dsets into one write.
+    if (_cartdataDirty && ++_cartdataIdleFrames >= 120) {
+        saveCurrentCartData();
+    }
+
     // Process any queued cart change (from reset, load, etc.)
     if (_cartChangeQueued) {
         Logger_Write("Processing cart change, _pauseMenu = %s\n", _pauseMenu ? "true" : "false");
@@ -1149,6 +1157,9 @@ void Vm::vm_poke4(int addr, fix32 value){
 //back as button 0, so turning left also fired. Keep a session copy alongside the
 //host write so the handoff survives regardless of what the platform can store.
 void Vm::saveCurrentCartData() {
+    _cartdataDirty = false;
+    _cartdataIdleFrames = 0;
+
     if (_currentCartdataKey.length() == 0) {
         return;
     }
@@ -1226,6 +1237,8 @@ fix32 Vm::vm_dget(uint8_t n) {
 void Vm::vm_dset(uint8_t n, fix32 value){
     if (n < 64) {
         vm_poke4(0x5e00 + 4 * n, value);
+        _cartdataDirty = true;
+        _cartdataIdleFrames = 0;
     }
 }
 

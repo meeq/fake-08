@@ -234,6 +234,10 @@ Host::Host(int windowWidth, int windowHeight) {
         cartDirectory
     );
 
+    //after setPlatformParams, which would otherwise clear the prefix this sets
+    initStorage(cartDirectory);
+    loadSettingsIni();
+
     debugf("N64Host: booted, display %dx%d, cart directory %s\n",
         kN64Resolution.width, kN64Resolution.height, cartDirectory.c_str());
 }
@@ -281,6 +285,7 @@ void Host::oneTimeSetup(Audio* audio) {
 }
 
 void Host::oneTimeCleanup() {
+    saveSettingsIni();
     audio_close();
     rdpq_close();
     display_close();

@@ -92,6 +92,12 @@ class Host {
     void loadSettingsIni();
     void saveSettingsIni();
 
+    //the settings blob's storage, split out from the ini parsing above so a
+    //platform whose saves do not live in a filesystem can redirect just the
+    //bytes (N64: an SD card when one is mounted, else the cart's save chip)
+    std::string readSettingsBlob();
+    void writeSettingsBlob(std::string contents);
+
     std::string getCartDataFile(std::string cartDataKey);
 
     Color _paletteColors[144];
@@ -168,5 +174,11 @@ class Host {
     // DMA'd-in bytes if one is present, so main.cpp can hand them straight to
     // Vm::LoadCart(cartData, cartSize, ...) instead of the file-based paths.
     bool getDirectBootCart(const unsigned char** cartData, size_t* cartSize);
+
+    // Pick where saves go: an SD card if a flashcart has one mounted, else the
+    // cartridge's SRAM, else nowhere (the Vm keeps cartdata for the session
+    // either way). Sets _logFilePrefix when saves land in a filesystem.
+    // Defined in platform/n64/source/N64Storage.cpp.
+    void initStorage(std::string cartDirectory);
 #endif
 };
