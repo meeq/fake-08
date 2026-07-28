@@ -303,6 +303,14 @@ def run_one(
                     if m := LUAERR_RE.search(text):
                         line = text[:m.end()].rsplit("\n", 1)[-1]
                         status = f"lua-error: {line.strip()[:120]}"
+                    elif "Cart load error:" in text:
+                        detail = text.split("Cart load error:", 1)[1]
+                        status = ("cart-error: "
+                                  + detail.splitlines()[0].strip()[:120])
+                    elif "Loading cart __FAKE08-DEFAULT.p8" in text:
+                        # the launcher menu cart took over mid-run; its dumps
+                        # would otherwise be mistaken for the cart's
+                        status = "fell-back-to-menu"
                     elif len(DUMP_RE.findall(text)) >= target:
                         boot = BOOT_RE.search(text)
                         if not boot:
