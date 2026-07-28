@@ -10,6 +10,7 @@
 #include "lodepng.h"
 
 #include "cart.h"
+#include "cartbundle.h"
 #include "filehelpers.h"
 
 #include "stringToDataHelpers.h"
@@ -155,12 +156,12 @@ bool Cart::loadCartFromPng(std::vector<unsigned char> image) {
     //0x8000 is actual used data size
     size_t imageBytes = image.size();
 
-    uint8_t version = 0;
+    //extract the steganographic bytes into a linear rom image, then share
+    //the section/compression handling with the raw rom path (data.pod
+    //bundle entries arrive as the same 32KB image with no pixels around it)
+    std::vector<uint8_t> rom(imageBytes / 4);
 
-    for(size_t i = 0; i < imageBytes; i += 4) {
-        if (i + 3 >= imageBytes) {
-            break;
-        }
+    for(size_t i = 0; i + 3 < imageBytes; i += 4) {
         //get argb values
         uint8_t r = image[i];
         uint8_t g = image[i + 1];
@@ -173,39 +174,26 @@ bool Cart::loadCartFromPng(std::vector<unsigned char> image) {
 		g = g & 0x0003;
 		b = b & 0x0003;
 
-        uint8_t extractedByte = (a << 6) + (r << 4) + (g << 2) + b;
-
-        //TODO: write this all to one array, then memcpy to picoram?
-        //store extracted byte in correct place
-        size_t picoDataIdx = i / 4;
-        if (picoDataIdx < 0x2000) {
-            CartRom.SpriteSheetData[picoDataIdx] = extractedByte;
-        }
-        else if (picoDataIdx < 0x3000) {
-            CartRom.MapData[picoDataIdx - 0x2000] = extractedByte;
-        }
-        else if (picoDataIdx < 0x3100) {
-            CartRom.SpriteFlagsData[picoDataIdx - 0x3000] = extractedByte;
-        }
-        else if (picoDataIdx < 0x3200) {
-            size_t offset = picoDataIdx - 0x3100;
-            size_t songIdx = offset / sizeof(song);
-            size_t channelIdx = offset % sizeof(song);
-            CartRom.SongData[songIdx].data[channelIdx] = extractedByte;
-        }
-        else if (picoDataIdx < 0x4300) {
-            size_t offset = picoDataIdx - 0x3200;
-            size_t sfxIdx = offset / sizeof(sfx);
-            size_t byteIdx = offset % sizeof(sfx);
-            CartRom.SfxData[sfxIdx].data[byteIdx] = extractedByte;
-        }
-        else if (picoDataIdx < 0x8000) {
-            CartLuaData[picoDataIdx - 0x4300] = extractedByte;
-        }
-        else if (picoDataIdx == 0x8000) {
-            version = extractedByte;
-        }
+        rom[i / 4] = (a << 6) + (r << 4) + (g << 2) + b;
     }
+
+    return loadCartFromRom(rom.data(), rom.size());
+}
+
+bool Cart::loadCartFromRom(const uint8_t* rom, size_t size) {
+    if (size < 0x8000) {
+        LoadError = "rom image smaller than 32KB";
+        return false;
+    }
+
+    uint8_t version = size > 0x8000 ? rom[0x8000] : 0;
+
+    memcpy(CartRom.SpriteSheetData, rom, 0x2000);
+    memcpy(CartRom.MapData, rom + 0x2000, 0x1000);
+    memcpy(CartRom.SpriteFlagsData, rom + 0x3000, 0x100);
+    memcpy(CartRom.SongData, rom + 0x3100, 0x100);
+    memcpy(CartRom.SfxData, rom + 0x3200, 0x1100);
+    memcpy(CartLuaData, rom + 0x4300, 0x8000 - 0x4300);
 
     uint8_t compression = 0;
 
@@ -395,43 +383,59 @@ bool Cart::loadCartFromString(std::string cartStr) {
     return true;
 }
 
-Cart::Cart (const unsigned char* cartData, size_t size){
+bool Cart::loadCartFromMemory(const unsigned char* cartData, size_t size){
     if (size < 5) {
         LoadError = "Invalid cart. Less than 5 bytes";
-        return;
+        return false;
     }
 
-    //TODO: check if it is a text cart, decode string, then parse
-    if ((char)cartData[0] == '\x89' && 
-        (char)cartData[1] == 'P' && 
-        (char)cartData[2] == 'N' && 
+    if ((char)cartData[0] == '\x89' &&
+        (char)cartData[1] == 'P' &&
+        (char)cartData[2] == 'N' &&
         (char)cartData[3] == 'G') {
         bool success = loadCartFromPng(cartData, size);
 
         if (!success){
-            return;
+            return false;
         }
         LoadError = "";
         Logger_Write("got valid png cart\n");
     }
     else if((char)cartData[0] == 'p' &&
-         (char)cartData[1] == 'i' && 
-         (char)cartData[2] == 'c' && 
+         (char)cartData[1] == 'i' &&
+         (char)cartData[2] == 'c' &&
          (char)cartData[3] == 'o') {
         std::string strContents(reinterpret_cast<const char*>(cartData), size);
 
         bool success = loadCartFromString(strContents);
 
         if (!success){
-            return;
+            return false;
         }
         LoadError = "";
         Logger_Write("got valid p8 cart\n");
     }
+    else if (size == 0x8000 || size == 0x8020) {
+        //a bare 32KB rom image, as stored in a data.pod bundle entry
+        bool success = loadCartFromRom(cartData, size);
+
+        if (!success){
+            return false;
+        }
+        LoadError = "";
+        Logger_Write("got valid rom-image cart\n");
+    }
     else {
         LoadError = "unknown cart file format";
+        return false;
     }
 
+    return true;
+}
+
+Cart::Cart (const unsigned char* cartData, size_t size){
+    initCartRom();
+    loadCartFromMemory(cartData, size);
 }
 
 //tac08 based cart parsing and stripping of emoji
@@ -446,6 +450,18 @@ Cart::Cart(std::string filename, std::string cartDirectory){
 
     if (fileExtension == "") {
         filename = filename + ".p8";
+    }
+
+    // Carts from a loaded multi-cart bundle (a PICO-8 export's data.pod)
+    // resolve from memory before any filesystem path is tried, so
+    // load()/reload() chains work on hosts with no cart directory.
+    const std::vector<uint8_t>* bundled = CartBundle::find(filename);
+    if (bundled != nullptr) {
+        FullCartPath = filename;
+        initCartRom();
+        Logger_Write("loading %s from the cart bundle\n", filename.c_str());
+        loadCartFromMemory(bundled->data(), bundled->size());
+        return;
     }
 
     // Check for built-in carts before prepending cart directory

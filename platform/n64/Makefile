@@ -121,7 +121,8 @@ N64_CFLAGS += -DFAKE08_AUDIO_STRESS
 N64_CXXFLAGS += -DFAKE08_AUDIO_STRESS
 endif
 
-CORE_SRCS = source/Audio.cpp source/cart.cpp source/emojiconversion.cpp \
+CORE_SRCS = source/Audio.cpp source/cart.cpp source/cartbundle.cpp \
+            source/emojiconversion.cpp \
             source/filehelpers.cpp source/filter.cpp source/fontdata.cpp \
             source/graphics.cpp source/hostCommonFunctions.cpp \
             source/Input.cpp source/logger.cpp source/main.cpp \
@@ -224,9 +225,16 @@ $(BUILD_DIR)/fake08-directboot.z64:
 	@mkdir -p $(dir $@)
 	@dd if=/dev/zero of=$@ bs=1024 count=$$(($(N64_DIRECTBOOT_OFFSET) / 1024)) 2>/dev/null
 	@dd if=fake08-kiosk.z64 of=$@ conv=notrunc 2>/dev/null
-	@cartsz=$$(wc -c < "$(CART)" | tr -d ' '); \
-	  printf '46384e36%08x' $$cartsz | xxd -r -p > $(BUILD_DIR)/directboot-header.bin; \
-	  cat $(BUILD_DIR)/directboot-header.bin "$(CART)" > $(BUILD_DIR)/directboot-payload.bin; \
+# A PICO-8 multi-cart export's data.pod is self-describing (CPODD magic,
+# sized CFIL entries), so it is appended verbatim with no F8N6 header.
+	@case "$(CART)" in \
+	  *.pod) \
+	    cp "$(CART)" $(BUILD_DIR)/directboot-payload.bin;; \
+	  *) \
+	    cartsz=$$(wc -c < "$(CART)" | tr -d ' '); \
+	    printf '46384e36%08x' $$cartsz | xxd -r -p > $(BUILD_DIR)/directboot-header.bin; \
+	    cat $(BUILD_DIR)/directboot-header.bin "$(CART)" > $(BUILD_DIR)/directboot-payload.bin;; \
+	  esac; \
 	  dd if=$(BUILD_DIR)/directboot-payload.bin of=$@ bs=$(N64_DIRECTBOOT_OFFSET) seek=1 conv=notrunc 2>/dev/null
 	@echo "    [directboot] $@ = fake08-kiosk.z64 + '$(CART)' at +0x200000"
 

@@ -4,6 +4,7 @@
 
 #include "../../../source/host.h"
 #include "../../../source/hostVmShared.h"
+#include "../../../source/cartbundle.h"
 #include "../../../source/filehelpers.h"
 
 #include "AudioRsp.h"
@@ -65,7 +66,7 @@ static const uint32_t kDirectBootMagic = 0x46384e36u; // "F8N6"
 static const uint32_t kDirectBootHeaderSize = 8;
 static const size_t kDirectBootMaxSize = 8 * 1024 * 1024;
 
-static unsigned char* s_directBootCartData = nullptr;
+static const unsigned char* s_directBootCartData = nullptr;
 static size_t s_directBootCartSize = 0;
 
 static bool dirHasCarts(const char* path) {
@@ -88,6 +89,74 @@ static void directBootDmaRead(void* dst, uint32_t offset, size_t len) {
     dma_read(dst, kCartPiBase + kDirectBootOffset + offset, len);
 }
 
+// A PICO-8 multi-cart export's data.pod, appended verbatim at the direct-boot
+// offset. The pod has no total-length field, so walk its CFIL entries (76-byte
+// header: magic, u32 zero, u32 content size, name[64]) to size it, then DMA
+// the whole thing and hand it to CartBundle. Entry offsets are unaligned and
+// directBootDmaRead requires 16-byte-aligned windows, so each header read
+// pulls an aligned 96-byte window around it.
+static void probeDirectBootPod() {
+    const size_t kPodHeaderSize = 0x4c;
+    const size_t kEntryHeaderSize = 76;
+    alignas(16) uint8_t win[96];
+
+    directBootDmaRead(win, 0x20, 32);
+    uint32_t count = (uint32_t)win[0xc] | ((uint32_t)win[0xd] << 8) |
+                     ((uint32_t)win[0xe] << 16) | ((uint32_t)win[0xf] << 24);
+    if (count == 0 || count > 64) {
+        debugf("N64Host: pod header found but entry count %lu looks bogus\n",
+            (unsigned long)count);
+        return;
+    }
+
+    size_t offset = kPodHeaderSize;
+    for (uint32_t entry = 0; entry < count; entry++) {
+        size_t base = offset & ~(size_t)15;
+        size_t delta = offset - base;
+        directBootDmaRead(win, base, sizeof(win));
+        if (memcmp(win + delta, "CFIL", 4) != 0) {
+            debugf("N64Host: pod entry %lu missing CFIL magic, ignoring pod\n",
+                (unsigned long)entry);
+            return;
+        }
+        uint32_t contentSize =
+            (uint32_t)win[delta + 8] | ((uint32_t)win[delta + 9] << 8) |
+            ((uint32_t)win[delta + 10] << 16) |
+            ((uint32_t)win[delta + 11] << 24);
+        offset += kEntryHeaderSize + contentSize;
+        if (offset > kDirectBootMaxSize) {
+            debugf("N64Host: pod runs past %u bytes, ignoring\n",
+                (unsigned)kDirectBootMaxSize);
+            return;
+        }
+    }
+
+    size_t total = offset;
+    size_t alignedSize = (total + 15) & ~(size_t)15;
+    uint8_t* buffer = (uint8_t*)aligned_alloc(16, alignedSize);
+    if (buffer == nullptr) {
+        debugf("N64Host: pod is %u bytes, aligned_alloc failed\n",
+            (unsigned)total);
+        return;
+    }
+    directBootDmaRead(buffer, 0, alignedSize);
+
+    std::string err;
+    bool loaded = CartBundle::loadPod(buffer, total, &err);
+    free(buffer);
+    if (!loaded) {
+        debugf("N64Host: direct-boot pod rejected: %s\n", err.c_str());
+        return;
+    }
+
+    const std::vector<uint8_t>* boot = CartBundle::find(CartBundle::bootCart());
+    s_directBootCartData = boot->data();
+    s_directBootCartSize = boot->size();
+    debugf("N64Host: direct-boot pod found, %u bytes, %u carts, booting %s\n",
+        (unsigned)total, (unsigned)CartBundle::cartCount(),
+        CartBundle::bootCart().c_str());
+}
+
 static void probeDirectBootCart() {
     // data_cache_hit_invalidate() (called by directBootDmaRead) asserts both
     // the buffer address and length are 16-byte aligned/sized, so the probe
@@ -99,6 +168,9 @@ static void probeDirectBootCart() {
     uint32_t magic = ((uint32_t)probe[0] << 24) | ((uint32_t)probe[1] << 16) |
                       ((uint32_t)probe[2] << 8) | (uint32_t)probe[3];
     if (magic != kDirectBootMagic) {
+        if (memcmp(probe, "CPODD", 5) == 0) {
+            probeDirectBootPod();
+        }
         return;
     }
 
