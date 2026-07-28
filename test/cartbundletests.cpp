@@ -118,6 +118,27 @@ TEST_CASE("pod parsing rejects garbage and skips non-cart entries") {
         CartBundle::clear();
     }
 
+    SUBCASE("#include resolves against bundled .lua entries") {
+        std::string lua = "included_flag = 99\nfunction _update() end";
+        auto pod = buildPod({
+            {"inc.lua", std::vector<uint8_t>(lua.begin(), lua.end())},
+            {"a.p8", textCart("#include inc.lua")},
+        });
+        REQUIRE(CartBundle::loadPod(pod.data(), pod.size(), &err));
+        CHECK_EQ(CartBundle::bootCart(), "a.p8");
+
+        Host* host = new Host();
+        Vm* vm = new Vm(host);
+        vm->LoadCart(CartBundle::bootCart());
+        vm->vm_run();
+        vm->Step();
+        CHECK(vm->ExecuteLuaGlobal("assert(__cart_sandbox.included_flag == 99)"));
+        vm->CloseCart();
+        delete vm;
+        delete host;
+        CartBundle::clear();
+    }
+
     SUBCASE(".p8.png entry names resolve under their .p8 name") {
         // exporting a splore download keeps its .p8.png filename, but the
         // pod content is the same bare rom image (measured, PICO-8 0.2.7)
@@ -134,5 +155,38 @@ TEST_CASE("pod parsing rejects garbage and skips non-cart entries") {
     SUBCASE("no carts at all") {
         auto pod = buildPod({{"", {1, 2, 3, 4}}});
         CHECK_FALSE(CartBundle::loadPod(pod.data(), pod.size(), &err));
+    }
+}
+
+// mkpod.py appends a trailing "checksum.f08" entry (fnv-1a of every byte
+// before it) so transport corruption halts at load instead of surfacing
+// as a Lua syntax error deep inside a cart. Real exports lack the entry.
+TEST_CASE("pod checksum entry is verified when present") {
+    std::string err;
+    std::string lua = "function _update() end";
+
+    // build with a placeholder, then patch in the fnv-1a of everything
+    // before the checksum entry's header, the way mkpod.py lays it out
+    auto pod = buildPod(
+        {{"a.p8", textCart(lua)}, {"checksum.f08", {0, 0, 0, 0}}});
+    size_t sumHeader = pod.size() - 76 - 4;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < sumHeader; i++) h = (h ^ pod[i]) * 16777619u;
+    pod[pod.size() - 4] = (uint8_t)h;
+    pod[pod.size() - 3] = (uint8_t)(h >> 8);
+    pod[pod.size() - 2] = (uint8_t)(h >> 16);
+    pod[pod.size() - 1] = (uint8_t)(h >> 24);
+
+    SUBCASE("intact pod verifies") {
+        CHECK(CartBundle::loadPod(pod.data(), pod.size(), &err));
+        CHECK_EQ(CartBundle::bootCart(), "a.p8");
+        CartBundle::clear();
+    }
+
+    SUBCASE("one flipped byte is rejected") {
+        pod[0x4c + 76 + 20] ^= 0x40;
+        CHECK_FALSE(CartBundle::loadPod(pod.data(), pod.size(), &err));
+        CHECK(err.find("checksum mismatch") != std::string::npos);
+        CHECK_EQ(CartBundle::cartCount(), 0);
     }
 }

@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <cstring>
 #include <map>
 
@@ -66,12 +67,39 @@ bool loadPod(const uint8_t* data, size_t size, std::string* err) {
         }
 
         std::string canonical = canonicalName(name);
-        bool isCart = canonical.length() > 3 &&
-            canonical.compare(canonical.length() - 3, 3, ".p8") == 0;
-        if (isCart) {
+        if (canonical == "checksum.f08") {
+            // trailing integrity entry written by mkpod.py (real PICO-8
+            // exports don't carry one): fnv-1a of every byte before it
+            if (contentSize != 4) {
+                clear();
+                return fail(err, "checksum entry is malformed");
+            }
+            uint32_t stored =
+                (uint32_t)data[contentOffset] |
+                ((uint32_t)data[contentOffset + 1] << 8) |
+                ((uint32_t)data[contentOffset + 2] << 16) |
+                ((uint32_t)data[contentOffset + 3] << 24);
+            uint32_t h = 2166136261u;
+            for (size_t i = 0; i < offset; i++) {
+                h = (h ^ data[i]) * 16777619u;
+            }
+            if (h != stored) {
+                clear();
+                char buf[96];
+                snprintf(buf, sizeof(buf),
+                    "pod checksum mismatch: stored %08lx, computed %08lx",
+                    (unsigned long)stored, (unsigned long)h);
+                return fail(err, buf);
+            }
+        }
+        else if (!canonical.empty()) {
+            // every named entry registers (carts AND their #include .lua
+            // files); only .p8 entries are boot candidates
             _carts[canonical] = std::vector<uint8_t>(
                 data + contentOffset, data + contentOffset + contentSize);
-            if (_bootCart.empty()) {
+            bool isCart = canonical.length() > 3 &&
+                canonical.compare(canonical.length() - 3, 3, ".p8") == 0;
+            if (isCart && _bootCart.empty()) {
                 _bootCart = canonical;
             }
         }
@@ -79,7 +107,8 @@ bool loadPod(const uint8_t* data, size_t size, std::string* err) {
         offset = contentOffset + contentSize;
     }
 
-    if (_carts.empty()) {
+    if (_bootCart.empty()) {
+        clear();
         return fail(err, "pod contains no named .p8 carts");
     }
 

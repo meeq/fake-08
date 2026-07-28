@@ -335,7 +335,18 @@ bool Cart::loadCartFromString(std::string cartStr) {
                 auto dir = getDirectory(FullCartPath);
                 auto fullPath = dir + "/" + sm[1].str();
 
-                auto includeContents = get_file_contents(fullPath);
+                std::string includeContents;
+                // bundled multi-cart games carry their #include files as
+                // named pod entries alongside the carts
+                const std::vector<uint8_t>* bundled =
+                    CartBundle::find(sm[1].str());
+                if (bundled != nullptr) {
+                    includeContents = std::string(
+                        (const char*)bundled->data(), bundled->size());
+                }
+                else {
+                    includeContents = get_file_contents(fullPath);
+                }
                 if (includeContents.length() > 0){
                     includeContents = charset::utf8_to_pico8(includeContents);
                     LuaString += includeContents + "\n";
