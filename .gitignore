@@ -13,13 +13,14 @@
 
 *.exe
 
-*.z64
-
 *.o 
 
 bin/
 .vscode/
 build/
+
+carts/*.p8
+!carts/ld45.p8
 
 test/testrunner.a
 test/*.o

@@ -163,6 +163,7 @@ OBJS = $(addprefix $(BUILD_DIR)/,$(CPP_SRCS:.cpp=.o)) \
 all: fake08.z64
 
 fake08.z64: N64_ROM_TITLE = "FAKE-08"
+fake08.z64: $(BUILD_DIR)/fake08.dfs
 
 $(BUILD_DIR)/fake08.elf: $(OBJS)
 
@@ -174,9 +175,12 @@ $(BUILD_DIR)/fake08.elf: $(OBJS)
 # more .p8/.p8.png files in there for a "menu" build. Declaring the cart as
 # a prerequisite (mirroring the wonderswan sister port's Makefile) is what
 # makes `make` rebuild the .dfs when cart contents change.
-$(BUILD_DIR)/fake08.dfs: filesystem/carts/ld45.p8
+$(BUILD_DIR)/fake08.dfs: filesystem
 
-fake08.z64: $(BUILD_DIR)/fake08.dfs
+filesystem:
+	@mkdir -p filesystem
+	@rsync -a ../../carts filesystem/
+.PHONY: filesystem
 
 # Kiosk/flashcart-loader direct-boot: append a single cart to the ROM at PI
 # offset 0x200000 (2MB), preceded by an 8-byte big-endian [magic="F8N6"]
