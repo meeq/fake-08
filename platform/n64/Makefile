@@ -236,6 +236,16 @@ $(BUILD_DIR)/fake08-directboot.z64:
 	    cat $(BUILD_DIR)/directboot-header.bin "$(CART)" > $(BUILD_DIR)/directboot-payload.bin;; \
 	  esac; \
 	  dd if=$(BUILD_DIR)/directboot-payload.bin of=$@ bs=$(N64_DIRECTBOOT_OFFSET) seek=1 conv=notrunc 2>/dev/null
+# Pad the ROM to a power of two. ares serves corrupted bytes for PI reads
+# near the tail of an oddly-sized ROM image: POOM's 3.1MB ROM came back
+# with a byte-perfect first megabyte and a silently mangled tail (measured
+# 2026-07-28 by fingerprinting the same pod on host and device -- padding
+# to 4MB made the images identical). This is also the likely mechanism
+# behind the older "stray byte corrupts carts that end inside __lua__"
+# direct-boot bug.
+	@sz=$$(wc -c < $@ | tr -d ' '); pad=4194304; \
+	  while [ $$pad -lt $$sz ]; do pad=$$((pad * 2)); done; \
+	  dd if=/dev/zero of=$@ bs=1 count=0 seek=$$pad 2>/dev/null
 	@echo "    [directboot] $@ = fake08-kiosk.z64 + '$(CART)' at +0x200000"
 
 directboot: $(BUILD_DIR)/fake08-directboot.z64

@@ -103,32 +103,28 @@ static void probeDirectBootPod() {
     directBootDmaRead(win, 0x20, 32);
     uint32_t count = (uint32_t)win[0xc] | ((uint32_t)win[0xd] << 8) |
                      ((uint32_t)win[0xe] << 16) | ((uint32_t)win[0xf] << 24);
-    if (count == 0 || count > 64) {
-        debugf("N64Host: pod header found but entry count %lu looks bogus\n",
-            (unsigned long)count);
-        return;
-    }
+    // The CPODD magic already matched, so from here every anomaly is real
+    // corruption (bad build, bad SD copy, PI trouble) -- halt at the point
+    // of deviance instead of limping into a Lua error three layers later.
+    assertf(count > 0 && count <= 64,
+        "direct-boot pod entry count %lu is not in 1..64", (unsigned long)count);
 
     size_t offset = kPodHeaderSize;
     for (uint32_t entry = 0; entry < count; entry++) {
         size_t base = offset & ~(size_t)15;
         size_t delta = offset - base;
         directBootDmaRead(win, base, sizeof(win));
-        if (memcmp(win + delta, "CFIL", 4) != 0) {
-            debugf("N64Host: pod entry %lu missing CFIL magic, ignoring pod\n",
-                (unsigned long)entry);
-            return;
-        }
+        assertf(memcmp(win + delta, "CFIL", 4) == 0,
+            "direct-boot pod entry %lu at +0x%x is missing its CFIL magic",
+            (unsigned long)entry, (unsigned)offset);
         uint32_t contentSize =
             (uint32_t)win[delta + 8] | ((uint32_t)win[delta + 9] << 8) |
             ((uint32_t)win[delta + 10] << 16) |
             ((uint32_t)win[delta + 11] << 24);
         offset += kEntryHeaderSize + contentSize;
-        if (offset > kDirectBootMaxSize) {
-            debugf("N64Host: pod runs past %u bytes, ignoring\n",
-                (unsigned)kDirectBootMaxSize);
-            return;
-        }
+        assertf(offset <= kDirectBootMaxSize,
+            "direct-boot pod entry %lu runs past the %u-byte payload cap",
+            (unsigned long)entry, (unsigned)kDirectBootMaxSize);
     }
 
     size_t total = offset;
@@ -144,10 +140,7 @@ static void probeDirectBootPod() {
     std::string err;
     bool loaded = CartBundle::loadPod(buffer, total, &err);
     free(buffer);
-    if (!loaded) {
-        debugf("N64Host: direct-boot pod rejected: %s\n", err.c_str());
-        return;
-    }
+    assertf(loaded, "direct-boot pod rejected: %s", err.c_str());
 
     const std::vector<uint8_t>* boot = CartBundle::find(CartBundle::bootCart());
     s_directBootCartData = boot->data();
@@ -351,7 +344,6 @@ InputState_t Host::scanInput() {
 
     return InputState_t { kDown, kHeld, 0, 0, 0, false, "" };
 }
-
 void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMode) {
     (void)drawMode; // TODO(task 10): honor pause-menu shrink/rotate draw modes.
 
