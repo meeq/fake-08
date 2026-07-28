@@ -1081,3 +1081,26 @@ TEST_CASE("load() with a breadcrumb wires up the pause-menu entry") {
     delete vm;
     delete host;
 }
+
+// Measured against real PICO-8 0.2.7 (2026-07-28): count on a non-table
+// returns nil, it does not raise. samurise's parens8 code depends on this.
+TEST_CASE("count on a non-table returns nil") {
+    Host* host = new Host();
+    Vm* vm = new Vm(host);
+
+    vm->LoadCart("cartparsetest.p8");
+    vm->vm_run();
+    vm->Step();
+
+    bool ok = vm->ExecuteLua(
+        "function counttest()\n"
+        " return count(5) == nil and count('abc') == nil\n"
+        "  and count(nil) == nil and count({1,2}) == 2\n"
+        "end\n",
+        "counttest");
+    CHECK(ok);
+
+    vm->CloseCart();
+    delete vm;
+    delete host;
+}

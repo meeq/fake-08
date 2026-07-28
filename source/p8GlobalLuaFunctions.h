@@ -49,10 +49,11 @@ end
 -- count() takes an optional value as its second argument, if this is present
 -- then count() will return the number of times the value is found in the table.
 --
--- We also try to mimic the PICO-8 error messages:
---  count(nil) → attempt to get length of local 'c' (a nil value)
---  count("x") → attempt to index local 'c' (a string value)
+-- Measured against real PICO-8 0.2.7 (2026-07-28): count on a non-table
+-- (nil, number, string) returns nil rather than raising -- samurise's
+-- parens8 code calls (count elem) on numbers and relies on that.
 function count(c,v)
+    if (type(c) != "table") return nil
     local cnt,max = 0,#c
     if v == nil then
         for i=1,max do if (c[i] != nil) cnt+=1 end
