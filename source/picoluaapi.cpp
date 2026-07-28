@@ -488,7 +488,7 @@ int sspr(lua_State *L) {
     return 0;
 }
 
-int fget(lua_State *L) {
+LUAI_HOTSEC int fget(lua_State *L) {
     fix32 n = lua_tonumber(L,1);
 
     if (lua_gettop(L) == 1) {
@@ -580,7 +580,7 @@ int clip(lua_State *L) {
     return 4;
 }
 
-int mget(lua_State *L) {
+LUAI_HOTSEC int mget(lua_State *L) {
     int celx = lua_tonumber(L,1);
     int cely = lua_tonumber(L,2);
 
@@ -808,7 +808,7 @@ int btnp(lua_State *L){
 }
 
 //System
-int time(lua_State *L) {
+LUAI_HOTSEC int time(lua_State *L) {
     int frameCount = _vmForLuaApi->GetFrameCount();
     int targetFps = _vmForLuaApi->GetTargetFps();
 
@@ -1278,7 +1278,7 @@ int printh(lua_State *L) {
     return 0;
 }
 
-int rnd(lua_State *L) {
+LUAI_HOTSEC int rnd(lua_State *L) {
     if (lua_gettop(L) == 0) {
         fix32 val = _vmForLuaApi->api_rnd();
 
