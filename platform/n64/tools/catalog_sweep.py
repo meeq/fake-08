@@ -61,7 +61,7 @@ ROW_RE = re.compile(
     r"^\s*- (Frame|Step \(lua\)|Draw|Audio)\s+\d+\s+(\d+)\s*"
     r"\(\s*[\d.]+%\)\s+(\d+)"
 )
-BOOT_RE = re.compile(r"directboot cart found, (\d+) bytes")
+BOOT_RE = re.compile(r"direct-?boot (?:cart|pod) found, (\d+) bytes")
 LUAERR_RE = re.compile(
     r"syntax error|attempt to |stack overflow|out of memory|"
     r"unexpected symbol|'[^']+' expected"
@@ -72,10 +72,13 @@ ROW_KEYS = {
 
 
 def catalog_carts(catalog: Path) -> list[Path]:
+    # .pod files are PICO-8 multi-cart export bundles (data.pod), appended
+    # to the ROM verbatim and booted through the CartBundle path
     return sorted(
         p for p in catalog.iterdir()
         if p.is_file() and (
-            p.suffix.lower() == ".p8" or p.name.lower().endswith(".p8.png")
+            p.suffix.lower() in (".p8", ".pod")
+            or p.name.lower().endswith(".p8.png")
         )
     )
 
@@ -243,6 +246,7 @@ def run_one(
     dumps: int, warmup: int, timeout: int, hide_ares: bool,
 ) -> dict:
     title = cart.name.removesuffix(".png").removesuffix(".p8")
+    title = title.removesuffix(".pod")
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", title).strip("_")[:96]
     log = out_dir / f"{pad:04d}_{slug}.log"
     run_dir = Path(tempfile.mkdtemp(prefix="f8-sweep-"))
