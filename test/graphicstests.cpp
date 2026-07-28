@@ -2980,3 +2980,288 @@ TEST_CASE("graphics class behaves as expected") {
     //general teardown
     delete graphics;
 }
+// A naive per-pixel sprite blit with the same camera/clip/palette/bitmask
+// semantics as Graphics::copySpriteToScreen. The production blitter writes
+// two pixels per byte through several specialized inner loops; this is the
+// oracle that pins down what all of them must produce.
+static void referenceSpriteBlit(
+    PicoRam &ram, uint8_t *screen,
+    int scr_x, int scr_y, int spr_x, int spr_y, int spr_w, int spr_h,
+    bool flip_x, bool flip_y)
+{
+    auto &ds = ram.drawState;
+    const uint8_t *sheet = ram.spriteSheetData;
+    const uint8_t writeMask = ram.hwState.colorBitmask & 15;
+    const uint8_t readMask = ram.hwState.colorBitmask >> 4;
+    int scr_w = spr_w, scr_h = spr_h;
+    scr_x -= ds.camera_x;
+    scr_y -= ds.camera_y;
+    if (scr_x < ds.clip_xb) {
+        int nclip = ds.clip_xb - scr_x;
+        scr_x = ds.clip_xb;
+        scr_w -= nclip;
+        if (!flip_x) spr_x += nclip; else spr_w -= nclip;
+    }
+    if (scr_x + scr_w > ds.clip_xe) scr_w = ds.clip_xe - scr_x;
+    if (scr_y < ds.clip_yb) {
+        int nclip = ds.clip_yb - scr_y;
+        scr_y = ds.clip_yb;
+        scr_h -= nclip;
+        if (!flip_y) spr_y += nclip; else spr_h -= nclip;
+    }
+    if (scr_y + scr_h > ds.clip_ye) scr_h = ds.clip_ye - scr_y;
+
+    for (int y = 0; y < scr_h; y++) {
+        for (int x = 0; x < scr_w; x++) {
+            const int sx = spr_x + (flip_x ? spr_w - 1 - x : x);
+            const int sy = spr_y + (flip_y ? spr_h - 1 - y : y);
+            if (sx < 0 || sx > 127 || sy < 0 || sy > 127) continue;
+            uint8_t c = (sheet[(sy << 6) | (sx >> 1)] >> ((sx & 1) * 4)) & 0x0f;
+            if (ds.drawPaletteMap[c] >> 4) continue;
+            c = ds.drawPaletteMap[c] & 0x0f;
+            const int fx = scr_x + x, fy = scr_y + y;
+            uint8_t *p = &screen[(fy << 6) | (fx >> 1)];
+            const uint8_t src = (fx & 1) ? (uint8_t)(*p >> 4) : (uint8_t)(*p & 0x0f);
+            const uint8_t r = (src & ~writeMask) | (c & writeMask & readMask);
+            *p = (fx & 1) ? (uint8_t)((*p & 0x0f) | (r << 4)) : (uint8_t)((*p & 0xf0) | (r & 0x0f));
+        }
+    }
+}
+
+TEST_CASE("sprite blitter matches a pixel-by-pixel reference") {
+    std::string fontdata = get_font_data();
+    PicoRam picoRam;
+    picoRam.Reset();
+    Graphics* graphics = new Graphics(fontdata, &picoRam);
+    graphics->cls();
+
+    uint32_t rng = 0x08FA4E01u;
+    auto next = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 16; };
+
+    uint8_t refScreen[128 * 64];
+
+    for (int trial = 0; trial < 400; trial++) {
+        for (int i = 0; i < 128 * 64; i++) {
+            picoRam.spriteSheetData[i] = (uint8_t)next();
+        }
+        for (int i = 0; i < 128 * 64; i++) {
+            picoRam.screenBuffer[i] = (uint8_t)next();
+        }
+
+        auto &ds = picoRam.drawState;
+        for (int c = 0; c < 16; c++) {
+            const uint8_t mappedColor = next() & 0x0f;
+            const uint8_t transparent = (next() % 4 == 0) ? 0x10 : 0x00;
+            ds.drawPaletteMap[c] = mappedColor | transparent;
+        }
+        picoRam.hwState.colorBitmask = (trial % 2 == 0) ? 0xff : (uint8_t)next();
+        ds.camera_x = (int16_t)((int)(next() % 41) - 20);
+        ds.camera_y = (int16_t)((int)(next() % 41) - 20);
+        if (trial % 3 == 0) {
+            ds.clip_xb = 0; ds.clip_yb = 0; ds.clip_xe = 128; ds.clip_ye = 128;
+        } else {
+            ds.clip_xb = next() % 64; ds.clip_xe = ds.clip_xb + 1 + next() % 64;
+            ds.clip_yb = next() % 64; ds.clip_ye = ds.clip_yb + 1 + next() % 64;
+        }
+
+        memcpy(refScreen, picoRam.screenBuffer, sizeof(refScreen));
+
+        const int scr_x = (int)(next() % 181) - 26;
+        const int scr_y = (int)(next() % 181) - 26;
+        bool flip_x = next() % 2 == 0;
+        const bool flip_y = next() % 2 == 0;
+
+        int spr_x, spr_y, spr_w, spr_h;
+        if (trial % 2 == 0) {
+            // spr(): 8-aligned source, fractional sizes, both flips
+            const int n = next() % 256;
+            static const double sizes[] = {0.5, 0.875, 1.0, 1.0, 2.0, 3.0};
+            const double w = sizes[next() % 6], h = sizes[next() % 6];
+            spr_x = (n % 16) * 8;
+            spr_y = (n / 16) * 8;
+            spr_w = (int)(w * 8);
+            spr_h = (int)(h * 8);
+            graphics->spr(n, scr_x, scr_y, w, h, flip_x, flip_y);
+        } else {
+            // sspr() with equal source/dest size and no x flip reaches the
+            // same blitter with arbitrary (odd, out-of-sheet) source coords
+            flip_x = false;
+            spr_x = (int)(next() % 140) - 6;
+            spr_y = (int)(next() % 140) - 6;
+            spr_w = 1 + next() % 33;
+            spr_h = 1 + next() % 33;
+            graphics->sspr(spr_x, spr_y, spr_w, spr_h, scr_x, scr_y, spr_w, spr_h, false, flip_y);
+        }
+
+        referenceSpriteBlit(picoRam, refScreen, scr_x, scr_y, spr_x, spr_y, spr_w, spr_h, flip_x, flip_y);
+
+        const bool matchesReference =
+            memcmp(refScreen, picoRam.screenBuffer, sizeof(refScreen)) == 0;
+        if (!matchesReference) {
+            MESSAGE("trial " << trial << " scr(" << scr_x << "," << scr_y
+                << ") spr(" << spr_x << "," << spr_y << " " << spr_w << "x" << spr_h
+                << ") flip(" << flip_x << "," << flip_y
+                << ") bitmask " << (int)picoRam.hwState.colorBitmask);
+        }
+        CHECK(matchesReference);
+    }
+
+    delete graphics;
+}
+
+// The legacy per-pixel stretch blit, preserved verbatim as the oracle for
+// copyStretchSpriteToScreen's byte-wise rewrite (skipStretchPx=false paths).
+// The only intentional divergence: index < 0 guards, where the old code
+// read out of bounds (undefined, not behavior worth preserving).
+static void referenceStretchBlit(
+    PicoRam &ram, uint8_t *screen,
+    int spr_x, int spr_y, int spr_w, int spr_h,
+    int scr_x, int scr_y, int scr_w, int scr_h,
+    bool flip_x, bool flip_y)
+{
+    if (scr_w == 0 || scr_h == 0) {
+        return;
+    }
+    if (spr_h == scr_h && spr_w == scr_w && !flip_x) {
+        referenceSpriteBlit(ram, screen, scr_x, scr_y, spr_x, spr_y, spr_w, spr_h, flip_x, flip_y);
+        return;
+    }
+
+    auto &ds = ram.drawState;
+    const uint8_t *sheet = ram.spriteSheetData;
+    const uint8_t writeMask = ram.hwState.colorBitmask & 15;
+    const uint8_t readMask = ram.hwState.colorBitmask >> 4;
+
+    scr_x -= ds.camera_x;
+    scr_y -= ds.camera_y;
+
+    if (scr_w < 0) {
+        flip_x = !flip_x;
+        scr_w = -scr_w;
+        scr_x -= scr_w;
+    }
+    if (scr_h < 0) {
+        flip_y = !flip_y;
+        scr_h = -scr_h;
+        scr_y -= scr_h;
+    }
+
+    spr_x = spr_x << 16;
+    spr_y = spr_y << 16;
+    spr_w = spr_w << 16;
+    spr_h = spr_h << 16;
+
+    int dx = spr_w / scr_w;
+    int dy = spr_h / scr_h;
+
+    if (scr_x < ds.clip_xb) {
+        int nclip = ds.clip_xb - scr_x;
+        scr_x = ds.clip_xb;
+        scr_w -= nclip;
+        if (!flip_x) spr_x += nclip * dx; else spr_w -= nclip * dx;
+    }
+    if (scr_x + scr_w > ds.clip_xe) scr_w -= (scr_x + scr_w) - ds.clip_xe;
+    if (scr_y < ds.clip_yb) {
+        int nclip = ds.clip_yb - scr_y;
+        scr_y = ds.clip_yb;
+        scr_h -= nclip;
+        if (!flip_y) spr_y += nclip * dy; else spr_h -= nclip * dy;
+    }
+    if (scr_y + scr_h > ds.clip_ye) scr_h -= (scr_y + scr_h) - ds.clip_ye;
+
+    if (flip_y) {
+        spr_y += spr_h - 1 * dy;
+        dy = -dy;
+    }
+
+    for (int y = 0; y < scr_h; y++) {
+        int sprY = ((spr_y + y * dy) >> 16);
+        if (sprY < 0 || sprY > 127) continue;
+        const uint8_t* spr = sheet + (sprY * 64);
+        for (int x = 0; x < scr_w; x++) {
+            int pixIndex = flip_x ? (spr_x + spr_w - (x + 1) * dx) : (spr_x + x * dx);
+            int shiftedPixIndex = pixIndex >> 16;
+            if (shiftedPixIndex < 0 || shiftedPixIndex > 127) continue;
+            uint8_t bothPix = spr[shiftedPixIndex / 2];
+            uint8_t c = shiftedPixIndex % 2 == 0
+                ? bothPix & 0x0f
+                : (bothPix >> 4) & 0x0f;
+            if (ds.drawPaletteMap[c] >> 4) continue;
+            c = ds.drawPaletteMap[c] & 0x0f;
+            const int fx = scr_x + x, fy = scr_y + y;
+            uint8_t *p = &screen[(fy << 6) | (fx >> 1)];
+            uint8_t src = (fx & 1) ? (uint8_t)(*p >> 4) : (uint8_t)(*p & 0x0f);
+            uint8_t r = (src & ~writeMask) | (c & writeMask & readMask);
+            *p = (fx & 1) ? (uint8_t)((*p & 0x0f) | (r << 4)) : (uint8_t)((*p & 0xf0) | (r & 0x0f));
+        }
+    }
+}
+
+TEST_CASE("stretch blitter matches the legacy per-pixel implementation") {
+    std::string fontdata = get_font_data();
+    PicoRam picoRam;
+    picoRam.Reset();
+    Graphics* graphics = new Graphics(fontdata, &picoRam);
+    graphics->cls();
+
+    uint32_t rng = 0x5757C401u;
+    auto next = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 16; };
+
+    uint8_t refScreen[128 * 64];
+
+    for (int trial = 0; trial < 400; trial++) {
+        for (int i = 0; i < 128 * 64; i++) {
+            picoRam.spriteSheetData[i] = (uint8_t)next();
+        }
+        for (int i = 0; i < 128 * 64; i++) {
+            picoRam.screenBuffer[i] = (uint8_t)next();
+        }
+
+        auto &ds = picoRam.drawState;
+        for (int c = 0; c < 16; c++) {
+            const uint8_t mappedColor = next() & 0x0f;
+            const uint8_t transparent = (next() % 4 == 0) ? 0x10 : 0x00;
+            ds.drawPaletteMap[c] = mappedColor | transparent;
+        }
+        picoRam.hwState.colorBitmask = (trial % 2 == 0) ? 0xff : (uint8_t)next();
+        ds.camera_x = (int16_t)((int)(next() % 41) - 20);
+        ds.camera_y = (int16_t)((int)(next() % 41) - 20);
+        if (trial % 3 == 0) {
+            ds.clip_xb = 0; ds.clip_yb = 0; ds.clip_xe = 128; ds.clip_ye = 128;
+        } else {
+            ds.clip_xb = next() % 64; ds.clip_xe = ds.clip_xb + 1 + next() % 64;
+            ds.clip_yb = next() % 64; ds.clip_ye = ds.clip_yb + 1 + next() % 64;
+        }
+
+        memcpy(refScreen, picoRam.screenBuffer, sizeof(refScreen));
+
+        const int sx = next() % 120;
+        const int sy = next() % 120;
+        const int sw = 1 + next() % 64;
+        const int sh = 1 + next() % 64;
+        const int dstx = (int)(next() % 181) - 26;
+        const int dsty = (int)(next() % 181) - 26;
+        int dw = 1 + next() % 72;
+        int dh = 1 + next() % 72;
+        if (trial % 5 == 0) dw = -dw;      // negative dest dims flip
+        if (trial % 7 == 0) dh = -dh;
+        if (trial % 11 == 0) { dw = sw; dh = sh; }  // equal-size flip_x path
+        const bool flip_x = next() % 2 == 0;
+        const bool flip_y = next() % 2 == 0;
+
+        graphics->sspr(sx, sy, sw, sh, dstx, dsty, dw, dh, flip_x, flip_y);
+        referenceStretchBlit(picoRam, refScreen, sx, sy, sw, sh, dstx, dsty, dw, dh, flip_x, flip_y);
+
+        const bool matchesReference =
+            memcmp(refScreen, picoRam.screenBuffer, sizeof(refScreen)) == 0;
+        if (!matchesReference) {
+            MESSAGE("trial " << trial << " src(" << sx << "," << sy << " " << sw << "x" << sh
+                << ") dst(" << dstx << "," << dsty << " " << dw << "x" << dh
+                << ") flip(" << flip_x << "," << flip_y
+                << ") bitmask " << (int)picoRam.hwState.colorBitmask);
+        }
+        CHECK(matchesReference);
+    }
+
+    delete graphics;
+}

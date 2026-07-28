@@ -132,90 +132,127 @@ void Graphics::copySpriteToScreen(
 		int nclip = (scr_y + scr_h) - drawState.clip_ye;
 		scr_h -= nclip;
 	}
-	uint8_t lastScreenBuffByte = 0;
-	int lastScreenBuffIdx = -1;
-
-	bool startWithHalf = false;
-	//starting with odd pixel
-	if (BITMASK(0) & spr_x) {
-		startWithHalf = true;
+	if (scr_w <= 0 || scr_h <= 0) {
+		return;
 	}
 
-	//since we get 2 pixels at a time, don't go through this whole loop every pixel
-	for (int y = 0; y < scr_h; y++) {
-		int x = 0;
-		while (x < scr_w) {
-			int abs_spr_x = spr_x + (flip_x ? spr_w - (x + 1) : x);
-			int abs_spr_y = spr_y + (flip_y ? spr_h - (y + 1) : y);
-			if (!IS_VALID_SPR_IDX(abs_spr_x, abs_spr_y)){
-				++x;
-				continue;
+	// The sheet-bounds test used to run per pixel; the valid region is a
+	// contiguous range in each axis, so clamp once up front instead.
+	int x0 = 0, x1 = scr_w;
+	if (!flip_x) {
+		if (spr_x < 0) x0 = -spr_x;
+		if (spr_x + x1 > 128) x1 = 128 - spr_x;
+	} else {
+		const int sxbase = spr_x + spr_w - 1;
+		if (sxbase > 127) x0 = sxbase - 127;
+		if (sxbase + 1 < x1) x1 = sxbase + 1;
+	}
+	int y0 = 0, y1 = scr_h;
+	if (!flip_y) {
+		if (spr_y < 0) y0 = -spr_y;
+		if (spr_y + y1 > 128) y1 = 128 - spr_y;
+	} else {
+		const int sybase = spr_y + spr_h - 1;
+		if (sybase > 127) y0 = sybase - 127;
+		if (sybase + 1 < y1) y1 = sybase + 1;
+	}
+	if (x0 >= x1 || y0 >= y1) {
+		return;
+	}
+
+	// Palette and transparency resolved through per-call tables so the inner
+	// loops handle a whole screen byte (two pixels) per write.
+	uint8_t mapped[16];
+	uint8_t omask[16];
+	for (int c = 0; c < 16; c++) {
+		const uint8_t m = drawState.drawPaletteMap[c];
+		mapped[c] = m & 0x0f;
+		omask[c] = (m >> 4) ? 0x00 : 0x0f;
+	}
+
+	const uint8_t wmB = writeMask * 0x11;
+	const uint8_t rmB = readMask * 0x11;
+
+	//sprite pixel for dest pixel dx: no flip s = dx + off, flipped s = fbase - dx
+	const int off = spr_x - scr_x;
+	const int fbase = spr_x + spr_w - 1 + scr_x;
+	const int dxStart = scr_x + x0;
+	const int dxEnd = scr_x + x1;
+
+	for (int y = y0; y < y1; y++) {
+		const int sy = flip_y ? (spr_y + spr_h - 1 - y) : (spr_y + y);
+		const uint8_t* srow = spritebuffer + (sy << 6);
+		uint8_t* drow = screenBuffer + ((scr_y + y) << 6);
+
+		auto plotOne = [&](int dx) {
+			const int s = flip_x ? (fbase - dx) : (dx + off);
+			const uint8_t c = (srow[s >> 1] >> ((s & 1) << 2)) & 0x0f;
+			if (!omask[c]) {
+				return;
 			}
-			uint8_t bothPix = spritebuffer[COMBINED_IDX(abs_spr_x, abs_spr_y)];
-
-			//uint8_t c = (BITMASK(0) & abs_spr_x)== 0 
-			//			? bothPix & 0x0f //just first 4 bits
-			//			: bothPix >> 4;  //just last 4 bits
-			uint8_t lc = bothPix & 0x0f;
-			uint8_t rc = (bothPix >> 4) & 0x0f;
-			
-			const int finaly = scr_y + y;
-			int finalx = scr_x + (flip_x ? x + 1 : x);
-			
-			if (x > 0 || !startWithHalf){
-				lc &= 0x0f; // Ensure color is only 4 bits before palette lookup
-				if (!(drawState.drawPaletteMap[lc] >> 4)){
-					lc = drawState.drawPaletteMap[lc] & 0x0f;
-
-					int screenPixelIdx = COMBINED_IDX(finalx, finaly);
-					if (lastScreenBuffIdx != screenPixelIdx) {
-						lastScreenBuffByte = screenBuffer[screenPixelIdx];
-						lastScreenBuffIdx = screenPixelIdx;
-					}
-
-					uint8_t source = (BITMASK(0) & finalx) == 0 
-						? lastScreenBuffByte & 0x0f //just first 4 bits
-						: lastScreenBuffByte >> 4;
-
-					lc = (source & ~writeMask) | (lc & writeMask & readMask);
-
-					setPixelNibble(finalx, finaly, lc, screenBuffer);
-				}
-				++x;
-				if (flip_x){
-					--finalx;
-				}
-				else {
-					++finalx;
-				}
+			const uint8_t col = mapped[c] & writeMask & readMask;
+			uint8_t* p = drow + (dx >> 1);
+			if (dx & 1) {
+				*p = (*p & 0x0f) | ((((*p >> 4) & ~writeMask) | col) << 4);
+			} else {
+				*p = (*p & 0xf0) | ((*p & 0x0f & ~writeMask) | col);
 			}
+		};
 
-			if (x < scr_w) {
-				rc &= 0x0f; // Ensure color is only 4 bits before palette lookup
-				if (!(drawState.drawPaletteMap[rc] >> 4)){
-					rc = drawState.drawPaletteMap[rc] & 0x0f;
-
-					int screenPixelIdx = COMBINED_IDX(finalx, finaly);
-					if (lastScreenBuffIdx != screenPixelIdx) {
-						lastScreenBuffByte = screenBuffer[screenPixelIdx];
-						lastScreenBuffIdx = screenPixelIdx;
-					}
-
-					uint8_t source = (BITMASK(0) & finalx) == 0 
-						? lastScreenBuffByte & 0x0f //just first 4 bits
-						: lastScreenBuffByte >> 4;
-
-					rc = (source & ~writeMask) | (rc & writeMask & readMask);
-
-					setPixelNibble(finalx, finaly, rc, screenBuffer);
-				}
-
-				//we did two pixels so do an extra increment
-				++x;
+		// low nibble of a byte-path pixel pair is the even (lower) dest pixel
+		auto blendByte = [&](uint8_t pair, uint8_t* dp) {
+			const uint8_t lo = pair & 0x0f;
+			const uint8_t hi = pair >> 4;
+			const uint8_t opq = omask[lo] | (omask[hi] << 4);
+			if (!opq) {
+				return;
 			}
-			
+			const uint8_t m = opq & wmB;
+			const uint8_t col = mapped[lo] | (mapped[hi] << 4);
+			if ((m & rmB) == 0xff) {
+				*dp = col;
+			} else {
+				*dp = (*dp & ~m) | (col & m & rmB);
+			}
+		};
+
+		int dx = dxStart;
+		if (dx & 1) {
+			plotOne(dx);
+			++dx;
 		}
-
+		const int n = (dxEnd - dx) >> 1;
+		if (n > 0) {
+			uint8_t* dp = drow + (dx >> 1);
+			if (!flip_x && !((dx + off) & 1)) {
+				//aligned: one sprite byte per dest byte
+				const uint8_t* sp = srow + ((dx + off) >> 1);
+				for (int i = 0; i < n; i++) {
+					blendByte(sp[i], dp + i);
+				}
+			} else if (flip_x && ((fbase - dx) & 1)) {
+				//mirror-aligned: descending sprite bytes, nibbles swapped
+				const uint8_t* sp = srow + ((fbase - dx) >> 1);
+				for (int i = 0; i < n; i++) {
+					const uint8_t p = sp[-i];
+					blendByte((uint8_t)((p >> 4) | (p << 4)), dp + i);
+				}
+			} else {
+				//phase-shifted: each dest byte straddles two sprite bytes
+				for (int i = 0; i < n; i++) {
+					const int d = dx + i * 2;
+					const int s0 = flip_x ? (fbase - d) : (d + off);
+					const int s1 = flip_x ? (s0 - 1) : (s0 + 1);
+					const uint8_t c0 = (srow[s0 >> 1] >> ((s0 & 1) << 2)) & 0x0f;
+					const uint8_t c1 = (srow[s1 >> 1] >> ((s1 & 1) << 2)) & 0x0f;
+					blendByte((uint8_t)(c0 | (c1 << 4)), dp + i);
+				}
+			}
+			dx += n * 2;
+		}
+		if (dx < dxEnd) {
+			plotOne(dx);
+		}
 	}
 }
 
@@ -232,10 +269,7 @@ void Graphics::copyStretchSpriteToScreen(
 	int scr_w,
 	int scr_h,
 	bool flip_x,
-	bool flip_y,
-	//skipStretchPx is currently only used for drawing stripey mode text,
-	//so it is only used when drawing in non-flipped mode
-	bool skipStretchPx)
+	bool flip_y)
 {
 	if (scr_w == 0 || scr_h == 0)
 		return;
@@ -318,140 +352,91 @@ void Graphics::copyStretchSpriteToScreen(
 		dy = -dy;
 	}
 
-	int prevSprX = -1;
-	int prevSprY = -1;
-
-	//ugly duplication but see if inlining helps
-	if (hwState.colorBitmask == 0xff){
-		for (int y = 0; y < scr_h; y++) {
-			int sprY = ((spr_y + y * dy) >> 16);
-			if (sprY > 127) {
-				continue;
-			}
-			uint8_t* spr = spritebuffer + (sprY * 64);
-
-			if (skipStretchPx && prevSprY == sprY){
-				continue;
-			}
-			
-			prevSprY = sprY;
-
-			if (!flip_x) {
-				for (int x = 0; x < scr_w; x++) {
-					int shiftedPixIndex = (spr_x + x * dx) >> 16;
-					if (shiftedPixIndex > 127) {
-						continue;
-					}
-					if (skipStretchPx && prevSprX == shiftedPixIndex){
-						continue;
-					}
-					prevSprX = shiftedPixIndex;
-					int preShiftedCombinedPixIndex = (shiftedPixIndex / 2);
-					uint8_t bothPix = spr[preShiftedCombinedPixIndex];
-
-					uint8_t c = shiftedPixIndex % 2 == 0 
-						? bothPix & 0x0f //just first 4 bits
-						: (bothPix >> 4) & 0x0f;  //just last 4 bits
-					c &= 0x0f; // Ensure color is only 4 bits before palette lookup
-
-					if (_memory->drawState.drawPaletteMap[c] >> 4){
-						continue;
-					}
-					c = drawState.drawPaletteMap[c] & 0x0f;
-					setPixelNibble(scr_x + x, scr_y + y, c, screenBuffer);
-				}
-			} else {
-				for (int x = 0; x < scr_w; x++) {
-					int pixIndex = (spr_x + spr_w - (x + 1) * dx);
-					int shiftedPixIndex = pixIndex >> 16;
-					if (shiftedPixIndex > 127) {
-						continue;
-					}
-					int combinedPixIdx = shiftedPixIndex / 2;
-					uint8_t bothPix = spr[combinedPixIdx];
-
-					uint8_t c = (pixIndex >> 16) % 2 == 0 
-						? bothPix & 0x0f //just first 4 bits
-						: bothPix >> 4;  //just last 4 bits
-					
-					if (_memory->drawState.drawPaletteMap[c] >> 4){
-						continue;
-					}
-					c = drawState.drawPaletteMap[c] & 0x0f;
-					setPixelNibble(scr_x + x, scr_y + y, c, screenBuffer);
-				}
-			}
-		}
+	if (scr_w <= 0 || scr_h <= 0) {
+		return;
 	}
-	else {
-		for (int y = 0; y < scr_h; y++) {
-			int sprY = ((spr_y + y * dy) >> 16);
-			if (sprY > 127) {
-				continue;
+
+	// Same byte-wise structure as copySpriteToScreen: per-call palette and
+	// opacity tables, two pixels per screen write. The source index is
+	// re-derived per pixel because fractional stepping makes source runs
+	// non-contiguous; out-of-sheet source pixels blend as transparent
+	// (the old code also skipped them, but read out of bounds when the
+	// index went negative).
+	uint8_t mapped[16];
+	uint8_t omask[16];
+	for (int c = 0; c < 16; c++) {
+		const uint8_t m = drawState.drawPaletteMap[c];
+		mapped[c] = m & 0x0f;
+		omask[c] = (m >> 4) ? 0x00 : 0x0f;
+	}
+	const uint8_t wmB = writeMask * 0x11;
+	const uint8_t rmB = readMask * 0x11;
+
+	//fixed-point source x for dest column x is sx0 + x * sdx
+	const int sx0 = flip_x ? (spr_x + spr_w - dx) : spr_x;
+	const int sdx = flip_x ? -dx : dx;
+
+	for (int y = 0; y < scr_h; y++) {
+		const int sprY = (spr_y + y * dy) >> 16;
+		if (sprY < 0 || sprY > 127) {
+			continue;
+		}
+		const uint8_t* srow = spritebuffer + (sprY << 6);
+		uint8_t* drow = screenBuffer + ((scr_y + y) << 6);
+
+		auto srcPix = [&](int x, uint8_t &c) -> bool {
+			const int s = (sx0 + x * sdx) >> 16;
+			if (s < 0 || s > 127) {
+				return false;
 			}
-			uint8_t* spr = spritebuffer + (sprY) * 64;
+			c = (srow[s >> 1] >> ((s & 1) << 2)) & 0x0f;
+			return true;
+		};
 
-			if (!flip_x) {
-				for (int x = 0; x < scr_w; x++) {
-					int shiftedPixIndex = (spr_x + x * dx) >> 16;
-					if (shiftedPixIndex > 127) {
-						continue;
-					}
-					int combinedPixIdx = (shiftedPixIndex / 2);
-					uint8_t bothPix = spr[combinedPixIdx];
-
-					uint8_t c = shiftedPixIndex % 2 == 0 
-						? bothPix & 0x0f //just first 4 bits
-						: (bothPix >> 4) & 0x0f;  //just last 4 bits
-					c &= 0x0f; // Ensure color is only 4 bits before palette lookup
-
-					if (_memory->drawState.drawPaletteMap[c] >> 4){
-						continue;
-					}
-					c = drawState.drawPaletteMap[c] & 0x0f;
-
-					const int finalx = scr_x + x;
-					const int finaly = scr_y + y;
-
-					uint8_t source = (BITMASK(0) & finalx) == 0 
-							? screenBuffer[COMBINED_IDX(finalx, finaly)] & 0x0f //just first 4 bits
-							: screenBuffer[COMBINED_IDX(finalx, finaly)] >> 4;
-
-					c = (source & ~writeMask) | (c & writeMask & readMask);
-
-					setPixelNibble(finalx, finaly, c, screenBuffer);
-				}
+		auto plotOne = [&](int dxAbs) {
+			uint8_t c;
+			if (!srcPix(dxAbs - scr_x, c) || !omask[c]) {
+				return;
+			}
+			const uint8_t col = mapped[c] & writeMask & readMask;
+			uint8_t* p = drow + (dxAbs >> 1);
+			if (dxAbs & 1) {
+				*p = (*p & 0x0f) | ((((*p >> 4) & ~writeMask) | col) << 4);
 			} else {
-				for (int x = 0; x < scr_w; x++) {
-					int pixIndex = (spr_x + spr_w - (x + 1) * dx);
-					int shiftedPixIndex = pixIndex >> 16;
-					if (shiftedPixIndex > 127) {
-						continue;
-					}
-					int combinedPixIdx = (shiftedPixIndex / 2);
-					uint8_t bothPix = spr[combinedPixIdx];
+				*p = (*p & 0xf0) | ((*p & 0x0f & ~writeMask) | col);
+			}
+		};
 
-					uint8_t c = (pixIndex >> 16) % 2 == 0 
-						? bothPix & 0x0f //just first 4 bits
-						: bothPix >> 4;  //just last 4 bits
-
-					if (_memory->drawState.drawPaletteMap[c] >> 4){
-						continue;
-					}
-					c = drawState.drawPaletteMap[c] & 0x0f;
-					
-					const int finalx = scr_x + x;
-					const int finaly = scr_y + y;
-					
-					uint8_t source = (BITMASK(0) & finalx) == 0 
-							? screenBuffer[COMBINED_IDX(finalx, finaly)] & 0x0f //just first 4 bits
-							: screenBuffer[COMBINED_IDX(finalx, finaly)] >> 4;
-
-					c = (source & ~writeMask) | (c & writeMask & readMask);
-
-					setPixelNibble(finalx, finaly, c, screenBuffer);
+		int dxp = scr_x;
+		const int dxEnd = scr_x + scr_w;
+		if (dxp & 1) {
+			plotOne(dxp);
+			++dxp;
+		}
+		const int nb = (dxEnd - dxp) >> 1;
+		if (nb > 0) {
+			uint8_t* dp = drow + (dxp >> 1);
+			for (int i = 0; i < nb; i++) {
+				const int x = dxp - scr_x + i * 2;
+				uint8_t c0 = 0, c1 = 0;
+				const uint8_t o0 = srcPix(x, c0) ? omask[c0] : 0;
+				const uint8_t o1 = srcPix(x + 1, c1) ? omask[c1] : 0;
+				const uint8_t opq = o0 | (o1 << 4);
+				if (!opq) {
+					continue;
+				}
+				const uint8_t m = opq & wmB;
+				const uint8_t col = mapped[c0] | (mapped[c1] << 4);
+				if ((m & rmB) == 0xff) {
+					dp[i] = col;
+				} else {
+					dp[i] = (dp[i] & ~m) | (col & m & rmB);
 				}
 			}
+			dxp += nb * 2;
+		}
+		if (dxp < dxEnd) {
+			plotOne(dxp);
 		}
 	}
 }
@@ -1746,7 +1731,7 @@ void Graphics::sspr(
         bool flip_x = false,
         bool flip_y = false)
 {
-	copyStretchSpriteToScreen(GetP8SpriteSheetBuffer(), sx, sy, sw, sh, dx, dy, dw, dh, flip_x, flip_y, false);
+	copyStretchSpriteToScreen(GetP8SpriteSheetBuffer(), sx, sy, sw, sh, dx, dy, dw, dh, flip_x, flip_y);
 }
 
 bool Graphics::fget(uint8_t n, uint8_t f){
