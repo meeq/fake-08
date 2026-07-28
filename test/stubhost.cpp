@@ -22,11 +22,17 @@ static uint8_t stubCurrKHeld2 = 0;
 static bool stubCurrKBdown = false;
 static std::string stubCurrKBkey = "";
 static std::map<std::string, std::string> stubCartDataStorage;
+static bool stubCartDataReadOnly = false;
 
 
 Host::Host(int windowWidth, int windowHeight) { }
 StubHost::StubHost() {
     stubCartDataStorage.clear();
+    stubCartDataReadOnly = false;
+}
+
+void StubHost::stubReadOnlyCartData(bool readOnly) {
+    stubCartDataReadOnly = readOnly;
 }
 
 
@@ -132,10 +138,16 @@ std::string Host::getCartDataFile(std::string cartDataKey) {
 }
 
 std::string Host::getCartDataFileContents(std::string cartDataKey) {
+    if (stubCartDataReadOnly) {
+        return "";
+    }
     return stubCartDataStorage[cartDataKey];
 }
 
 void Host::saveCartData(std::string cartDataKey, std::string contents) {
+    if (stubCartDataReadOnly) {
+        return;
+    }
     stubCartDataStorage[cartDataKey] = contents;
 }
 

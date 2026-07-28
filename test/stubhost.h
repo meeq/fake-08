@@ -15,4 +15,7 @@ class StubHost : public Host {
     //lets a test model edge-triggered hosts, where a press shows up in
     //exactly one scan and is gone by the next.
     void stubInputScanQueue(const std::vector<std::pair<uint8_t, uint8_t>>& states);
+    //model a platform with nowhere to write cartdata (N64 without save media):
+    //saves are dropped and reads come back empty. reset by the constructor.
+    void stubReadOnlyCartData(bool readOnly);
 };

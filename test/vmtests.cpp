@@ -1127,6 +1127,28 @@ TEST_CASE("extcmd breadcrumb returns to the loading cart") {
     delete host;
 }
 
+// POOM's title cart dsets its control scheme and the game cart dgets it back,
+// which real PICO-8 makes work by flushing cartdata to disk on every write. On
+// a host that can't write, the game cart used to read zeros -- fire bound to
+// button 0 meant turning left also fired.
+TEST_CASE("cartdata survives a load() when the host cannot store it") {
+    StubHost* host = new StubHost();
+    host->stubReadOnlyCartData(true);
+    Vm* vm = new Vm(host);
+
+    vm->LoadCart("cartdata_hand_a.p8");
+    vm->vm_run();
+    vm->Step(); // a: cartdata + dset(35, 5), then load b
+    vm->Step(); // b: cartdata + dget(35) -> 0x8000
+
+    CHECK_EQ(vm->CurrentCartFilename(), "carts/cartdata_hand_b.p8");
+    CHECK_EQ(vm->vm_peek(0x8000), 5);
+
+    vm->CloseCart();
+    delete vm;
+    delete host;
+}
+
 // PICO-8's second button set (btn(i,1), keyboard SFED) is how carts like
 // POOM bind extra actions; the N64 host maps the C buttons there.
 TEST_CASE("player-2 buttons reach the cart") {

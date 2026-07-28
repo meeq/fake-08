@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <vector>
 #include <string>
 using namespace std;
@@ -53,6 +54,9 @@ class Vm {
     string _cartdataKeys[4];
     int _cartdataKeyCount;
     string _currentCartdataKey;
+    //cartdata a cart wrote, kept for the life of the session so it survives
+    //load() even where the host has nowhere to write it (see saveCurrentCartData)
+    map<string, string> _cartdataCache;
 
     string _cartBreadcrumb;
     string _cartParam;
@@ -60,6 +64,7 @@ class Vm {
     vector<string> _cartList;
 
     bool loadCart(Cart* cart);
+    void saveCurrentCartData();
     void vm_reload(int destaddr, int sourceaddr, int len, Cart* cart);
 
 

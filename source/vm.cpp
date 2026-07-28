@@ -818,9 +818,7 @@ void Vm::CloseCart() {
     // }
 
     Logger_Write("writing cart data\n");
-    if (_currentCartdataKey.length() > 0) {
-        _host->saveCartData(_currentCartdataKey, getSerializedCartData());
-    }
+    saveCurrentCartData();
 
     Logger_Write("resetting state\n");
     _targetFps = 60;
@@ -1143,6 +1141,23 @@ void Vm::vm_poke4(int addr, fix32 value){
     _memory->data[addr + 3] = (uint8_t)(ubits >> 24);
 }
 
+//Real PICO-8 flushes cartdata to disk on every dset, so a multi-cart game can
+//hand settings and progress from one cart to the next through it -- POOM saves
+//its control scheme this way, and reads it back in the game cart. Hosts with no
+//writable filesystem (N64: libdragon only opens rom:/ and sd:/ paths, and DFS is
+//read only) drop that write, and the next cart read all-zero bindings: fire came
+//back as button 0, so turning left also fired. Keep a session copy alongside the
+//host write so the handoff survives regardless of what the platform can store.
+void Vm::saveCurrentCartData() {
+    if (_currentCartdataKey.length() == 0) {
+        return;
+    }
+
+    auto serialized = getSerializedCartData();
+    _cartdataCache[_currentCartdataKey] = serialized;
+    _host->saveCartData(_currentCartdataKey, serialized);
+}
+
 bool Vm::vm_cartdata(string key) {
     //match pico 8 errors
     if (key.length() == 0 || key.length() > 64) {
@@ -1153,9 +1168,7 @@ bool Vm::vm_cartdata(string key) {
     //todo: validate chars
 
     // If we have a current key, save its data before switching
-    if (_currentCartdataKey.length() > 0) {
-        _host->saveCartData(_currentCartdataKey, getSerializedCartData());
-    }
+    saveCurrentCartData();
 
     // Check if this key is already in our list
     bool keyExists = false;
@@ -1186,8 +1199,12 @@ bool Vm::vm_cartdata(string key) {
     // Set this as the current active key
     _currentCartdataKey = key;
 
-    // Try to load data from file for this key
-    auto cartDataStr = _host->getCartDataFileContents(_currentCartdataKey);
+    // Try to load data for this key: what this session already wrote wins over
+    // the host's copy, which may be stale or may not exist at all
+    auto cached = _cartdataCache.find(_currentCartdataKey);
+    auto cartDataStr = cached != _cartdataCache.end()
+        ? cached->second
+        : _host->getCartDataFileContents(_currentCartdataKey);
 
     //todo: validate hex format
     if (cartDataStr.length() > 0) {
@@ -1487,10 +1504,8 @@ bool Vm::vm_load(std::string filename, std::string breadcrumb, std::string param
         _cartParam = param;
     }
 
-    if (_currentCartdataKey.length() > 0) {
-        _host->saveCartData(_currentCartdataKey, getSerializedCartData());
-    }
-    
+    saveCurrentCartData();
+
     _prevCartKey = CurrentCartFilename();
     
     bool success = LoadCart(filename);
