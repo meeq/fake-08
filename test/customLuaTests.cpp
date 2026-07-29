@@ -1292,6 +1292,72 @@ TEST_CASE("chr builds a string of any length") {
     lua_close(L);
 }
 
+// lpico8lib.c reads its arguments through libs/z8lua/luafastarg.h, which now
+// answers lua_type and lua_isnumber inline as well. Those two decide which
+// overload a PICO-8 builtin takes, so getting them wrong is silent: the wrong
+// branch runs and returns a plausible answer. What needs pinning is what the
+// inline versions have to reproduce by hand -- LUA_TNONE for an argument that
+// was never passed (rather than whatever the slot above the frame holds), and
+// "yes" for a string that only becomes a number after coercion.
+TEST_CASE("PICO-8 library argument tests agree with the slow API") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    SUBCASE("tostr with no argument at all is the empty string") {
+        REQUIRE_EQ(luaL_dostring(L, "return tostr() == ''"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("tostr with no flags argument formats plainly") {
+        REQUIRE_EQ(luaL_dostring(L, "return tostr(1) == '1'"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("tostr takes its flags as a boolean or as a number") {
+        REQUIRE_EQ(luaL_dostring(L, "return tostr(1, true)"), LUA_OK);
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "0x0001.0000");
+        lua_settop(L, 0);
+        REQUIRE_EQ(luaL_dostring(L, "return tostr(1, 3)"), LUA_OK);
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "0x00010000");
+    }
+
+    SUBCASE("a string flags argument still counts as a number") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "return tostr(1, '3') == tostr(1, 3)"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("tonum dispatches on the argument's own type") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "return tonum('12') == 12 and tonum(12) == 12"
+            " and tonum(true) == 1 and tonum(false) == 0"
+            " and tonum({}) == nil and tonum() == nil"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("split tells a chunk size from a separator string") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "local a = split('abc', 1)\n"
+            "local b = split('a|b', '|')\n"
+            "return #a == 3 and a[1] == 'a' and #b == 2 and b[2] == 'b'"),
+            LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("split's conversion flag defaults on and can be turned off") {
+        // split pushes its result table before testing arguments 2 and 3, so
+        // this also pins that a positive index keeps naming the argument and
+        // not the value just pushed above it.
+        REQUIRE_EQ(luaL_dostring(L,
+            "local on = split('1,2')\n"
+            "local off = split('1,2', ',', false)\n"
+            "return on[1] == 1 and off[1] == '1'"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    lua_close(L);
+}
+
 // ord() is called once per byte by carts that unpack data through it, so it
 // used to spend a lua_checkstack on every single character. It now only asks
 // past LUA_MINSTACK -- and honours the answer, which the old code did not.
