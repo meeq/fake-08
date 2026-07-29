@@ -582,7 +582,8 @@ function __z8_run_cart(cart_code)
         end
 
         __cart_sandbox = create_sandbox()
-        -- Store sandbox in registry for C fallback (used when _ENV is modified)
+        -- Store sandbox in registry for C fallback (used when _ENV is modified).
+        -- The key is LUA_PICO8_SANDBOX in luaconf.h; keep the two in step.
         rawset(debug.getregistry(), "__PICO8_SANDBOX", __cart_sandbox)
         local code, ex = __z8_load_code(cart_code..glue_code, nil, nil,
                                         __cart_sandbox)

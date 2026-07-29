@@ -1150,6 +1150,51 @@ TEST_CASE("sandbox fallback applies to _ENV reads only") {
         CHECK_EQ(std::string(lua_tostring(L, -1)), "SB");
     }
 
+    // The parser is not the only thing that builds a Proto. lundump (via
+    // string.dump/load) and eris (save states) rebuild one from a byte
+    // stream, and both have to re-derive the _ENV markers the parser set --
+    // otherwise a reloaded function silently loses the fallback. See
+    // luaF_markenvnames.
+    SUBCASE("a function reloaded through string.dump keeps the fallback") {
+        int result = luaL_dostring(L,
+            "local f = load('local _ENV = {} return circfill')\n"
+            "return load(string.dump(f))()");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "SB");
+    }
+
+    SUBCASE("a reloaded function still reads its _ENV upvalue") {
+        int result = luaL_dostring(L,
+            "local f = load('return circfill')\n"
+            "return load(string.dump(f))()");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "SB");
+    }
+
+    SUBCASE("a function round-tripped through eris keeps the fallback") {
+        // eris is how save states are written (vm.cpp), and it rebuilds
+        // prototypes field by field. It only records names when asked, so
+        // this asks -- without debug info there are no names to mark, which
+        // is the same as the parser never having seen an _ENV.
+        int result = luaL_dostring(L,
+            // The chunk gets an empty _ENV so that persisting it does not
+            // drag in _G, which is full of light C functions eris refuses
+            // to write without a permanents table.
+            "eris.settings('debug', true)\n"
+            "local f = load('local _ENV = {} return circfill', 'c', 't', {})\n"
+            "return eris.unpersist({}, eris.persist({}, f))()");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "SB");
+    }
+
+    SUBCASE("a reloaded ordinary table read is still not a fallback") {
+        int result = luaL_dostring(L,
+            "local f = load('local t = {} return t.circfill')\n"
+            "return load(string.dump(f))() == nil");
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        CHECK(lua_toboolean(L, -1));
+    }
+
     SUBCASE("names absent from the sandbox stay nil") {
         int result = luaL_dostring(L,
             "local function f() local _ENV = {} return notanapi end\n"

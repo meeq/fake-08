@@ -892,7 +892,7 @@ void Vm::dropCartSandboxRefs() {
     lua_setglobal(_luaState, "__cart_sandbox");
 
     lua_pushnil(_luaState);
-    lua_setfield(_luaState, LUA_REGISTRYINDEX, "__PICO8_SANDBOX");
+    lua_setfield(_luaState, LUA_REGISTRYINDEX, LUA_PICO8_SANDBOX);
 }
 
 // Hands back everything the outgoing cart's Lua code was holding.
