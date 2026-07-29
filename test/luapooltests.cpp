@@ -102,7 +102,7 @@ TEST_CASE("the pool gives every block back when the state closes") {
     CHECK(run.afterClose.systemBytes > 0);
 }
 
-TEST_CASE("rounding waste stays inside the size-class ladder's bound") {
+TEST_CASE("a block costs its request plus a header, not a percentage") {
     PoolRun run = runPooled(R"(
         local keep = {}
         for i = 1, 2000 do keep[i] = string.rep("q", i) end
@@ -112,20 +112,72 @@ TEST_CASE("rounding waste stays inside the size-class ladder's bound") {
     REQUIRE(run.status == 0);
     REQUIRE(run.afterRun.requestedBytes > 0);
 
-    // Small classes step by 8 bytes and large ones by an eighth, so no block
-    // is more than 12.5% larger than asked for -- plus 8 bytes on the small
-    // ones, which dominates for tiny objects. 1.5x leaves room for that and
-    // for the free blocks a span carries.
+    // Small classes step by 8 bytes; large ones cost 8 bytes of header plus
+    // alignment and nothing else. The size-class rounding this replaced was
+    // allowed 12.5% on every large block and measured 1.10x here, so the bound
+    // is set where only the old scheme fails it.
     double const ratio = (double)run.afterRun.liveBytes / (double)run.afterRun.requestedBytes;
     CHECK(ratio >= 1.0);
-    CHECK(ratio < 1.5);
+    CHECK(ratio < 1.06);
 }
 
-TEST_CASE("blocks past the size-class ladder still round-trip") {
-    // Past 16MB the size is used unrounded. Nothing on a console with 8MB of
-    // RAM reaches that, but a desktop build must not corrupt its heap, and
-    // both sides of the boundary have to agree on the size or the free path
-    // charges the wrong amount back.
+TEST_CASE("a freed block merges with the neighbours on both sides") {
+    // The load-bearing mechanism, stated on its own. Fill an arena, hand three
+    // adjacent blocks back, and ask for their combined size: only coalescing
+    // can serve that out of the same arena, because each hole on its own is a
+    // third of the request. Drop either direction of the merge in regionFree
+    // and this needs a second arena.
+    LuaPool *pool = fake08_lua_pool_create();
+    REQUIRE(pool != nullptr);
+
+    // Small relative to the arena grain, so plenty of them land in the first
+    // arena whatever that grain is set to.
+    size_t const block = 600;
+    std::vector<void *> held;
+    while (fake08_lua_pool_stats(pool).arenaCount < 2) {
+        void *p = fake08_lua_alloc(pool, nullptr, 0, block);
+        REQUIRE(p != nullptr);
+        held.push_back(p);
+        REQUIRE(held.size() < 4000);   // the arena has to fill in bounded time
+    }
+    REQUIRE(held.size() > 6);
+
+    // Three from the middle, so they are certainly all inside the first arena
+    // and certainly adjacent: each allocation splits the front off the one
+    // free run the arena had left.
+    //
+    // Freed middle-last on purpose, so that one call has a free neighbour on
+    // each side and has to merge in both directions at once.
+    size_t const at = held.size() / 2;
+    fake08_lua_alloc(pool, held[at + 2], block, 0);
+    fake08_lua_alloc(pool, held[at], block, 0);
+    fake08_lua_alloc(pool, held[at + 1], block, 0);
+
+    // Landing on held[at] is the whole assertion: that address is only
+    // available to a request this size if all three holes became one run, and
+    // it is the merged run rather than the second arena's roomy tail because
+    // the search prefers the smallest block that fits. Checking the arena
+    // count instead would prove nothing -- the tail could serve this too.
+    void *big = fake08_lua_alloc(pool, nullptr, 0, block * 3 - 64);
+    REQUIRE(big != nullptr);
+    CHECK(big == held[at]);
+
+    fake08_lua_alloc(pool, big, block * 3 - 64, 0);
+    for (size_t i = 0; i < held.size(); ++i) {
+        if (i < at || i >= at + 3) {
+            fake08_lua_alloc(pool, held[i], block, 0);
+        }
+    }
+    CHECK(fake08_lua_pool_stats(pool).liveBytes == 0);
+    fake08_lua_pool_destroy(pool);
+}
+
+TEST_CASE("blocks too large to arena still round-trip") {
+    // Past a quarter megabyte a block gets its own malloc rather than being
+    // carved out of an arena, so it takes the one path that has no physical
+    // neighbours to merge with. A desktop build must not corrupt its heap
+    // there, and both sides of the boundary have to agree on the size or the
+    // free path charges the wrong amount back.
     LuaPool *pool = fake08_lua_pool_create();
     REQUIRE(pool != nullptr);
 
@@ -149,29 +201,39 @@ TEST_CASE("blocks past the size-class ladder still round-trip") {
     fake08_lua_pool_destroy(pool);
 }
 
-TEST_CASE("a large block is grown in place while it stays in one class") {
-    // 300 and 320 both round to 320, so Lua's buffer growth costs nothing;
-    // 321 crosses into 352 and has to move. This is the path that made the
-    // difference on device -- a cart decompressing itself walks it thousands
-    // of times.
+TEST_CASE("a large block grows into the free space above it") {
+    // Lua grows tables and stacks by reallocating, and the block above a
+    // freshly-carved one is the rest of the arena, so that growth should cost
+    // no copy at all. This is the counterpart to the merge test: the same
+    // physical adjacency, used on the allocate side.
     LuaPool *pool = fake08_lua_pool_create();
     REQUIRE(pool != nullptr);
 
     void *p = fake08_lua_alloc(pool, nullptr, 0, 300);
     REQUIRE(p != nullptr);
     memset(p, 0x5a, 300);
-    CHECK(fake08_lua_pool_stats(pool).liveBytes == 320);
 
-    void *same = fake08_lua_alloc(pool, p, 300, 320);
-    CHECK(same == p);
-    CHECK(fake08_lua_pool_stats(pool).liveBytes == 320);
+    void *same = fake08_lua_alloc(pool, p, 300, 4000);
+    CHECK(same == p);                              // absorbed the space above
+    CHECK(((unsigned char *)same)[299] == 0x5a);
+    CHECK(fake08_lua_pool_stats(pool).arenaCount == 1);
 
-    void *moved = fake08_lua_alloc(pool, same, 320, 321);
+    // Shrinking hands the tail back, and the block stays put.
+    void *shrunk = fake08_lua_alloc(pool, same, 4000, 320);
+    CHECK(shrunk == p);
+    CHECK(((unsigned char *)shrunk)[299] == 0x5a);
+    CHECK(fake08_lua_pool_stats(pool).liveBytes < 400);
+
+    // A block walled in by a live neighbour has to move instead.
+    void *wall = fake08_lua_alloc(pool, nullptr, 0, 512);
+    REQUIRE(wall != nullptr);
+    void *moved = fake08_lua_alloc(pool, shrunk, 320, 5000);
     REQUIRE(moved != nullptr);
+    CHECK(moved != shrunk);
     CHECK(((unsigned char *)moved)[299] == 0x5a);
-    CHECK(fake08_lua_pool_stats(pool).liveBytes == 352);
 
-    fake08_lua_alloc(pool, moved, 321, 0);
+    fake08_lua_alloc(pool, moved, 5000, 0);
+    fake08_lua_alloc(pool, wall, 512, 0);
     CHECK(fake08_lua_pool_stats(pool).liveBytes == 0);
     fake08_lua_pool_destroy(pool);
 }
@@ -234,47 +296,78 @@ TEST_CASE("every size class returns a block big enough and aligned") {
     fake08_lua_pool_destroy(pool);
 }
 
-TEST_CASE("nearby large sizes collapse onto one block size") {
-    // This is the anti-fragmentation property itself, stated without any
-    // reference to what malloc does with it: a run of one-off request sizes
-    // has to become a much shorter run of repeated block sizes, because a
-    // repeated size is one malloc can answer from the block it just took
-    // back. Dropping the rounding leaves every request its own size again,
-    // which is the original bug.
+TEST_CASE("an arena that empties out goes back to malloc") {
+    // A region that only ever grows is a high-water mark that never recedes.
+    // A cart that unpacks itself at load and then plays quietly would hold its
+    // whole unpacking footprint for the rest of the session, which is most of
+    // what made the original bug fatal rather than merely untidy.
+    //
+    // One arena is always kept. The pathological workload lives inside a
+    // single arena, and handing that one back the instant it drains would mean
+    // asking malloc for it again immediately, over and over.
     LuaPool *pool = fake08_lua_pool_create();
     REQUIRE(pool != nullptr);
 
-    // 4096..8192 is one octave, so eight steps and no more.
-    std::vector<size_t> blockSizes;
-    for (size_t n = 4097; n <= 8192; ++n) {
-        void *p = fake08_lua_alloc(pool, nullptr, 0, n);
+    size_t const block = 4000;
+    std::vector<void *> held;
+    while (fake08_lua_pool_stats(pool).arenaCount < 3) {
+        void *p = fake08_lua_alloc(pool, nullptr, 0, block);
         REQUIRE(p != nullptr);
-        size_t const block = fake08_lua_pool_stats(pool).liveBytes;
-        CHECK(block >= n);
-        if (blockSizes.empty() || blockSizes.back() != block) {
-            blockSizes.push_back(block);
-        }
-        fake08_lua_alloc(pool, p, n, 0);
+        held.push_back(p);
+        REQUIRE(held.size() < 2000);
     }
-    CHECK(blockSizes.size() == 8);
-    CHECK(blockSizes.front() == 4608);
-    CHECK(blockSizes.back() == 8192);
+    size_t const busyBytes = fake08_lua_pool_stats(pool).systemBytes;
 
-    // And the same holds for the concatenation shape that started all this:
-    // 6000 growing sizes must not produce 6000 distinct block sizes.
-    size_t distinct = 0, previous = 0;
+    for (size_t i = 0; i < held.size(); ++i) {
+        fake08_lua_alloc(pool, held[i], block, 0);
+    }
+
+    LuaPoolStats const s = fake08_lua_pool_stats(pool);
+    CHECK(s.liveBytes == 0);
+    CHECK(s.arenaCount == 1);
+    CHECK(s.systemBytes < busyBytes);
+    fake08_lua_pool_destroy(pool);
+}
+
+TEST_CASE("a monotone-growing sequence costs linear space, not quadratic") {
+    // The anti-fragmentation property itself, stated as the thing that
+    // actually matters and without any reference to what malloc does with it.
+    //
+    // This is the exact shape of `t = t .. c`: allocate the next generation,
+    // then drop the previous one, forever, with every request bigger than
+    // every block ever freed. No fitting allocator can serve request k+1 out
+    // of the k-sized hole beside it, so if the holes cannot merge the
+    // footprint is the *sum* of every generation. Here that sum is ~37MB on
+    // the way to a 12KB result.
+    //
+    // Because Lua owns these arenas outright, the holes are adjacent and do
+    // merge, and the run behind the write head stays larger than the next
+    // request. The footprint should therefore track the largest generation,
+    // not the sum of all of them.
+    LuaPool *pool = fake08_lua_pool_create();
+    REQUIRE(pool != nullptr);
+
+    size_t asked = 0;
+    void *cur = nullptr;
+    size_t curSize = 0;
     for (size_t n = 300; n < 12300; n += 2) {
         void *p = fake08_lua_alloc(pool, nullptr, 0, n);
         REQUIRE(p != nullptr);
-        size_t const block = fake08_lua_pool_stats(pool).liveBytes;
-        if (block != previous) {
-            distinct++;
-            previous = block;
+        asked += n;
+        // Lua builds the new string before the old one becomes garbage, so the
+        // two are briefly live together. Freeing after allocating is what
+        // makes the next request unservable by the block it is about to get.
+        if (cur != nullptr) {
+            fake08_lua_alloc(pool, cur, curSize, 0);
         }
-        fake08_lua_alloc(pool, p, n, 0);
+        cur = p;
+        curSize = n;
     }
-    CHECK(distinct <= 48);
+    fake08_lua_alloc(pool, cur, curSize, 0);
 
-    CHECK(fake08_lua_pool_stats(pool).liveBytes == 0);
+    LuaPoolStats const s = fake08_lua_pool_stats(pool);
+    CHECK(asked > 30u * 1024u * 1024u);          // the quadratic total
+    CHECK(s.peakSystemBytes < 512u * 1024u);     // what it actually cost
+    CHECK(s.liveBytes == 0);
     fake08_lua_pool_destroy(pool);
 }

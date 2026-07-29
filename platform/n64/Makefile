@@ -139,6 +139,17 @@ N64_CFLAGS += -DFAKE08_AUDIO_WARMPROBE
 N64_CXXFLAGS += -DFAKE08_AUDIO_WARMPROBE
 endif
 
+# `make HEAPLOG=1` reports where the C heap stands every 128 frames. The
+# numbers a fragmentation bug moves are otherwise invisible until a cart dies:
+# newlib's own __malloc_max_sbrked_mem counters are never written in this
+# toolchain's build of it (verified on device -- they read 0 and (char*)-1),
+# so mallinfo is the only source. Off by default because debugf goes out over
+# ISViewer and is far too slow to leave in a shipped ROM.
+ifdef HEAPLOG
+N64_CFLAGS += -DFAKE08_HEAPLOG
+N64_CXXFLAGS += -DFAKE08_HEAPLOG
+endif
+
 # `make LUAPOOL=0` puts Lua back on plain malloc (luaL_newstate). Only for
 # A/B'ing the pool against what it replaced -- the pool is what ships, because
 # without it a cart that grows a string in a loop exhausts an 8MB heap while

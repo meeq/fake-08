@@ -51,6 +51,39 @@
 #include <profile.h>
 #include "../platform/n64/source/AudioRsp.h"
 
+#if defined(FAKE08_HEAPLOG)
+#include <malloc.h>
+#include <libdragon.h>
+
+// Where the C heap actually stands. Nothing else reports this, and until a
+// cart dies there is no sign of it at all: praxis_fighter_x-2 held 388KB live
+// inside a 6.4MB heap for a whole load screen before the allocation that
+// failed. `arena` is what malloc has taken from the system, which it never
+// hands back; `fordblks - keepcost` is the free space trapped in holes rather
+// than sitting in the one expandable chunk at the top. A heap with a large
+// trapped figure is one allocation away from failing however much is free.
+//
+// Only fields common to every version of LuaPoolStats are printed, so this
+// still compiles when the pool is swapped out for an older one to A/B it.
+static void heapLog(const LuaPool *pool)
+{
+    struct mallinfo mi = mallinfo();
+    LuaPoolStats const s = fake08_lua_pool_stats(pool);
+    // `holes` and the average hole size are the closest thing to the number
+    // that actually predicts an allocation failure -- the largest free block --
+    // without probing for it, which would perturb the very heap being
+    // measured. Free bytes spread over many small holes is the shape that
+    // kills a cart; the same bytes in a few large ones is harmless.
+    int const holes = mi.ordblks > 0 ? mi.ordblks : 1;
+    debugf("heap: arena %d used %d free %d trapped %d holes %d avghole %d | "
+           "lua live %u reserved %u peak %u direct %u\n",
+           mi.arena, mi.uordblks, mi.fordblks, mi.fordblks - mi.keepcost,
+           mi.ordblks, (mi.fordblks - mi.keepcost) / holes,
+           (unsigned)s.liveBytes, (unsigned)s.systemBytes,
+           (unsigned)s.peakSystemBytes, (unsigned)s.directBlocks);
+}
+#endif
+
 // Slots for GameLoop's per-frame libdragon profile.h instrumentation (see
 // GameLoop below). Frame is the whole loop body (nest 0); Step/Draw/Audio
 // are its sub-regions (nest 1) so profile_dump()'s indented tree shows what
@@ -1083,6 +1116,10 @@ void Vm::GameLoop() {
         // enough that a single GC spike doesn't dominate a report, short
         // enough to see a cart's phases (title vs gameplay) separately.
         if (_picoFrameCount % 128 == 0) luaprof_dump();
+        #endif
+
+        #if defined(__N64__) && defined(FAKE08_HEAPLOG)
+        if (_picoFrameCount % 128 == 0) heapLog(_luaPool);
         #endif
 
         uint8_t* picoFb = GetPicoInteralFb();
