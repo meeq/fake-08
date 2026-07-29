@@ -7,6 +7,7 @@
 #include "../source/hostVmShared.h"
 #include "../source/host.h"
 #include "stubhost.h"
+#include "testHelpers.h"
 
 #include "../source/fontdata.h"
 
@@ -1142,16 +1143,16 @@ TEST_CASE("load() with a breadcrumb wires up the pause-menu entry") {
 
     SUBCASE("the target cart is now running") {
         CHECK_EQ(vm->CurrentCartFilename(), "carts/breadcrumb_b.p8");
-        CHECK(vm->ExecuteLuaGlobal("assert(__cart_sandbox.loaded_b)"));
+        CHECK(vm->ExecuteLuaGlobal(luaCheck("__cart_sandbox.loaded_b")));
     }
 
     SUBCASE("the breadcrumb landed in the real global menu table") {
         // __addbreadcrumb lives outside the cart sandbox; running it there
         // used to fail with "attempt to call global (a nil value)"
         CHECK(vm->ExecuteLuaGlobal(
-            "assert(__f08_menu_items[8][1] == 'back to a')"));
+            luaCheck("__f08_menu_items[8][1] == 'back to a'")));
         CHECK(vm->ExecuteLuaGlobal(
-            "assert(type(__f08_menu_items[8][2]) == 'function')"));
+            luaCheck("type(__f08_menu_items[8][2]) == 'function'")));
     }
 
     vm->CloseCart();
@@ -1265,5 +1266,42 @@ TEST_CASE("player-2 buttons reach the cart") {
     vm->CloseCart();
     delete vm;
     delete input; delete graphics; delete audio; delete memory;
+    delete host;
+}
+
+// The recovery path that motivated this: a cart that runs out of memory falls
+// back to the menu, and the menu is a cart load like any other. If the dead
+// cart's Lua heap is still held when that load allocates, the fallback is the
+// allocation that fails -- and on N64 a failed `new` is fatal, so the console
+// dies instead of showing the error it was on its way to display.
+//
+// Nothing in the cart-change path used to free that heap in time. The cart's
+// globals are the __cart_sandbox table, the _ENV fallback keeps a second
+// reference in the registry, and the suspended coroutine still holds the
+// cart's locals; __z8_run_cart clears all three, but only once it is running,
+// which is after the replacement Cart has been built.
+TEST_CASE("switching carts gives the previous cart's Lua memory back") {
+    Host* host = new Host();
+    Vm* vm = new Vm(host);
+
+    vm->LoadCart("memhog_a.p8");
+    vm->vm_run();
+    vm->Step(); // _init parks about 3MB in cart globals
+
+    // collectgarbage returns KB. Confirm the hog is really there first, or
+    // the check below would pass on a cart that never allocated anything.
+    CHECK(vm->ExecuteLuaGlobal(luaCheck("collectgarbage('count') > 2048")));
+
+    vm->LoadCart("memhog_b.p8");
+    vm->vm_run();
+    vm->Step();
+
+    // What may remain is the interpreter, the PICO-8 glue and cart B: a few
+    // hundred KB. Anything near the 3MB above means cart A is still resident.
+    CHECK(vm->ExecuteLuaGlobal(luaCheck("collectgarbage('count') < 1024")));
+    CHECK(vm->ExecuteLuaGlobal(luaCheck("__cart_sandbox.loaded_b")));
+
+    vm->CloseCart();
+    delete vm;
     delete host;
 }

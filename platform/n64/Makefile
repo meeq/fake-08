@@ -173,6 +173,7 @@ LODEPNG_SRCS = libs/lodepng/lodepng.cpp
 
 N64PLAT_SRCS = platform/n64/source/N64Host.cpp \
                platform/n64/source/N64Storage.cpp \
+               platform/n64/source/n64_alloc.cpp \
                platform/n64/source/n64_getopt_shim.c \
                platform/n64/source/AudioRsp.cpp
 

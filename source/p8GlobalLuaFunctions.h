@@ -603,6 +603,10 @@ end
 
 -- FIXME: this function is quite a mess
 function __z8_tick()
+    -- CloseCart nils this to give the outgoing cart's memory back before the
+    -- next one is built, so a tick landing between the two has nothing to
+    -- resume. Same answer as a dead coroutine: there is no cart running.
+    if (__z8_loop == nil) return -1
     if (costatus(__z8_loop) == "dead") return -1
 
     -- Check if pause menu is active

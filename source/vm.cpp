@@ -826,13 +826,51 @@ void Vm::FillAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 #endif
 }
 
+// Hands back everything the outgoing cart's Lua code was holding.
+//
+// Nothing else does this in time. The Lua state outlives every cart, and a
+// dead cart stays wholly reachable from three places: the __cart_sandbox
+// global that was its _ENV, the registry copy luaV_execute's _ENV fallback
+// reads, and the suspended __z8_loop coroutine, whose stack still holds the
+// cart's locals. __z8_run_cart does drop all three -- but not until it is
+// already running, which is after the replacement Cart has been allocated.
+//
+// On a fixed 8MB heap that ordering is the difference between a cart change
+// and a hard death, and the place it bites is the recovery path: a cart that
+// exhausts memory falls back to the menu, and the menu is then built against
+// a heap the cart that just died still owns. Freeing first makes the fallback
+// an ordinary load.
+//
+// Discarding cart globals across a load is also what PICO-8 does -- only the
+// memory map survives one -- so this costs no fidelity.
+void Vm::releaseCartLuaMemory() {
+    if (_luaState == nullptr) {
+        return;
+    }
+
+    lua_pushnil(_luaState);
+    lua_setglobal(_luaState, "__cart_sandbox");
+
+    lua_pushnil(_luaState);
+    lua_setglobal(_luaState, "__z8_loop");
+
+    lua_pushnil(_luaState);
+    lua_setfield(_luaState, LUA_REGISTRYINDEX, "__PICO8_SANDBOX");
+
+    // A step will not do: these are large old objects, and the point is to
+    // have the memory back before the next allocation rather than eventually.
+    lua_gc(_luaState, LUA_GCCOLLECT, 0);
+}
+
 void Vm::CloseCart() {
     if (_loadedCart){
         Logger_Write("deleting cart\n");
         delete _loadedCart;
         _loadedCart = nullptr;
     }
-    
+
+    releaseCartLuaMemory();
+
     // if (_luaState) {
     //     Logger_Write("closing lua state\n");
     //     lua_close(_luaState);

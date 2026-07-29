@@ -7,6 +7,7 @@
 #include "../source/cartbundle.h"
 #include "../source/vm.h"
 #include "../source/host.h"
+#include "testHelpers.h"
 
 // Build a minimal CPODD pod (the container inside every PICO-8 multi-cart
 // export) from named entries. Synthetic pods stand in for real exports so
@@ -83,7 +84,7 @@ TEST_CASE("multi-cart bundles resolve load and reload") {
     }
 
     SUBCASE("reload() pulls data from a bundled rom-image cart") {
-        CHECK(vm->ExecuteLuaGlobal("assert(__cart_sandbox.got_c_gfx == 0x21)"));
+        CHECK(vm->ExecuteLuaGlobal(luaCheck("__cart_sandbox.got_c_gfx == 0x21")));
     }
 
     vm->CloseCart();
@@ -209,7 +210,7 @@ TEST_CASE("pod parsing rejects garbage and skips non-cart entries") {
         vm->LoadCart(CartBundle::bootCart());
         vm->vm_run();
         vm->Step();
-        CHECK(vm->ExecuteLuaGlobal("assert(__cart_sandbox.included_flag == 99)"));
+        CHECK(vm->ExecuteLuaGlobal(luaCheck("__cart_sandbox.included_flag == 99")));
         vm->CloseCart();
         delete vm;
         delete host;
@@ -321,9 +322,8 @@ TEST_CASE("reload serves each bundled cart's own data through the cache") {
     vm->Step();   // _init
     vm->Step();   // first _update, which is where the reloads happen
 
-    CHECK(vm->ExecuteLuaGlobal("assert(__cart_sandbox.passes == 2)"));
-    CHECK(vm->ExecuteLuaGlobal(
-        "assert(__cart_sandbox.bad == 0, \"bad=\"..tostr(__cart_sandbox.bad))"));
+    CHECK(vm->ExecuteLuaGlobal(luaCheck("__cart_sandbox.passes == 2")));
+    CHECK(vm->ExecuteLuaGlobal(luaCheck("__cart_sandbox.bad == 0")));
     // the last reload of the run was d6, and it landed
     CHECK_EQ(vm->vm_peek(0x8000), 6);
     CHECK_EQ(vm->vm_peek(0x8100), 6 + 0x10);

@@ -86,6 +86,7 @@ class Vm {
     void clearReloadCache();
 
     bool loadCart(Cart* cart);
+    void releaseCartLuaMemory();
     void saveCurrentCartData();
     void vm_reload(int destaddr, int sourceaddr, int len, Cart* cart);
 
