@@ -1274,6 +1274,11 @@ void Vm::vm_reload(int destaddr, int sourceaddr, int len, string filename){
         if (cart->LoadError.length() > 0) {
             //error, can't load cart
             //todo: see what kind of error pico 8 throws, emulate
+            //Say so. A reload that finds nothing leaves the destination as it
+            //was, so the only symptom is data that never arrives -- a level's
+            //graphics silently missing -- with nothing in the log to chase.
+            Logger_Write("reload from '%s' failed: %s\n",
+                filename.c_str(), cart->LoadError.c_str());
             delete cart;
 
             return;
