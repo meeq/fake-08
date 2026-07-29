@@ -128,6 +128,17 @@ N64_CFLAGS += -DFAKE08_AUDIO_STRESS
 N64_CXXFLAGS += -DFAKE08_AUDIO_STRESS
 endif
 
+# `make AUDIO_PROBE=1` adds the diagnostic marks that explain the audio stage
+# numbers rather than produce them: the instrument's own floor, and a repeat of
+# the state machine over a scratch copy so its cost can be read with the caches
+# already hot. See FAKE08_AUDIO_WARMPROBE in Audio.cpp. It re-partitions the
+# channel loop and adds calls, so a probe build's stage totals only compare
+# against themselves.
+ifdef AUDIO_PROBE
+N64_CFLAGS += -DFAKE08_AUDIO_WARMPROBE
+N64_CXXFLAGS += -DFAKE08_AUDIO_WARMPROBE
+endif
+
 CORE_SRCS = source/Audio.cpp source/cart.cpp source/cartbundle.cpp \
             source/emojiconversion.cpp \
             source/filehelpers.cpp source/filter.cpp source/fontdata.cpp \

@@ -39,10 +39,14 @@ namespace {
         // an actionable answer. One mark per structural block of the channel
         // loop, so each names something that could be hoisted or cut.
         uint32_t st_music;   // music pattern advance + starting a music sfx
+        uint32_t st_pre;     // new_synth carry-over + the half-rate decode
         uint32_t st_main;    // update_sfx_state_fixed for the channel's own sfx
         uint32_t st_custom;  // custom-instrument restart + its second update
         uint32_t st_fade;    // harsh-change detection and the fade ramp
         uint32_t st_fx;      // reverb/dampen decode and the hw fx registers
+        // Diagnostics, only filled under FAKE08_AUDIO_WARMPROBE.
+        uint32_t warm;       // repeat calls of the state machine, caches hot
+        uint32_t warmCalls;
         uint32_t state;   // music/sfx state machine, note lookup, phase advance
         uint32_t synth;   // get_synth_sample_fixed (oscillator + detune + volume)
         uint32_t reverb;  // the two per-channel delay-line ring buffers
@@ -53,8 +57,14 @@ namespace {
     AudioStageProfile s_audioStageProfile;
     bool s_audioStageSampling = false;
 }
+// Never samples a memo-off fill. FillAudioBufferFixed alternates g_audioMemo
+// per fill to A/B the note memo (see below), and the memo-off arm deliberately
+// rebuilds the note cache -- 32-note scan included -- on every channel-sample.
+// Averaging the two arms together made st_main read as the mean of the shipping
+// path and a path that exists only to be slow, which is not a number about
+// anything: it overstated the state machine by ~2x.
 #define AUDIO_STAGE_SAMPLE(i) \
-    (s_audioStageSampling = ((((i) + s_audioStageProfile.calls) & 63) == 0))
+    (s_audioStageSampling = g_audioMemo && ((((i) + s_audioStageProfile.calls) & 63) == 0))
 // Accumulates everything since the previous mark into `field`. A running
 // timestamp rather than a start/stop pair, so consecutive stages cost one
 // clock read at each boundary instead of two.
@@ -79,6 +89,15 @@ namespace {
 #define AUDIO_STAGE_BEGIN() ((void)0)
 #define AUDIO_STAGE_RESUME() ((void)0)
 #define AUDIO_STAGE_MARK(field) ((void)0)
+#endif
+
+// Extra marks that exist only to explain the numbers above, not to ship. They
+// re-partition the channel loop, so a probe build's stage totals are not
+// comparable line-for-line with a normal one's -- read it against itself.
+#if defined(FAKE08_AUDIO_WARMPROBE)
+#define AUDIO_PROBE_MARK(field) AUDIO_STAGE_MARK(field)
+#else
+#define AUDIO_PROBE_MARK(field) ((void)0)
 #endif
 
 //playback implementation based on zepto8's
@@ -659,9 +678,22 @@ namespace {
         fixed16_t per_frame;
     };
 
-    // Toggled per fill on N64 so the memo can be A/B'd inside a single binary
-    // (see FillAudioBufferFixed). Always on everywhere else.
+    // The A/B that proved this memo is behind AUDIO_PROBE now, not on by
+    // default. It used to toggle on every N64 build, which meant every shipped
+    // ROM spent half its fills rebuilding the note cache on every
+    // channel-sample on purpose -- 32-note scan and all. Per 448-frame fill,
+    // measured in one binary: 23281us memo-on against 33812us memo-off on the
+    // plain audio bench, 42722us against 67883us on lemmings. What shipped was
+    // the mean of the two, so the harness was costing 18% of the audio fill on
+    // the bench and 23% on lemmings. It also poisoned every stage number the
+    // profiler above ever printed, since half the samples came from the slow
+    // arm. Constant here so the off arms below fold away entirely rather than
+    // sit in the loop's instruction footprint.
+#if defined(FAKE08_AUDIO_WARMPROBE)
     bool g_audioMemo = true;
+#else
+    constexpr bool g_audioMemo = true;
+#endif
 
     sfx_rate sfx_rate_for(int speed, int32_t rate_denom)
     {
@@ -1467,7 +1499,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         _audioStateFixed._sfxChannels[chan].custom_sfx.note_cache.valid = false;
     }
 
-#if defined(__N64__)
+#if defined(FAKE08_AUDIO_WARMPROBE)
     // Paired A/B of the rate memo: flip it on and off on alternate fills and
     // time both halves in the same binary. Comparing two separately-compiled
     // builds turned out to be worthless here -- an *untouched* float engine
@@ -1479,6 +1511,8 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // bit-exact either way (see sfx_rate_for), so this changes timing only,
     // never output.
     g_audioMemo = (s_audioStageProfile.calls & 1) == 0;
+#endif
+#if defined(__N64__)
     uint32_t const fillStart = TICKS_READ();
 #endif
 
@@ -1607,6 +1641,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             {
                 fixed16_t main_sfx_base_offset = channel_state.main_sfx.offset;
                 bool half_rate = _memory->hwState.half_rate & (1 << (chan + 4));
+                AUDIO_PROBE_MARK(st_pre);
                 // update main sfx
                 update_sfx_state_fixed(channel_state.main_sfx, new_synth, FIXED16_ONE, channel_state.length,
                                 channel_state.is_music, channel_state.can_loop, half_rate, rate_denom);
@@ -1739,6 +1774,44 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             ++channel_state.reverb_index;
             AUDIO_STAGE_MARK(reverb);
 
+#if defined(FAKE08_AUDIO_WARMPROBE)
+            // What st_main is actually made of. In situ it is one call made
+            // with whatever the rest of the channel loop left in the caches;
+            // here the same call runs eight more times over a scratch copy, so
+            // by the second one every line it touches is already resident. The
+            // gap between `warm` and st_main is stall, not work -- and which of
+            // the two it is decides whether the fix is fewer instructions or a
+            // smaller working set.
+            //
+            // Only on the last channel: the probe's own footprint would
+            // otherwise land in the next channel's measured stages, and the
+            // sample after this one is 63 away.
+            if (s_audioStageSampling && chan == 3 && channel_state.main_sfx.sfx >= 0) {
+                static sfx_state_fixed probe_sfx;
+                static z8::fixed_synth_param probe_synth;
+                probe_sfx = channel_state.main_sfx;
+                probe_synth = new_synth;
+                bool const probe_half = _memory->hwState.half_rate & (1 << (chan + 4));
+                int const note_before = probe_sfx.note_cache.note_id;
+                // Untimed: faults in the scratch copy and the callee's code.
+                update_sfx_state_fixed(probe_sfx, probe_synth, FIXED16_ONE,
+                                       channel_state.length, channel_state.is_music,
+                                       channel_state.can_loop, probe_half, rate_denom);
+                uint32_t const probe_start = TICKS_READ();
+                for (int r = 0; r < 8; ++r)
+                    update_sfx_state_fixed(probe_sfx, probe_synth, FIXED16_ONE,
+                                           channel_state.length, channel_state.is_music,
+                                           channel_state.can_loop, probe_half, rate_denom);
+                uint32_t const probe_ticks = TICKS_READ() - probe_start;
+                // Discard the run if it crossed a note boundary or ran the sfx
+                // out: either takes a different path than the one in situ took.
+                if (probe_sfx.sfx >= 0 && probe_sfx.note_cache.note_id == note_before) {
+                    s_audioStageProfile.warm += probe_ticks;
+                    s_audioStageProfile.warmCalls += 8;
+                }
+            }
+#endif
+
             // End of the front half. Everything past this point is a pure
             // sink -- see the chunking comment above -- so it is staged and
             // run in a second pass over the chunk.
@@ -1851,6 +1924,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         }
     }
 
+#if defined(FAKE08_AUDIO_WARMPROBE)
     {
         static uint32_t memoOn = 0, memoOff = 0, pairs = 0;
         uint32_t const elapsed = TICKS_SINCE(fillStart);
@@ -1865,13 +1939,14 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         // the fast path rather than whichever parity the loop stopped at.
         g_audioMemo = true;
     }
+#endif
 
     if (++s_audioStageProfile.calls >= 128) {
         AudioStageProfile const &p = s_audioStageProfile;
         // Per channel-sample, since that is the unit of work an RSP kernel
         // would replace: four channels are rendered for every output sample.
         uint32_t const units = p.units ? p.units : 1;
-        uint32_t const state = p.state + p.st_music + p.st_main + p.st_custom
+        uint32_t const state = p.state + p.st_music + p.st_pre + p.st_main + p.st_custom
                              + p.st_fade + p.st_fx;
         uint32_t const total = state + p.synth + p.reverb + p.filter;
         debugf("audio stages (cycles/chan-sample): state=%lu synth=%lu reverb=%lu filter=%lu total=%lu\n",
@@ -1879,6 +1954,15 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         debugf("audio state split (cycles/chan-sample): music=%lu main=%lu custom=%lu fade=%lu fx=%lu mix=%lu\n",
             p.st_music / units, p.st_main / units, p.st_custom / units,
             p.st_fade / units, p.st_fx / units, p.state / units);
+#if defined(FAKE08_AUDIO_WARMPROBE)
+        // TICKS_READ is COP0 count, which advances once per two CPU cycles, so
+        // these are doubled to read as cycles -- unlike the lines above, whose
+        // "cycles" label has always meant ticks.
+        debugf("audio probe (cpu cycles): pre=%lu main_insitu=%lu main_warm=%lu (%lu calls)\n",
+            2 * p.st_pre / units, 2 * p.st_main / units,
+            p.warmCalls ? 2 * p.warm / p.warmCalls : 0,
+            (unsigned long)p.warmCalls);
+#endif
         // Divide the total down first: these are whole-buffer cycle sums, so
         // multiplying one by 100 overflows 32 bits well before the percentage
         // is taken.
