@@ -1358,6 +1358,147 @@ TEST_CASE("PICO-8 library argument tests agree with the slow API") {
     lua_close(L);
 }
 
+// The PICO-8 math and bit builtins are LUA_TFCF: lvm.c's OP_CALL calls them
+// with no CallInfo, while every indirect call still arrives through
+// luaD_precall's LUA_TFCF case. So there are two routes into every one of
+// them and the whole change rests on the routes agreeing. See
+// libs/z8lua/luafastcall.h.
+TEST_CASE("fast C functions behave the same by either route") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    SUBCASE("flr really is fast-tagged, and not quietly an ordinary one") {
+        // Without this the rest of the case passes just as well against a
+        // plain lua_CFunction, and the whole point would go untested.
+        lua_getglobal(L, "flr");
+        CHECK(lua_iscfunction(L, -1));
+        CHECK_EQ(lua_type(L, -1), LUA_TFUNCTION);
+        CHECK_MESSAGE(lua_tocfunction(L, -1) == NULL,
+                      "a fast C function has no lua_CFunction form");
+        lua_settop(L, 0);
+
+        lua_getglobal(L, "tostr");  /* stayed ordinary: it allocates */
+        CHECK(lua_tocfunction(L, -1) != NULL);
+        lua_settop(L, 0);
+    }
+
+    SUBCASE("direct calls: one result, no result, and many results") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "local one = flr(3.7)\n"          /* nresults == 1 */
+            "flr(3.7)\n"                      /* nresults == 0 */
+            "local t = {flr(3.7), flr(9.2)}\n"
+            "local m = {flr(3.7)}\n"          /* nresults == MULTRET */
+            "local a, b = flr(3.7)\n"         /* nresults == 2, via precall */
+            "return one == 3 and t[1] == 3 and t[2] == 9 and #m == 1"
+            " and a == 3 and b == nil"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("indirect calls go the slow way and agree") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "local held = flr\n"
+            "local ok, v = pcall(flr, 3.7)\n"
+            "local viaselect = select(1, flr(3.7))\n"
+            "local mt = setmetatable({}, {__index = function(t, k)"
+            " return flr(k) end})\n"
+            "return held(3.7) == 3 and ok and v == 3"
+            " and viaselect == 3 and mt[3.7] == 3"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("a fast function as a generic-for iterator") {
+        // OP_TFORCALL goes through luaD_call, so this is the precall route
+        // with three arguments and two results wanted.
+        REQUIRE_EQ(luaL_dostring(L,
+            "local n = 0\n"
+            "for v in flr, 0, 0 do n = n + 1 if n > 3 then break end end\n"
+            "return n"), LUA_OK);
+        CHECK_EQ((int) lua_tonumber(L, -1), 4);
+    }
+
+    SUBCASE("missing arguments read as zero by either route") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "local _, direct = pcall(function() return flr() end)\n"
+            "local _, indirect = pcall(flr)\n"
+            "return direct == 0 and indirect == 0"
+            " and min(5) == 0 and max(5) == 5"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("a missing argument is not read from the slot above the frame") {
+        // The fast path takes its argument count from L->top rather than
+        // from a CallInfo, and the slot just past the arguments is not nil:
+        // it holds whatever the previous call at that stack depth left
+        // behind, which routinely still looks like a live number. Two calls
+        // at the same register depth, the first with more arguments than the
+        // second, are what expose an argument count that is one too high --
+        // and an "is it zero" check alone will not, because the leftover has
+        // to be something other than zero to be visible.
+        REQUIRE_EQ(luaL_dostring(L,
+            "local t = {}\n"
+            "t[1] = max(9, 9)\n"   /* leaves a 9 one slot past arg 1 */
+            "t[2] = min(5)\n"      /* min(5, absent) is 0, not min(5, 9) */
+            "t[3] = max(5)\n"      /* max(5, absent) is 5, not max(5, 9) */
+            "return t[2] == 0 and t[3] == 5"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("string arguments still coerce") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "return flr('3.7') == 3 and band('12', '10') == 8"
+            " and shl('1', '4') == 16"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("arguments that cannot convert read as zero, and do not throw") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "return flr({}) == 0 and flr(nil) == 0 and abs('zz') == 0"),
+            LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("identity, equality and use as a table key") {
+        // These reach luaV_equalobj and ltable.c's mainposition, both of
+        // which switch on the type tag and needed a LUA_TFCF arm.
+        REQUIRE_EQ(luaL_dostring(L,
+            "local t = {}\n"
+            "t[flr] = 'floor'\n"
+            "t[cos] = 'cosine'\n"
+            "return flr == flr and flr ~= cos and t[flr] == 'floor'"
+            " and t[cos] == 'cosine' and type(flr) == 'function'"
+            " and #tostring(flr) > 0"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("every converted builtin answers the same both ways") {
+        // One table drives both routes so that a body which reads its
+        // arguments from the wrong place cannot pass by accident.
+        static const char *const calls[] = {
+            "max(3, 7)", "min(3, 7)", "mid(3, 7, 5)", "ceil(3.2)",
+            "flr(3.7)", "cos(0.25)", "sin(0.25)", "atan2(1, 1)",
+            "sqrt(16)", "abs(-3.5)", "sgn(-2)", "band(12, 10)",
+            "bor(12, 10)", "bxor(12, 10)", "bnot(12)", "shl(1, 4)",
+            "shr(16, 2)", "lshr(16, 2)", "rotl(1, 4)", "rotr(16, 4)",
+            NULL
+        };
+        for (int i = 0; calls[i] != NULL; i++) {
+            std::string const expr = calls[i];
+            size_t const open = expr.find('(');
+            std::string const src =
+                "local direct = " + expr + "\n"
+                "local ok, indirect = pcall(" + expr.substr(0, open) + ", " +
+                expr.substr(open + 1, expr.size() - open - 2) + ")\n"
+                "return ok and direct == indirect";
+            REQUIRE_MESSAGE(luaL_dostring(L, src.c_str()) == LUA_OK,
+                            lua_tostring(L, -1));
+            CHECK_MESSAGE(lua_toboolean(L, -1), expr);
+            lua_settop(L, 0);
+        }
+    }
+
+    lua_close(L);
+}
+
 // ord() is called once per byte by carts that unpack data through it, so it
 // used to spend a lua_checkstack on every single character. It now only asks
 // past LUA_MINSTACK -- and honours the answer, which the old code did not.
