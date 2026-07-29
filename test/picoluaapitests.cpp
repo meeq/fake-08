@@ -295,7 +295,8 @@ TEST_CASE("api argument fetch") {
 
   SUBCASE("the table form of pal reaches its arguments by negative index") {
     // pal(t) walks the table with lua_next and reads the key and value at
-    // -2 and -1, which no fast path covers.
+    // -2 and -1. Those are the stack-relative indices luafast_addr handles,
+    // so this is the fast path rather than a fall-through to lapi.c.
     lua_newtable(L);
     lua_pushnumber(L, 1);
     lua_pushnumber(L, 12);
@@ -304,6 +305,66 @@ TEST_CASE("api argument fetch") {
     pal(L);
 
     CHECK_EQ(picoRam.drawState.drawPaletteMap[1], 12);
+  }
+
+  SUBCASE("the table form of pal remaps every entry it is given") {
+    // A cart passes a whole palette per sprite, so the loop matters as much
+    // as the single entry above does.
+    lua_newtable(L);
+    for (int c = 0; c < 16; c++) {
+      lua_pushnumber(L, c);
+      lua_pushnumber(L, 15 - c);
+      lua_settable(L, -3);
+    }
+
+    pal(L);
+
+    for (int c = 0; c < 16; c++) {
+      CHECK_EQ(picoRam.drawState.drawPaletteMap[c] & 0x0f, 15 - c);
+    }
+  }
+
+  SUBCASE("the table form of pal coerces string keys and values") {
+    // The fast path only answers for slots already holding a number, so a
+    // string has to fall back to lua_tonumberx and convert -- which is what
+    // the lua_isnumber test it replaced did.
+    lua_newtable(L);
+    lua_pushstring(L, "3");
+    lua_pushstring(L, "9");
+    lua_settable(L, -3);
+
+    pal(L);
+
+    CHECK_EQ(picoRam.drawState.drawPaletteMap[3] & 0x0f, 9);
+  }
+
+  SUBCASE("the table form of pal skips entries that are not numbers") {
+    uint8_t const before = picoRam.drawState.drawPaletteMap[4];
+
+    lua_newtable(L);
+    lua_pushnumber(L, 4);
+    lua_pushboolean(L, 1);  /* value is not a number and cannot coerce */
+    lua_settable(L, -3);
+    lua_pushstring(L, "notanumber");  /* nor is this key */
+    lua_pushnumber(L, 7);
+    lua_settable(L, -3);
+
+    pal(L);
+
+    CHECK_EQ(picoRam.drawState.drawPaletteMap[4], before);
+  }
+
+  SUBCASE("the table form of pal honours the palette argument") {
+    lua_newtable(L);
+    lua_pushnumber(L, 2);
+    lua_pushnumber(L, 11);
+    lua_settable(L, -3);
+    lua_pushnumber(L, 1);  /* p == 1 selects the screen palette */
+
+    pal(L);
+
+    CHECK_EQ(picoRam.drawState.screenPaletteMap[2], 11);
+    CHECK_EQ(picoRam.drawState.drawPaletteMap[2] & 0x0f, 2);
   }
 
   SUBCASE("argument count still selects the overload") {

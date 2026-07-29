@@ -651,12 +651,24 @@ int pal(lua_State *L) {
             p = lua_tonumber(L,2);
         }
 
-        /* table is in the stack at index 't' */
+        /* table is in the stack at index 't'.
+        **
+        ** One entry per palette slot, and carts call this per sprite, so the
+        ** per-entry cost is the whole cost: tinyhawk-2 issues 169 of these a
+        ** frame. It used to ask lua_isnumber and then lua_tonumber for both
+        ** the key and the value -- four out-of-line calls into lapi.c, each
+        ** re-deriving the same two stack slots through index2addr, to read
+        ** two numbers. lua_tonumberx answers "is it a number" and "what is
+        ** it" together, and luafastarg.h now inlines it for the negative
+        ** indices lua_next leaves behind. */
         lua_pushnil(L);  /* first key */
         while (lua_next(L, 1) != 0) {
-            if (lua_isnumber(L, -2) && lua_isnumber(L, -1)) {
-                c0 = lua_tonumber(L, -2);
-                c1 = lua_tonumber(L, -1);
+            int haveKey = 0, haveValue = 0;
+            lua_Number const key = lua_tonumberx(L, -2, &haveKey);
+            lua_Number const value = lua_tonumberx(L, -1, &haveValue);
+            if (haveKey && haveValue) {
+                c0 = key;
+                c1 = value;
 
                 _graphicsForLuaApi->pal(c0, c1, p);
             }
