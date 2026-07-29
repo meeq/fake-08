@@ -372,3 +372,60 @@ struct alignas(8) PicoRam
 static_assert(offsetof(PicoRam, spriteSheetData) % 8 == 0, "framebuffer mapping must stay 8-aligned");
 static_assert(offsetof(PicoRam, screenBuffer) % 8 == 0, "framebuffer mapping must stay 8-aligned");
 static_assert(offsetof(PicoRam, userData) % 8 == 0, "framebuffer mapping must stay 8-aligned");
+
+// These two guard the whole big-endian/layout bug class at once, so read them
+// before adding a member above.
+//
+// Alignment 1 is the load-bearing one. A struct whose alignment is 1 cannot
+// contain a natively-stored multi-byte member (any such member would raise the
+// alignment), and a compiler cannot insert padding into it. So this single
+// check mechanically rules out BOTH failure modes: a member that disagrees with
+// peek2/peek4 about byte order on a big-endian host, and a member that shifts
+// every field after it to the wrong PICO-8 address under a different ABI.
+// Adding `int16_t foo;` here fails this assert on x86, where the bug itself
+// would not have shown up until it reached an N64. Use picoLE<T> instead.
+static_assert(alignof(drawState_t) == 1,
+    "drawState must stay byte-aligned: use picoLE<T> for multi-byte registers");
+static_assert(alignof(hwState_t) == 1,
+    "hwState must stay byte-aligned: use picoLE<T> for multi-byte registers");
+
+// And the addresses themselves, since every one of these is documented in
+// PICO-8's memory map and carts hardcode them.
+static_assert(offsetof(PicoRam, spriteSheetData) == 0x0000, "PICO-8 memory map");
+static_assert(offsetof(PicoRam, mapData) == 0x2000, "PICO-8 memory map");
+static_assert(offsetof(PicoRam, spriteFlags) == 0x3000, "PICO-8 memory map");
+static_assert(offsetof(PicoRam, songs) == 0x3100, "PICO-8 memory map");
+static_assert(offsetof(PicoRam, sfx) == 0x3200, "PICO-8 memory map");
+static_assert(offsetof(PicoRam, generalUseRam) == 0x4300, "PICO-8 memory map");
+static_assert(offsetof(PicoRam, cartData) == 0x5e00, "PICO-8 memory map");
+static_assert(offsetof(PicoRam, drawState) == 0x5f00, "PICO-8 memory map");
+static_assert(offsetof(PicoRam, hwState) == 0x5f40, "PICO-8 memory map");
+static_assert(offsetof(PicoRam, screenBuffer) == 0x6000, "PICO-8 memory map");
+static_assert(offsetof(PicoRam, userData) == 0x8000, "PICO-8 memory map");
+static_assert(sizeof(PicoRam) == 0x10000, "PICO-8 memory map");
+
+#define FAKE08_REG_AT(s, m, addr) static_assert( \
+    offsetof(PicoRam, s) + offsetof(s##_t, m) == addr, "PICO-8 register address")
+FAKE08_REG_AT(drawState, drawPaletteMap, 0x5f00);
+FAKE08_REG_AT(drawState, screenPaletteMap, 0x5f10);
+FAKE08_REG_AT(drawState, clip_xb, 0x5f20);
+FAKE08_REG_AT(drawState, color, 0x5f25);
+FAKE08_REG_AT(drawState, text_x, 0x5f26);
+FAKE08_REG_AT(drawState, camera_x, 0x5f28);
+FAKE08_REG_AT(drawState, camera_y, 0x5f2a);
+FAKE08_REG_AT(drawState, drawMode, 0x5f2c);
+FAKE08_REG_AT(drawState, fillPattern, 0x5f31);
+FAKE08_REG_AT(drawState, tlineMapWidth, 0x5f38);
+FAKE08_REG_AT(drawState, line_x, 0x5f3c);
+FAKE08_REG_AT(drawState, line_y, 0x5f3e);
+FAKE08_REG_AT(hwState, half_rate, 0x5f40);
+FAKE08_REG_AT(hwState, rngState, 0x5f44);
+FAKE08_REG_AT(hwState, buttonStates, 0x5f4c);
+FAKE08_REG_AT(hwState, spriteSheetMemMapping, 0x5f54);
+FAKE08_REG_AT(hwState, screenDataMemMapping, 0x5f55);
+FAKE08_REG_AT(hwState, mapMemMapping, 0x5f56);
+FAKE08_REG_AT(hwState, printAttributes, 0x5f58);
+FAKE08_REG_AT(hwState, colorBitmask, 0x5f5e);
+FAKE08_REG_AT(hwState, alternatePaletteMap, 0x5f60);
+FAKE08_REG_AT(hwState, gpioPins, 0x5f80);
+#undef FAKE08_REG_AT
