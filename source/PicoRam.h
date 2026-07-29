@@ -1,10 +1,46 @@
 #pragma once
 
 #include <cstdint>
-#include <cstring> 
+#include <cstddef>
+#include <cstring>
 #include <string>
+#include <type_traits>
 #include "filter.h"
 #include "synth.h"
+
+//Every field in the structs below is also a PICO-8 address: a cart peeks and
+//pokes the very bytes these members spell out, and vm_peek2/vm_peek4 assemble
+//those bytes little-endian, because that is the order real PICO-8's memory
+//reads in. A multi-byte member stored in the host's native order therefore
+//agrees with the cart's view only on a little-endian host.
+//
+//It did not agree on N64. With the camera at x=64 the bytes at 0x5f28 read
+//back 0x00,0x40, so peek2(0x5f28) returned 16384. Lemmings' tile canvas reads
+//%0x5f28 to decide which tiles to place, so every lookup missed and the whole
+//terrain layer drew as nothing -- but only once the screen scrolled, since at
+//camera 0 both byte orders agree. Store multi-byte members little-endian.
+//(Same class of bug as the song/sfx bitfields below, and the same fix shape.)
+template <typename T>
+struct picoLE {
+    using U = typename std::make_unsigned<T>::type;
+    uint8_t bytes[sizeof(T)];
+
+    operator T() const {
+        U value = 0;
+        for (size_t i = 0; i < sizeof(T); i++) {
+            value |= (U)bytes[i] << (8 * i);
+        }
+        return (T)value;
+    }
+
+    picoLE& operator=(T in) {
+        U value = (U)in;
+        for (size_t i = 0; i < sizeof(T); i++) {
+            bytes[i] = (uint8_t)(value >> (8 * i));
+        }
+        return *this;
+    }
+};
 
 /*
 0x0 	0x0fff 	Sprite sheet (0-127)
@@ -192,8 +228,8 @@ struct drawState_t {
     uint8_t text_x;
 	uint8_t text_y;
 
-    int16_t camera_x;
-	int16_t camera_y;
+    picoLE<int16_t> camera_x;
+	picoLE<int16_t> camera_y;
 
     uint8_t drawMode;
 
@@ -222,8 +258,8 @@ struct drawState_t {
     uint8_t tlineMapXOffset;
     uint8_t tlineMapYOffset;
 
-    int16_t line_x;
-    int16_t line_y;
+    picoLE<int16_t> line_x;
+    picoLE<int16_t> line_y;
 };
 
 
@@ -238,7 +274,7 @@ struct hwState_t {
     //0x5f43
     uint8_t lowpass;
     //0x5f44..0x5f4b
-    uint32_t rngState[2];
+    picoLE<uint32_t> rngState[2];
     //0x5f4c..0x5f53
     uint8_t buttonStates[8];
     //0x5f54

@@ -11,6 +11,53 @@
 #include "../source/fontdata.h"
 
 
+// A member of the memory-mapped structs is also RAM the cart addresses, and
+// peek2/peek4 assemble that RAM little-endian. Anything wider than a byte
+// therefore has to be STORED little-endian, not in the host's order.
+//
+// This guard is a type check rather than a value check on purpose, because a
+// value check cannot fail here: on a little-endian host native storage IS
+// little-endian, so the whole suite passes either way and every peek/poke test
+// below is blind to the bug. It only bites on a big-endian target, and it did
+// -- see PicoRam.h for what it cost on N64. So assert the one thing that is
+// visible from any host: that these members still go through picoLE.
+static_assert(sizeof(picoLE<int16_t>) == 2, "picoLE must not add padding");
+static_assert(sizeof(picoLE<uint32_t>) == 4, "picoLE must not add padding");
+static_assert(
+    std::is_same<decltype(drawState_t::camera_x), picoLE<int16_t>>::value &&
+    std::is_same<decltype(drawState_t::camera_y), picoLE<int16_t>>::value &&
+    std::is_same<decltype(drawState_t::line_x), picoLE<int16_t>>::value &&
+    std::is_same<decltype(drawState_t::line_y), picoLE<int16_t>>::value &&
+    std::is_same<decltype(hwState_t::rngState), picoLE<uint32_t>[2]>::value,
+    "multi-byte PICO-8 registers must be stored little-endian; a plain "
+    "int16_t/uint32_t here works on x86 and silently breaks on N64");
+
+TEST_CASE("multi-byte registers are stored the way a cart reads them") {
+    StubHost* host = new StubHost();
+    Vm* vm = new Vm(host);
+    PicoRam* memory = vm->getPicoRam();
+
+    // 0x5f28 is camera x. Byte order is the whole point, so use a value whose
+    // two bytes differ -- 0x0102 reads as 0x0201 under the wrong one.
+    memory->drawState.camera_x = 0x0102;
+    CHECK_EQ(vm->vm_peek(0x5f28), 0x02);
+    CHECK_EQ(vm->vm_peek(0x5f29), 0x01);
+    CHECK_EQ(vm->vm_peek2(0x5f28), 0x0102);
+
+    // and the other direction: what a cart pokes is what the engine reads
+    vm->vm_poke(0x5f2a, 0x04);
+    vm->vm_poke(0x5f2b, 0x03);
+    CHECK_EQ(memory->drawState.camera_y, 0x0304);
+
+    memory->hwState.rngState[0] = 0x01020304;
+    CHECK_EQ(vm->vm_peek(0x5f44), 0x04);
+    CHECK_EQ(vm->vm_peek(0x5f47), 0x01);
+
+    vm->CloseCart();
+    delete vm;
+    delete host;
+}
+
 TEST_CASE("Vm memory functions") {
     StubHost* stubHost = new StubHost();
     PicoRam* memory = new PicoRam();

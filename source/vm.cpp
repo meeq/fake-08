@@ -1321,9 +1321,14 @@ void Vm::vm_memcpy(int destaddr, int sourceaddr, int len){
 
 void Vm::update_prng()
 {
-    uint32_t* rngState = _memory->hwState.rngState;
-    rngState[1] = rngState[0] + ((rngState[1] >> 16) | (rngState[1] << 16));
-    rngState[0] += rngState[1];
+    //rngState is stored little-endian (it is also RAM at 0x5f44, which carts
+    //read with peek4), so step it through locals rather than through a pointer
+    uint32_t s0 = _memory->hwState.rngState[0];
+    uint32_t s1 = _memory->hwState.rngState[1];
+    s1 = s0 + ((s1 >> 16) | (s1 << 16));
+    s0 += s1;
+    _memory->hwState.rngState[0] = s0;
+    _memory->hwState.rngState[1] = s1;
 }
 
 fix32 Vm::api_rnd()
@@ -1341,9 +1346,9 @@ fix32 Vm::api_rnd(fix32 in_range)
 
 void Vm::api_srand(fix32 seed)
 {
-    uint32_t* rngState = _memory->hwState.rngState;
-    rngState[0] = seed ? seed.bits() : 0xdeadbeef;
-    rngState[1] = rngState[0] ^ 0xbead29ba;
+    uint32_t s0 = seed ? seed.bits() : 0xdeadbeef;
+    _memory->hwState.rngState[0] = s0;
+    _memory->hwState.rngState[1] = s0 ^ 0xbead29ba;
     for (int i = 0; i < 32; ++i) {
         update_prng();
     }
