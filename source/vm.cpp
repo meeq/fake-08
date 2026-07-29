@@ -18,6 +18,7 @@
 #include "stringToDataHelpers.h"
 #include "picoluaapi.h"
 #include "logger.h"
+#include "luapool.h"
 #include "Input.h"
 #include "p8GlobalLuaFunctions.h"
 #include "hostVmShared.h"
@@ -347,7 +348,16 @@ Vm::Vm(
     //reset audio
     _audio->resetAudioState();
 
+    // Not luaL_newstate(): that wires Lua straight to malloc, and Lua's churn
+    // fragments a fixed-size heap badly enough to kill carts that have plenty
+    // of room. See luapool.h. `make LUAPOOL=0` restores the old wiring so the
+    // two can be timed against each other.
+#if defined(FAKE08_NO_LUA_POOL)
     _luaState = luaL_newstate();
+#else
+    _luaPool = fake08_lua_pool_create();
+    _luaState = lua_newstate(fake08_lua_alloc, _luaPool);
+#endif
     lua_atpanic(_luaState, panic_hook);
 
     lua_setpico8memory(_luaState, (uint8_t *)&_memory->data);
@@ -367,6 +377,10 @@ Vm::~Vm(){
     else {
         Logger_Write("lua state was null\n");
     }
+
+    // Only after lua_close: that is what returns every object to the pool.
+    fake08_lua_pool_destroy(_luaPool);
+    _luaPool = nullptr;
 
 
     if (_cleanupDeps){

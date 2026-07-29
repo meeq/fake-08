@@ -139,11 +139,21 @@ N64_CFLAGS += -DFAKE08_AUDIO_WARMPROBE
 N64_CXXFLAGS += -DFAKE08_AUDIO_WARMPROBE
 endif
 
+# `make LUAPOOL=0` puts Lua back on plain malloc (luaL_newstate). Only for
+# A/B'ing the pool against what it replaced -- the pool is what ships, because
+# without it a cart that grows a string in a loop exhausts an 8MB heap while
+# holding 388KB. See source/luapool.h.
+ifeq ($(LUAPOOL),0)
+N64_CFLAGS += -DFAKE08_NO_LUA_POOL
+N64_CXXFLAGS += -DFAKE08_NO_LUA_POOL
+endif
+
 CORE_SRCS = source/Audio.cpp source/cart.cpp source/cartbundle.cpp \
             source/emojiconversion.cpp \
             source/filehelpers.cpp source/filter.cpp source/fontdata.cpp \
             source/graphics.cpp source/hostCommonFunctions.cpp \
-            source/Input.cpp source/logger.cpp source/main.cpp \
+            source/Input.cpp source/logger.cpp source/luapool.cpp \
+            source/main.cpp \
             source/mathhelpers.cpp source/nibblehelpers.cpp \
             source/picoluaapi.cpp source/printHelper.cpp source/SaveStore.cpp \
             source/stringToDataHelpers.cpp source/synth.cpp source/vm.cpp

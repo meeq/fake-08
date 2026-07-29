@@ -30,6 +30,8 @@ class Vm {
 
     Cart* _loadedCart;
     lua_State* _luaState;
+    // Lua's allocator; see luapool.h for why it is not plain malloc.
+    struct LuaPool* _luaPool = nullptr;
 
     bool _cleanupDeps;
 
