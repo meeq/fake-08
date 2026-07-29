@@ -250,6 +250,12 @@ $(BUILD_DIR)/fake08-directboot.z64:
 	@dd if=fake08-kiosk.z64 of=$@ conv=notrunc 2>/dev/null
 # A PICO-8 multi-cart export's data.pod is self-describing (CPODD magic,
 # sized CFIL entries), so it is appended verbatim with no F8N6 header.
+# CART is resolved against platform/n64, not the repo root, because `make -C`
+# has already chdir'd -- so a repo-root-relative path silently missed. It has
+# to be an error: `wc -c` on a missing file yields an empty size, which the
+# printf below turned into a valid F8N6 header claiming zero bytes, and the
+# ROM then booted the launcher menu while make reported success.
+	@test -e "$(CART)" || { echo "directboot: no such cart: $(CART) (paths are relative to platform/n64)"; exit 1; }
 	@case "$(CART)" in \
 	  *.pod) \
 	    cp "$(CART)" $(BUILD_DIR)/directboot-payload.bin;; \
