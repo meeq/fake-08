@@ -23,6 +23,7 @@ carts/*
 !carts/ld45.p8
 
 __pycache__/
+*.ram
 
 test/testrunner.a
 test/*.o
