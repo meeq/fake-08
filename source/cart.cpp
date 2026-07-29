@@ -207,6 +207,11 @@ bool Cart::loadCartFromRom(const uint8_t* rom, size_t size) {
 
     Logger_Write("Version: %d Compression %d", version, compression);
 
+    if (dataOnly) {
+        //nothing past here produces anything but LuaString
+        return true;
+    }
+
     if (compression == 0) {
         auto codeBlockLength = 0x8000 - 0x4300;
         auto length = codeBlockLength;
@@ -315,7 +320,9 @@ bool Cart::loadCartFromPng(std::string filename){
 }
 
 bool Cart::loadCartFromString(std::string cartStr) {
-    fullCartText = cartStr;
+    if (!dataOnly) {
+        fullCartText = cartStr;
+    }
 
     std::istringstream s(cartStr);
     std::string line;
@@ -324,6 +331,15 @@ bool Cart::loadCartFromString(std::string cartStr) {
     
     while (std::getline(s, line)) {
         line = utils::trimright(line, " \n\r");
+        //Nothing in the code section reaches the cart rom, so a data-only
+        //load drops those lines before the per-line utf8 conversion and
+        //the #include regex -- together most of the parse on a big cart.
+        //The section markers still have to be seen, so the code section
+        //can end.
+        if (dataOnly && currSec == "__lua__" &&
+            !(line.length() > 2 && line[0] == '_' && line[1] == '_')) {
+            continue;
+        }
         line = charset::utf8_to_pico8(line);
         //line = convert_emojis(line);
 
@@ -450,7 +466,8 @@ Cart::Cart (const unsigned char* cartData, size_t size){
 }
 
 //tac08 based cart parsing and stripping of emoji
-Cart::Cart(std::string filename, std::string cartDirectory){
+Cart::Cart(std::string filename, std::string cartDirectory, bool loadDataOnly){
+    dataOnly = loadDataOnly;
     //the leading # indicates it is the BBS key. In the future, it would be nice to fetch them,
     //but for now expect the user to supply the carts
     if (filename.length() > 0 && filename[0] == '#') {
@@ -579,22 +596,11 @@ Cart::~Cart(){
 }
 
 void Cart::initCartRom(){
-    //zero out cart rom so no garbage is left over
-    for(size_t i = 0; i < sizeof(CartRom.SpriteSheetData); i++) {
-        CartRom.SpriteSheetData[i] = 0;
-    }
-    for(size_t i = 0; i < sizeof(CartRom.SpriteFlagsData); i++) {
-        CartRom.SpriteFlagsData[i] = 0;
-    }
-    for(size_t i = 0; i < sizeof(CartRom.MapData); i++) {
-        CartRom.MapData[i] = 0;
-    }
-    for(size_t i = 0; i < 64; i++) {
-        CartRom.SfxData[i] = {0};
-    }
-    for(size_t i = 0; i < 64; i++) {
-        CartRom.SongData[i] = {0};
-    }
+    //zero out cart rom so no garbage is left over. The members tile the
+    //union's byte view exactly (asserted in cart.h), so one memset covers
+    //all of them -- this used to be five byte-at-a-time loops over 17KB,
+    //and it runs on every cart load and every cold reload.
+    memset(CartRom.data, 0, sizeof(CartRom.data));
 }
 
 void Cart::setSpriteSheet(std::string spritesheetstring){

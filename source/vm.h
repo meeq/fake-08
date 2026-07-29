@@ -65,6 +65,24 @@ class Vm {
 
     vector<string> _cartList;
 
+    // Carts that reload() has pulled data out of, keyed by the name the
+    // cart asked for. Without this every reload() re-parses its source
+    // from scratch -- for a .p8.png that means decoding the PNG again --
+    // and multi-cart games call it several times a frame while streaming
+    // level data. Only the rom is kept, so an entry is 17KB; four slots
+    // cover a game alternating between a tileset and a level-data cart.
+    static const int kReloadCacheSlots = 4;
+    struct ReloadCacheSlot {
+        string key;
+        uint32_t used = 0;
+        CartRomData rom;
+    };
+    ReloadCacheSlot _reloadCache[kReloadCacheSlots];
+    uint32_t _reloadCacheClock = 0;
+
+    const CartRomData* reloadSource(const string& filename);
+    void clearReloadCache();
+
     bool loadCart(Cart* cart);
     void saveCurrentCartData();
     void vm_reload(int destaddr, int sourceaddr, int len, Cart* cart);

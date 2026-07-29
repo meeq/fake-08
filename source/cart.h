@@ -23,8 +23,21 @@ struct CartRomData
     };
 };
 
+// initCartRom() zeroes the rom through the byte view, and vm_reload()
+// bounds a reload against it, so the named members must tile data[]
+// exactly with no padding either side.
+static_assert(sizeof(CartRomData) == 0x4300, "cart rom must match PICO-8's");
+static_assert(alignof(CartRomData) == 1, "cart rom must stay byte-aligned");
+
 class Cart {
     std::string fullCartText;
+
+    // reload() only ever reads CartRom, so a cart loaded for one skips
+    // everything that exists to produce LuaString: the pxa/legacy code
+    // decompression, the per-line #include regex, and the copy of the
+    // whole cart text. On a .p8.png that is most of the parse, and on a
+    // 100KB .p8 it is nearly all of it.
+    bool dataOnly = false;
 
     void initCartRom();
 
@@ -46,7 +59,9 @@ class Cart {
     bool loadCartFromMemory(const unsigned char* cartData, size_t size);
 	
     public:
-    Cart (std::string filename, std::string cartDirectory);
+    // dataOnly loads the cart rom without its Lua; see the member above.
+    Cart (std::string filename, std::string cartDirectory,
+          bool dataOnly = false);
     Cart (const unsigned char* cartData, size_t size);
     ~Cart();
 

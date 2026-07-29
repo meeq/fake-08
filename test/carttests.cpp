@@ -271,3 +271,28 @@ TEST_CASE("Load text cart from memory") {
 
     delete cart;
 }
+// reload() only ever reads the cart rom, so loading a cart for one skips
+// everything that exists to build LuaString. That has to be the only
+// difference: the rom a data-only load produces must be byte-identical to
+// the one a full load produces, whatever the cart's file format.
+TEST_CASE("a data-only cart load skips the code and keeps the whole rom") {
+    auto compare = [](std::string path) {
+        Cart* full = new Cart(path, "carts");
+        Cart* data = new Cart(path, "carts", true);
+        REQUIRE_MESSAGE(full->LoadError == "", full->LoadError);
+        REQUIRE_MESSAGE(data->LoadError == "", data->LoadError);
+        CHECK(full->LuaString.length() > 0);
+        CHECK_EQ(data->LuaString, "");
+        CHECK_EQ(memcmp(&full->CartRom, &data->CartRom,
+                        sizeof(CartRomData)), 0);
+        delete full;
+        delete data;
+    };
+
+    SUBCASE("from .p8 text") {
+        compare("cartparsetest.p8");
+    }
+    SUBCASE("from a .p8.png, where the code is pxa-compressed") {
+        compare("cartparsetest.p8.png");
+    }
+}

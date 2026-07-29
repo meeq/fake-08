@@ -831,6 +831,8 @@ void Vm::CloseCart() {
     Logger_Write("resetting state\n");
     _targetFps = 60;
     _picoFrameCount = 0;
+    //the next game's carts are different files under the same names
+    clearReloadCache();
 }
 
 void Vm::QueueCartChange(std::string filename){
@@ -1249,6 +1251,51 @@ void Vm::vm_reload(int destaddr, int sourceaddr, int len, Cart* cart){
     memcpy(&_memory->data[destaddr], &cart->CartRom.data[sourceaddr], len);
 }
 
+void Vm::clearReloadCache(){
+    for (int i = 0; i < kReloadCacheSlots; i++) {
+        _reloadCache[i].key.clear();
+        _reloadCache[i].used = 0;
+    }
+    _reloadCacheClock = 0;
+}
+
+// The rom of the cart named, parsed at most once however many times a
+// running cart reloads from it. Returns nullptr if it cannot be loaded.
+const CartRomData* Vm::reloadSource(const string& filename){
+    for (int i = 0; i < kReloadCacheSlots; i++) {
+        if (_reloadCache[i].used > 0 && _reloadCache[i].key == filename) {
+            _reloadCache[i].used = ++_reloadCacheClock;
+            return &_reloadCache[i].rom;
+        }
+    }
+
+    //miss: parse it, but without its Lua -- reload never reads that
+    Cart* cart = new Cart(filename, _host->getCartDirectory(), true);
+    if (cart->LoadError.length() > 0) {
+        //Say so. A reload that finds nothing leaves the destination as it
+        //was, so the only symptom is data that never arrives -- a level's
+        //graphics silently missing -- with nothing in the log to chase.
+        Logger_Write("reload from '%s' failed: %s\n",
+            filename.c_str(), cart->LoadError.c_str());
+        delete cart;
+        return nullptr;
+    }
+
+    //evict the least recently used slot; empty slots have used == 0
+    int slot = 0;
+    for (int i = 1; i < kReloadCacheSlots; i++) {
+        if (_reloadCache[i].used < _reloadCache[slot].used) {
+            slot = i;
+        }
+    }
+    memcpy(&_reloadCache[slot].rom, &cart->CartRom, sizeof(CartRomData));
+    _reloadCache[slot].key = filename;
+    _reloadCache[slot].used = ++_reloadCacheClock;
+    delete cart;
+
+    return &_reloadCache[slot].rom;
+}
+
 void Vm::vm_reload(int destaddr, int sourceaddr, int len, string filename){
     if (len <= 0) {
         return;
@@ -1265,33 +1312,27 @@ void Vm::vm_reload(int destaddr, int sourceaddr, int len, string filename){
         //invalid length address
         return;
     }
-
-    Cart* cart = _loadedCart;
-    bool multicart = false;
-
-    if (filename.length() > 0) {
-        cart = new Cart(filename, _host->getCartDirectory());
-        if (cart->LoadError.length() > 0) {
-            //error, can't load cart
-            //todo: see what kind of error pico 8 throws, emulate
-            //Say so. A reload that finds nothing leaves the destination as it
-            //was, so the only symptom is data that never arrives -- a level's
-            //graphics silently missing -- with nothing in the log to chase.
-            Logger_Write("reload from '%s' failed: %s\n",
-                filename.c_str(), cart->LoadError.c_str());
-            delete cart;
-
+    if (sourceaddr + len > (int)sizeof(CartRomData)) {
+        //the cart rom ends at 0x4300, and nothing said so until now: the
+        //read ran on into whatever followed CartRom in memory
+        len = (int)sizeof(CartRomData) - sourceaddr;
+        if (len <= 0) {
             return;
         }
-
-        multicart = true;
     }
 
-    vm_reload(destaddr, sourceaddr, len, cart);
-
-    if (multicart) {
-        delete cart;
+    if (filename.length() > 0) {
+        const CartRomData* rom = reloadSource(filename);
+        if (rom == nullptr) {
+            //error, can't load cart
+            //todo: see what kind of error pico 8 throws, emulate
+            return;
+        }
+        memcpy(&_memory->data[destaddr], &rom->data[sourceaddr], len);
+        return;
     }
+
+    vm_reload(destaddr, sourceaddr, len, _loadedCart);
 }
 
 void Vm::vm_memset(int destaddr, uint8_t val, int len){
