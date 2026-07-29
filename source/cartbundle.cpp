@@ -60,8 +60,14 @@ bool loadPod(const uint8_t* data, size_t size, std::string* err) {
         }
         std::string name(nameField, nameLen);
 
+        // Subtract rather than add: contentSize comes straight off the wire,
+        // and size_t is 32-bit on N64 (mips64-elf -mabi=o64) but 64-bit on the
+        // desktop hosts the tests run on. A corrupt size near 0xffffffff makes
+        // contentOffset + contentSize wrap to something small there and only
+        // there, sliding a wildly out-of-bounds read past this very check.
+        // contentOffset <= size is guaranteed by the loop condition above.
         size_t contentOffset = offset + entryHeaderSize;
-        if (contentOffset + contentSize > size) {
+        if (contentSize > size - contentOffset) {
             clear();
             return fail(err, "pod entry '" + name + "' runs past the end");
         }

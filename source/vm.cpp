@@ -1319,16 +1319,20 @@ void Vm::vm_memcpy(int destaddr, int sourceaddr, int len){
     memcpy(&_memory->data[destaddr], &_memory->data[sourceaddr], len);
 }
 
+//The two rng words are also RAM at 0x5f44 and 0x5f48, and carts peek4/poke4
+//them to snapshot or force the sequence. Which word lives at which address is
+//therefore observable, and ours were the wrong way round: the stream matched
+//real PICO-8 exactly, but a cart reading 0x5f44 got the word PICO-8 keeps at
+//0x5f48. Named by address here, and pinned by the oracle test in vmtests.cpp.
+//(Step through locals rather than a pointer -- picoLE stores bytes.)
 void Vm::update_prng()
 {
-    //rngState is stored little-endian (it is also RAM at 0x5f44, which carts
-    //read with peek4), so step it through locals rather than through a pointer
-    uint32_t s0 = _memory->hwState.rngState[0];
-    uint32_t s1 = _memory->hwState.rngState[1];
-    s1 = s0 + ((s1 >> 16) | (s1 << 16));
-    s0 += s1;
-    _memory->hwState.rngState[0] = s0;
-    _memory->hwState.rngState[1] = s1;
+    uint32_t at5f44 = _memory->hwState.rngState[0];
+    uint32_t at5f48 = _memory->hwState.rngState[1];
+    at5f44 = at5f48 + ((at5f44 >> 16) | (at5f44 << 16));
+    at5f48 += at5f44;
+    _memory->hwState.rngState[0] = at5f44;
+    _memory->hwState.rngState[1] = at5f48;
 }
 
 fix32 Vm::api_rnd()
@@ -1339,16 +1343,16 @@ fix32 Vm::api_rnd()
 fix32 Vm::api_rnd(fix32 in_range)
 {
     update_prng();
-    uint32_t b = _memory->hwState.rngState[1];
+    uint32_t b = _memory->hwState.rngState[0];
     uint32_t range = in_range.bits();
     return fix32::frombits(range > 0 ? b % range : 0);
 }
 
 void Vm::api_srand(fix32 seed)
 {
-    uint32_t s0 = seed ? seed.bits() : 0xdeadbeef;
-    _memory->hwState.rngState[0] = s0;
-    _memory->hwState.rngState[1] = s0 ^ 0xbead29ba;
+    uint32_t seedBits = seed ? seed.bits() : 0xdeadbeef;
+    _memory->hwState.rngState[1] = seedBits;
+    _memory->hwState.rngState[0] = seedBits ^ 0xbead29ba;
     for (int i = 0; i < 32; ++i) {
         update_prng();
     }

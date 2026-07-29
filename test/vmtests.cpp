@@ -58,6 +58,36 @@ TEST_CASE("multi-byte registers are stored the way a cart reads them") {
     delete host;
 }
 
+// Oracle: real PICO-8 0.2.7 running test/carts/hwdump.p8, which drives these
+// registers through the API and printh's the raw bytes of 0x5f00-0x5f7f. Both
+// halves matter and only one of them was right -- the rnd() stream already
+// matched exactly, but the two state words sat at each other's address, so a
+// cart snapshotting the sequence with peek4(0x5f44) read the wrong one.
+TEST_CASE("srand leaves the rng state where PICO-8 leaves it") {
+    StubHost* host = new StubHost();
+    Vm* vm = new Vm(host);
+
+    vm->api_srand(fix32(12345));
+
+    // pico-8: "api 0x5f40 00000000 b771ec5a 0c17d128 00000000"
+    const uint8_t expected[8] = {0xb7, 0x71, 0xec, 0x5a, 0x0c, 0x17, 0xd1, 0x28};
+    for (int i = 0; i < 8; i++) {
+        CHECK_EQ((int)vm->vm_peek(0x5f44 + i), (int)expected[i]);
+    }
+
+    // and the stream itself, which was already correct and must stay so.
+    // pico-8: "rnd 0x0268.ec81 0x03d6.0866 0x0068.79e2 ..." after srand(42)
+    vm->api_srand(fix32(42));
+    const int32_t stream[3] = {0x0268ec81, 0x03d60866, 0x006879e2};
+    for (int i = 0; i < 3; i++) {
+        CHECK_EQ(vm->api_rnd(fix32(1000)).bits(), stream[i]);
+    }
+
+    vm->CloseCart();
+    delete vm;
+    delete host;
+}
+
 TEST_CASE("Vm memory functions") {
     StubHost* stubHost = new StubHost();
     PicoRam* memory = new PicoRam();

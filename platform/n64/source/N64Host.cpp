@@ -121,10 +121,15 @@ static void probeDirectBootPod() {
             (uint32_t)win[delta + 8] | ((uint32_t)win[delta + 9] << 8) |
             ((uint32_t)win[delta + 10] << 16) |
             ((uint32_t)win[delta + 11] << 24);
-        offset += kEntryHeaderSize + contentSize;
-        assertf(offset <= kDirectBootMaxSize,
+        //Check before adding, not after. size_t is 32 bits here, contentSize
+        //comes straight off the cartridge, and offset + kEntryHeaderSize +
+        //contentSize wraps for a corrupt size near 0xffffffff -- which would
+        //land the sum back under the cap and wave the entry through.
+        assertf(offset + kEntryHeaderSize <= kDirectBootMaxSize &&
+                contentSize <= kDirectBootMaxSize - offset - kEntryHeaderSize,
             "direct-boot pod entry %lu runs past the %u-byte payload cap",
             (unsigned long)entry, (unsigned)kDirectBootMaxSize);
+        offset += kEntryHeaderSize + contentSize;
     }
 
     size_t total = offset;

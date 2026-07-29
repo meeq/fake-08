@@ -170,6 +170,20 @@ TEST_CASE("pod parsing rejects garbage and skips non-cart entries") {
         CHECK_EQ(CartBundle::cartCount(), 0);
     }
 
+    SUBCASE("an entry size that would overflow the bounds check is rejected") {
+        // A corrupt size near the top of its range makes offset + contentSize
+        // wrap where size_t is 32 bits -- N64's ABI, not the host's -- landing
+        // the sum back inside the pod and waving a wildly out-of-range read
+        // through. The check subtracts instead of adding, so this is rejected
+        // on any word size; only a 32-bit host can prove it the hard way.
+        auto pod = buildPod({{"a.p8", textCart("function _update() end")}});
+        const size_t sizeField = 0x4c + 8;
+        pod[sizeField + 0] = 0xf0; pod[sizeField + 1] = 0xff;
+        pod[sizeField + 2] = 0xff; pod[sizeField + 3] = 0xff;
+        CHECK_FALSE(CartBundle::loadPod(pod.data(), pod.size(), &err));
+        CHECK_EQ(CartBundle::cartCount(), 0);
+    }
+
     SUBCASE("unnamed system entries are skipped") {
         auto pod = buildPod({
             {"", {1, 2, 3, 4}},
