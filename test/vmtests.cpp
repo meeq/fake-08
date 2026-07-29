@@ -1305,3 +1305,33 @@ TEST_CASE("switching carts gives the previous cart's Lua memory back") {
     delete vm;
     delete host;
 }
+
+// The other half of the contract, and the one that is easy to get wrong in
+// the comments: when the cart itself calls load(), its memory CANNOT come
+// back at that moment. The calling cart is suspended in the C frame below
+// CloseCart, so its coroutine is still a GC root (the main thread's stack
+// holds it as the in-progress coresume argument) and so is its sandbox,
+// through the _ENV upvalue of the function running there. Forcing a
+// collection there would walk the whole heap and free none of it, which is
+// why releaseCartLuaMemory declines. What must hold instead is that the
+// memory comes back on the following tick, once the replacement coroutine is
+// installed and the old one has run out.
+TEST_CASE("a cart that load()s another gives its memory back a tick later") {
+    Host* host = new Host();
+    Vm* vm = new Vm(host);
+
+    vm->LoadCart("memhog_c.p8");
+    vm->vm_run();
+    vm->Step(); // _init parks about 3MB, then calls load()
+
+    CHECK(vm->ExecuteLuaGlobal(luaCheck("collectgarbage('count') > 2048")));
+
+    vm->Step(); // the deferred collection runs here, before cart B's tick
+
+    CHECK(vm->ExecuteLuaGlobal(luaCheck("collectgarbage('count') < 1024")));
+    CHECK(vm->ExecuteLuaGlobal(luaCheck("__cart_sandbox.loaded_b")));
+
+    vm->CloseCart();
+    delete vm;
+    delete host;
+}

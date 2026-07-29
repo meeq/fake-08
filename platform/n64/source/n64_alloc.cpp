@@ -23,26 +23,29 @@
 
 #include <cstddef>
 #include <cstdlib>
+#include <malloc.h>   // memalign, for the over-aligned new
 #include <new>
 
 #include <libdragon.h>
 
 extern "C" {
-extern char *__malloc_max_sbrked_mem;
+// newlib mallocr.c's own accounting, renamed by its INTERNAL_NEWLIB block.
+// The types are not interchangeable even though both are 4 bytes here: the
+// first is `unsigned long max_sbrked_mem`, a byte count, and only the second
+// is `char *sbrk_base`.
+extern unsigned long __malloc_max_sbrked_mem;
 extern char *__malloc_sbrk_base;
 }
 
 namespace {
 
-void *allocateOrReport(size_t size)
+void *allocateOrReport(void *p, size_t size)
 {
-    // malloc(0) may legitimately return null; operator new must not.
-    void *p = malloc(size != 0 ? size : 1);
     if (p != nullptr) {
         return p;
     }
 
-    unsigned const taken = (unsigned)(size_t)__malloc_max_sbrked_mem;
+    unsigned const taken = (unsigned)__malloc_max_sbrked_mem;
     unsigned const base = (unsigned)(size_t)__malloc_sbrk_base;
     debugf("out of memory: new(%u) failed with %u bytes of heap taken\n",
         (unsigned)size, taken);
@@ -61,28 +64,66 @@ void *allocateOrReport(size_t size)
     abort();
 }
 
+// malloc(0) may legitimately return null; operator new must not.
+inline void *plainAlloc(size_t size) { return malloc(size != 0 ? size : 1); }
+
+inline void *alignedAlloc(size_t size, size_t align)
+{
+    return memalign(align, size != 0 ? size : 1);
+}
+
 } // namespace
 
-void *operator new(size_t size) { return allocateOrReport(size); }
-void *operator new[](size_t size) { return allocateOrReport(size); }
+void *operator new(size_t size) { return allocateOrReport(plainAlloc(size), size); }
+void *operator new[](size_t size) { return allocateOrReport(plainAlloc(size), size); }
+
+// The over-aligned forms have to be replaced too, or a `new` of a type with a
+// bigger alignment requirement than the default would go to libstdc++'s own
+// aligned new -- which still throws, reintroducing the exact crash this file
+// exists to remove, just on a path nobody would think to look at. Nothing in
+// FAKE-08 heap-allocates an over-aligned type today; the alignment work in
+// AudioRsp.cpp is all static storage.
+void *operator new(size_t size, std::align_val_t align)
+{
+    return allocateOrReport(alignedAlloc(size, (size_t)align), size);
+}
+void *operator new[](size_t size, std::align_val_t align)
+{
+    return allocateOrReport(alignedAlloc(size, (size_t)align), size);
+}
 
 // The nothrow forms mean what they say: the caller is prepared for null, so
 // they must not take the fatal path.
 void *operator new(size_t size, const std::nothrow_t &) noexcept
 {
-    return malloc(size != 0 ? size : 1);
+    return plainAlloc(size);
 }
 void *operator new[](size_t size, const std::nothrow_t &) noexcept
 {
-    return malloc(size != 0 ? size : 1);
+    return plainAlloc(size);
+}
+void *operator new(size_t size, std::align_val_t align, const std::nothrow_t &) noexcept
+{
+    return alignedAlloc(size, (size_t)align);
+}
+void *operator new[](size_t size, std::align_val_t align, const std::nothrow_t &) noexcept
+{
+    return alignedAlloc(size, (size_t)align);
 }
 
 // Replacing new without replacing delete would pair our malloc'd blocks with
 // libstdc++'s deallocator. They happen to agree today; relying on that is not
-// worth the eight lines.
+// worth the lines. newlib's free accepts a memalign'd block, so the aligned
+// forms need no separate deallocator.
 void operator delete(void *p) noexcept { free(p); }
 void operator delete[](void *p) noexcept { free(p); }
 void operator delete(void *p, size_t) noexcept { free(p); }
 void operator delete[](void *p, size_t) noexcept { free(p); }
 void operator delete(void *p, const std::nothrow_t &) noexcept { free(p); }
 void operator delete[](void *p, const std::nothrow_t &) noexcept { free(p); }
+void operator delete(void *p, std::align_val_t) noexcept { free(p); }
+void operator delete[](void *p, std::align_val_t) noexcept { free(p); }
+void operator delete(void *p, size_t, std::align_val_t) noexcept { free(p); }
+void operator delete[](void *p, size_t, std::align_val_t) noexcept { free(p); }
+void operator delete(void *p, std::align_val_t, const std::nothrow_t &) noexcept { free(p); }
+void operator delete[](void *p, std::align_val_t, const std::nothrow_t &) noexcept { free(p); }

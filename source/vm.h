@@ -86,6 +86,12 @@ class Vm {
     void clearReloadCache();
 
     bool loadCart(Cart* cart);
+    // Set only while a cart's own load() call is in flight; see
+    // releaseCartLuaMemory, which cannot free anything in that window.
+    bool _loadCalledFromRunningCart = false;
+    // Set when that window closes owing a collection, paid at the next Step.
+    bool _luaCollectionDeferred = false;
+    void dropCartSandboxRefs();
     void releaseCartLuaMemory();
     void saveCurrentCartData();
     void vm_reload(int destaddr, int sourceaddr, int len, Cart* cart);
