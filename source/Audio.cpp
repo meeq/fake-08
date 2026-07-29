@@ -34,6 +34,15 @@
 // rotates per fill so it cannot lock onto a periodicity in the material.
 namespace {
     struct AudioStageProfile {
+        // `state` is the sum of the five st_* fields below; it is subdivided
+        // because 71-76% of a fill lands in it and "the state machine" is not
+        // an actionable answer. One mark per structural block of the channel
+        // loop, so each names something that could be hoisted or cut.
+        uint32_t st_music;   // music pattern advance + starting a music sfx
+        uint32_t st_main;    // update_sfx_state_fixed for the channel's own sfx
+        uint32_t st_custom;  // custom-instrument restart + its second update
+        uint32_t st_fade;    // harsh-change detection and the fade ramp
+        uint32_t st_fx;      // reverb/dampen decode and the hw fx registers
         uint32_t state;   // music/sfx state machine, note lookup, phase advance
         uint32_t synth;   // get_synth_sample_fixed (oscillator + detune + volume)
         uint32_t reverb;  // the two per-channel delay-line ring buffers
@@ -1585,6 +1594,8 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 channel_state.sfx_music = -1;
             }
 
+            AUDIO_STAGE_MARK(st_music);
+
             z8::fixed_synth_param& last_synth = channel_state.last_synth;
             z8::fixed_synth_param new_synth;
             new_synth.phi = last_synth.phi;
@@ -1599,6 +1610,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 // update main sfx
                 update_sfx_state_fixed(channel_state.main_sfx, new_synth, FIXED16_ONE, channel_state.length,
                                 channel_state.is_music, channel_state.can_loop, half_rate, rate_denom);
+                AUDIO_STAGE_MARK(st_main);
 
                 bool restart_custom = new_synth.instrument != channel_state.last_main_instrument ||
                                       new_synth.key != channel_state.last_main_key;
@@ -1629,7 +1641,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                         update_sfx_state_fixed(channel_state.custom_sfx, new_synth, freq_factor, 0, false, true, half_rate, rate_denom);
                         new_synth.volume = fixed16_mul(new_synth.volume, main_sfx_volume);
                     }
-                    AUDIO_STAGE_MARK(state);
+                    AUDIO_STAGE_MARK(st_custom);
                     value = get_synth_sample_fixed(new_synth);
                     AUDIO_STAGE_MARK(synth);
                 }
@@ -1662,7 +1674,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             {
                 channel_state.fade_synth.phi = channel_state.fade_synth.phi +
                     fixed16_div_int(channel_state.fade_synth.freq, rate_denom);
-                AUDIO_STAGE_MARK(state);
+                AUDIO_STAGE_MARK(st_fade);
                 fixed16_t value_fade = get_synth_sample_fixed(channel_state.fade_synth);
                 AUDIO_STAGE_MARK(synth);
 
@@ -1708,7 +1720,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             if (_memory->hwState.lowpass & (1 << (chan + 4))) chan_damp1_value = FIXED16_ONE;
             if (_memory->hwState.lowpass & (1 << chan)) chan_damp2_value = FIXED16_ONE;
 
-            AUDIO_STAGE_MARK(state);
+            AUDIO_STAGE_MARK(st_fx);
 
             // One ring, two taps (see sfxChannel_fixed). The long tap is the
             // entry about to be overwritten -- 732 samples old -- and the
@@ -1859,15 +1871,20 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         // Per channel-sample, since that is the unit of work an RSP kernel
         // would replace: four channels are rendered for every output sample.
         uint32_t const units = p.units ? p.units : 1;
-        uint32_t const total = p.state + p.synth + p.reverb + p.filter;
+        uint32_t const state = p.state + p.st_music + p.st_main + p.st_custom
+                             + p.st_fade + p.st_fx;
+        uint32_t const total = state + p.synth + p.reverb + p.filter;
         debugf("audio stages (cycles/chan-sample): state=%lu synth=%lu reverb=%lu filter=%lu total=%lu\n",
-            p.state / units, p.synth / units, p.reverb / units, p.filter / units, total / units);
+            state / units, p.synth / units, p.reverb / units, p.filter / units, total / units);
+        debugf("audio state split (cycles/chan-sample): music=%lu main=%lu custom=%lu fade=%lu fx=%lu mix=%lu\n",
+            p.st_music / units, p.st_main / units, p.st_custom / units,
+            p.st_fade / units, p.st_fx / units, p.state / units);
         // Divide the total down first: these are whole-buffer cycle sums, so
         // multiplying one by 100 overflows 32 bits well before the percentage
         // is taken.
         uint32_t const pct = total / 100;
         debugf("audio stages (%% of fill): state=%lu%% synth=%lu%% reverb=%lu%% filter=%lu%%\n",
-            p.state / pct, p.synth / pct, p.reverb / pct, p.filter / pct);
+            state / pct, p.synth / pct, p.reverb / pct, p.filter / pct);
         s_audioStageProfile = AudioStageProfile{};
     }
 #endif
