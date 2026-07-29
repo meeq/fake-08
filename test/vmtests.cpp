@@ -1335,3 +1335,45 @@ TEST_CASE("a cart that load()s another gives its memory back a tick later") {
     delete vm;
     delete host;
 }
+
+// A cart handed over as bytes rather than a filename -- an N64 direct-boot
+// image (source/main.cpp) or a ROM from a libretro frontend -- used to leave
+// the VM with nothing running when it failed to parse. That was survivable
+// only because the previous cart's coroutine was still installed; once
+// CloseCart started releasing it, __z8_tick had nothing to resume and
+// returned -1 forever, which is a frozen screen with no error on it.
+TEST_CASE("a corrupt in-memory cart falls back to the menu, not a frozen VM") {
+    Host* host = new Host();
+    Vm* vm = new Vm(host);
+
+    unsigned char garbage[64];
+    memset(garbage, 0xa5, sizeof(garbage));
+    CHECK_FALSE(vm->LoadCart(garbage, sizeof(garbage), true));
+
+    // The bios cart is what should be running, and it should still be
+    // running several frames later rather than ticking on an empty VM.
+    CHECK_EQ(vm->CurrentCartFilename(), "__FAKE08-DEFAULT.p8");
+    vm->vm_run();
+    for (int i = 0; i < 5; i++) {
+        vm->Step();
+    }
+    CHECK(vm->ExecuteLuaGlobal(luaCheck("__z8_loop ~= nil")));
+    CHECK(vm->ExecuteLuaGlobal(luaCheck("costatus(__z8_loop) ~= 'dead'")));
+
+    vm->CloseCart();
+    delete vm;
+    delete host;
+}
+
+// main.cpp calls vm_run() unconditionally after the boot load, so a load that
+// left no cart used to take the null pointer straight into lua_pushstring.
+TEST_CASE("vm_run with no cart loaded returns instead of dereferencing null") {
+    Host* host = new Host();
+    Vm* vm = new Vm(host);
+
+    vm->vm_run();
+
+    CHECK_EQ(vm->CurrentCartFilename(), "");
+    delete vm;
+    delete host;
+}

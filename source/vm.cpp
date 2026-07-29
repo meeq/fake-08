@@ -572,9 +572,18 @@ bool Vm::LoadCart(const unsigned char* cartData, size_t size, bool loadBiosOnFai
     bool success = loadCart(cart);
 
     if (loadBiosOnFail && !success) {
-        CloseCart();
-        //todo: show an error message on the bios?
-        //LoadBiosCart();
+        // This has to actually load the bios, not just close. CloseCart now
+        // releases the outgoing cart's coroutine, so leaving nothing in its
+        // place means __z8_tick has nothing to resume and returns -1 for
+        // every frame from here on -- a frozen screen with no error on it.
+        // The path is live: source/main.cpp:116 boots an N64 direct-boot cart
+        // this way, and libretro.cpp:763 loads a frontend-supplied ROM this
+        // way, so a corrupt cart from either lands here.
+        delete cart;
+        if (_cartLoadError.length() == 0) {
+            _cartLoadError = "Cart data has no Lua code";
+        }
+        LoadBiosCart();
     }
 
     return success;
@@ -1601,9 +1610,15 @@ void Vm::update_buttons(bool consumeFrameInput) {
 // }
 
 void Vm::vm_run() {
-    // if (_loadedCart) {
-    //     loadCart(_loadedCart);
-    // }
+    // main.cpp calls this unconditionally after the boot load, and Step's
+    // cart-change block is the only caller that checks first. A load that
+    // failed leaves no cart, and the lua_pushstring below would then read
+    // through a null pointer -- a segfault on desktop, a TLB exception on
+    // N64, at boot, on nothing worse than a corrupt cart image.
+    if (_loadedCart == nullptr) {
+        Logger_Write("vm_run: no cart loaded, nothing to run\n");
+        return;
+    }
 
     //should combine this with other memory reset code
     _memory->Reset();
