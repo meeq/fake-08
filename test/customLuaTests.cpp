@@ -1235,3 +1235,59 @@ TEST_CASE("inext accepts a missing index") {
 
     lua_close(L);
 }
+
+// chr writes through a 64-byte buffer and joins the pieces, because the
+// 8192-byte buffer it used to declare cost an 8192-byte memset per call
+// under libdragon's -ftrivial-auto-var-init=pattern. So the cases worth
+// pinning are the chunk boundary, either side of it, and the byte values
+// that are not text.
+TEST_CASE("chr builds a string of any length") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    SUBCASE("one argument") {
+        REQUIRE_EQ(luaL_dostring(L, "return chr(65)"), LUA_OK);
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "A");
+    }
+
+    SUBCASE("no arguments give the empty string") {
+        REQUIRE_EQ(luaL_dostring(L, "return chr() == ''"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("several arguments") {
+        REQUIRE_EQ(luaL_dostring(L, "return chr(72,101,108,108,111)"), LUA_OK);
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "Hello");
+    }
+
+    SUBCASE("lengths around and well past the chunk boundary") {
+        for (int n : {63, 64, 65, 127, 128, 129, 700}) {
+            std::string const src =
+                "local t = {} for i = 1, " + std::to_string(n) +
+                " do t[i] = 65 + i % 26 end return chr(table.unpack(t))";
+            REQUIRE_MESSAGE(luaL_dostring(L, src.c_str()) == LUA_OK,
+                            lua_tostring(L, -1));
+            std::string expected;
+            for (int i = 1; i <= n; i++) {
+                expected += (char)(65 + i % 26);
+            }
+            size_t len = 0;
+            const char *got = lua_tolstring(L, -1, &len);
+            CHECK_EQ(std::string(got, len), expected);
+            lua_settop(L, 0);
+        }
+    }
+
+    SUBCASE("bytes that are not printable survive") {
+        REQUIRE_EQ(luaL_dostring(L, "return chr(0, 255, 128, 10)"), LUA_OK);
+        size_t len = 0;
+        const char *got = lua_tolstring(L, -1, &len);
+        REQUIRE_EQ(len, 4u);
+        CHECK_EQ((unsigned char)got[0], 0);
+        CHECK_EQ((unsigned char)got[1], 255);
+        CHECK_EQ((unsigned char)got[2], 128);
+        CHECK_EQ((unsigned char)got[3], 10);
+    }
+
+    lua_close(L);
+}
