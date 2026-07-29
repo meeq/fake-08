@@ -1119,8 +1119,13 @@ int peek(lua_State *L) {
         }
     }
 
-    // Ensure Lua stack has enough space for the values we're about to push
-    lua_checkstack(L, numToReturn);
+    // Lua guarantees LUA_MINSTACK free slots on entry to a C function, so the
+    // ordinary one-byte peek() needs no check; only a long run has to ask.
+    // The answer is now honoured too -- pushing 8192 values into a stack that
+    // refused to grow was writing off the end of it. See ord() in lpico8lib.c.
+    if (numToReturn > LUA_MINSTACK && !lua_checkstack(L, numToReturn)) {
+        return 0;
+    }
 
     for(int i = 0; i < numToReturn; i++) {
         uint8_t val = _vmForLuaApi->vm_peek(addr + i);

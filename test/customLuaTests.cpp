@@ -1291,3 +1291,68 @@ TEST_CASE("chr builds a string of any length") {
 
     lua_close(L);
 }
+
+// ord() is called once per byte by carts that unpack data through it, so it
+// used to spend a lua_checkstack on every single character. It now only asks
+// past LUA_MINSTACK -- and honours the answer, which the old code did not.
+TEST_CASE("ord reads a slice of a string") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    SUBCASE("no index reads the first character") {
+        REQUIRE_EQ(luaL_dostring(L, "return ord('abc') == 97"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("an index picks a character, as a number or as a string") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "return ord('abc', 2) == 98 and ord('abc', '2') == 98"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("a count returns that many, clamped to the string") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "local a = {ord('abc', 1, 3)}\n"
+            "local b = {ord('abc', 2, 10)}\n"
+            "return #a == 3 and a[3] == 99 and #b == 2 and b[2] == 99"),
+            LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("slices on both sides of the guaranteed stack space") {
+        for (int n : {19, 20, 21, 100, 5000}) {
+            std::string const len = std::to_string(n);
+            std::string const src =
+                "local s = string.rep('x', " + len + ")\n"
+                "local t = {ord(s, 1, " + len + ")}\n"
+                "return #t == " + len + " and t[1] == 120 and t[#t] == 120";
+            REQUIRE_MESSAGE(luaL_dostring(L, src.c_str()) == LUA_OK,
+                            lua_tostring(L, -1));
+            CHECK(lua_toboolean(L, -1));
+            lua_settop(L, 0);
+        }
+    }
+
+    SUBCASE("an index outside the string gives nothing") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "return select('#', ord('abc', 4)) == 0"
+            " and select('#', ord('abc', 0)) == 0"
+            " and select('#', ord('abc', 1, 0)) == 0"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("an index that is not a number gives nothing") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "return select('#', ord('abc', {})) == 0"), LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    SUBCASE("nil gives nil, and a number is read as its digits") {
+        REQUIRE_EQ(luaL_dostring(L,
+            "return ord(nil) == nil and ord() == nil and ord(123) == 49"),
+            LUA_OK);
+        CHECK(lua_toboolean(L, -1));
+    }
+
+    lua_close(L);
+}

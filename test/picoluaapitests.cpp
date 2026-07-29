@@ -385,6 +385,31 @@ TEST_CASE("api argument fetch") {
     CHECK(lua_toboolean(L, -1));
   }
 
+  SUBCASE("peek returns a long run whole") {
+    // peek used to call lua_checkstack on every call and throw the answer
+    // away. It now only asks past LUA_MINSTACK, where Lua's own guarantee
+    // runs out -- so a run that crosses that boundary is the case to pin,
+    // and a refusal must return nothing rather than push past the stack.
+    for (int i = 0; i < 25; i++) {
+      lua_settop(L, 0);
+      lua_pushnumber(L, 0x1000 + i);
+      lua_pushnumber(L, i + 1);
+      poke(L);
+    }
+
+    lua_settop(L, 0);
+    lua_pushnumber(L, 0x1000);
+    lua_pushnumber(L, 25);
+    REQUIRE_EQ(peek(L), 25);
+    CHECK_EQ((int) lua_tonumber(L, -25), 1);
+    CHECK_EQ((int) lua_tonumber(L, -1), 25);
+
+    lua_settop(L, 0);
+    lua_pushnumber(L, 0x1000);
+    REQUIRE_EQ(peek(L), 1);
+    CHECK_EQ((int) lua_tonumber(L, -1), 1);
+  }
+
   lua_close(L);
   delete vm;
   delete audio;
