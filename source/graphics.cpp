@@ -1656,49 +1656,104 @@ std::tuple<int, int> Graphics::drawCharacterFromBytes(
 		}
 	}
 
-	//possible todo: check perf if this is better than doing it in the other loop (m)
-	// if (bgColor != 0) {
-	// 	uint8_t prevPenColor = _memory->drawState.color;
-	// 	rectfill(x-1, y-1, x + charWidth*wFactor - 1, y + charHeight*hFactor - 1, bgColor);
-	// 	_memory->drawState.color = prevPenColor;
-	// }
+	std::tuple<int, int> retVal (extraCharWidth, extraCharHeight);
+
 	fgColor &= 0x0f;
 	bgColor &= 0x0f;
 
 	// Font data is always 8 bytes per character (8 rows of 8 pixels), even if charHeight or charWidth > 8
 	// Rows/Cols beyond 8 should be blank (charHeight > 8 affects line spacing, not glyph size)
 	const int maxFontDataRows = 8;
-	
-	for (int relDestY = 0; relDestY < charHeight * hFactor; relDestY++) {
-		for(int relDestX = 0; relDestX < charWidth * wFactor; relDestX++) {
-			// Only read from font data if within the 8x8 limit
-			int fontRow = relDestY / hFactor;
-			int fontCol = relDestX / wFactor;
-			if ((fontRow >= maxFontDataRows || fontCol >= maxFontDataRows)) {
+	//wFactor and hFactor are only ever 1 or 2, so the per-pixel divides by
+	//them -- two hardware divides on VR4300, ~37 cycles apiece -- are shifts
+	const int wShift = wFactor - 1;
+	const int hShift = hFactor - 1;
+	//a glyph never draws past its 8x8 of font data, whatever the char metrics say
+	const int destW = min(charWidth * wFactor, maxFontDataRows << wShift);
+	const int destH = min(charHeight * hFactor, maxFontDataRows << hShift);
+
+	auto &drawState = _memory->drawState;
+	//clip the whole glyph once instead of testing every pixel. The screen
+	//bound is belt and braces: clip() clamps to 128, but a cart can poke
+	//0x5f20-0x5f23 past it, and then the old per-pixel path wrote outside
+	//the frame buffer.
+	const int rx0 = max(0, (int)drawState.clip_xb - x);
+	const int rx1 = min(min(destW, (int)drawState.clip_xe - x), 128 - x);
+	const int ry0 = max(0, (int)drawState.clip_yb - y);
+	const int ry1 = min(min(destH, (int)drawState.clip_ye - y), 128 - y);
+	if (rx0 >= rx1 || ry0 >= ry1) {
+		return retVal;
+	}
+
+	//at most 16 dest columns, so at most 9 screen bytes
+	const int firstByte = (x + rx0) >> 1;
+	const int nBytes = ((x + rx1 - 1) >> 1) - firstByte + 1;
+	const uint32_t colRange = ((1u << rx1) - 1) & ~((1u << rx0) - 1);
+
+	// One stamp per glyph row: the nibbles to write, and a mask of which
+	// nibbles the row owns. Tall mode repeats each row and stripey mode
+	// blanks every other one, so at most nine distinct rows exist -- build
+	// each the first time it is needed, then the blit is a byte at a time.
+	const int blankSlot = maxFontDataRows;
+	uint8_t stampVal[maxFontDataRows + 1][9];
+	uint8_t stampMask[maxFontDataRows + 1][9];
+	bool stampBuilt[maxFontDataRows + 1] = { false };
+
+	auto buildStamp = [&](int slot, uint8_t rowBits) {
+		//expand the row's 8 font columns into up to 16 destination columns
+		uint32_t on = 0;
+		for (int fontCol = 0; fontCol < maxFontDataRows; fontCol++) {
+			if (!(BITMASK(fontCol) & rowBits)) {
 				continue;
 			}
-			bool on = BITMASK(fontCol) & chBytes[fontRow];
-			on &= hFactor == 1 || !evenPxOnly || (relDestY % 2 == 0);
-			on &= wFactor == 1 || !evenPxOnly || (relDestX % 2 == 0);
-
-			int absDestX = x + relDestX;
-			int absDestY = y + relDestY;
-
-			if (isWithinClip(absDestX, absDestY)) {
-				if (invertColors) {
-					on = !on;
-				}
-				
-			if (on) {
-				setPixelNibble(absDestX, absDestY, fgColor, screenBuffer);			
-			} else if (solidBg) {
-				setPixelNibble(absDestX, absDestY, bgColor, screenBuffer);
+			const int base = fontCol << wShift;
+			on |= 1u << base;
+			//wide mode doubles each column, unless stripey drops the odd half
+			if (wFactor == 2 && !evenPxOnly) {
+				on |= 2u << base;
 			}
+		}
+		const uint32_t fg = (invertColors ? ~on : on) & colRange;
+		const uint32_t bg = solidBg ? (colRange & ~fg) : 0;
+
+		for (int b = 0; b < nBytes; b++) {
+			//low nibble is the even screen pixel, high nibble the odd one
+			const int relLo = ((firstByte + b) << 1) - x;
+			const int relHi = relLo + 1;
+			uint8_t val = 0;
+			uint8_t mask = 0;
+			if (relLo >= 0) {
+				if ((fg >> relLo) & 1) { val |= fgColor; mask |= 0x0f; }
+				else if ((bg >> relLo) & 1) { val |= bgColor; mask |= 0x0f; }
+			}
+			if ((fg >> relHi) & 1) { val |= (uint8_t)(fgColor << 4); mask |= 0xf0; }
+			else if ((bg >> relHi) & 1) { val |= (uint8_t)(bgColor << 4); mask |= 0xf0; }
+			stampVal[slot][b] = val;
+			stampMask[slot][b] = mask;
+		}
+		stampBuilt[slot] = true;
+	};
+
+	for (int relDestY = ry0; relDestY < ry1; relDestY++) {
+		const int fontRow = relDestY >> hShift;
+		const bool stripedRow = evenPxOnly && hFactor == 2 && (relDestY & 1);
+		const int slot = stripedRow ? blankSlot : fontRow;
+		if (!stampBuilt[slot]) {
+			buildStamp(slot, stripedRow ? 0 : chBytes[fontRow]);
+		}
+
+		uint8_t *row = screenBuffer + ((y + relDestY) << 6) + firstByte;
+		const uint8_t *val = stampVal[slot];
+		const uint8_t *mask = stampMask[slot];
+		for (int b = 0; b < nBytes; b++) {
+			//a byte the glyph owns outright is a plain store, no read needed
+			if (mask[b] == 0xff) {
+				row[b] = val[b];
+			} else if (mask[b]) {
+				row[b] = (row[b] & ~mask[b]) | val[b];
 			}
 		}
 	}
-
-	std::tuple<int, int> retVal (extraCharWidth, extraCharHeight);
 
 	return retVal;
 }

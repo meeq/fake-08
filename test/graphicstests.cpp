@@ -3265,3 +3265,170 @@ TEST_CASE("stretch blitter matches the legacy per-pixel implementation") {
 
     delete graphics;
 }
+
+// The glyph blitter as it was before the stamp rewrite: a setPixelNibble
+// call per pixel, a clip test per pixel, and two divides per pixel to undo
+// the wide/tall factors. Kept verbatim as the oracle for what every
+// combination of print modes still has to produce.
+static void referenceGlyphBlit(
+    PicoRam &ram, uint8_t *screen, const uint8_t *chBytes,
+    int x, int y, uint8_t fgColor, uint8_t bgColor,
+    uint8_t printMode, uint8_t charWidth, uint8_t charHeight)
+{
+    auto &ds = ram.drawState;
+    x -= ds.camera_x;
+    y -= ds.camera_y;
+
+    int wFactor = 1, hFactor = 1;
+    bool evenPxOnly = false, invertColors = false, solidBg = false;
+    if ((printMode & PRINT_MODE_ON) == PRINT_MODE_ON) {
+        if ((printMode & PRINT_MODE_WIDE) == PRINT_MODE_WIDE) wFactor = 2;
+        if ((printMode & PRINT_MODE_TALL) == PRINT_MODE_TALL) hFactor = 2;
+        if ((printMode & PRINT_MODE_STRIPEY) == PRINT_MODE_STRIPEY) evenPxOnly = true;
+        if ((printMode & PRINT_MODE_INVERTED) == PRINT_MODE_INVERTED) invertColors = true;
+        if ((printMode & PRINT_MODE_SOLID_BG) == PRINT_MODE_SOLID_BG) solidBg = true;
+    }
+    fgColor &= 0x0f;
+    bgColor &= 0x0f;
+
+    for (int relDestY = 0; relDestY < charHeight * hFactor; relDestY++) {
+        for (int relDestX = 0; relDestX < charWidth * wFactor; relDestX++) {
+            const int fontRow = relDestY / hFactor;
+            const int fontCol = relDestX / wFactor;
+            if (fontRow >= 8 || fontCol >= 8) continue;
+            bool on = (1 << fontCol) & chBytes[fontRow];
+            on &= hFactor == 1 || !evenPxOnly || (relDestY % 2 == 0);
+            on &= wFactor == 1 || !evenPxOnly || (relDestX % 2 == 0);
+
+            const int ax = x + relDestX, ay = y + relDestY;
+            if (ax < ds.clip_xb || ax >= ds.clip_xe) continue;
+            if (ay < ds.clip_yb || ay >= ds.clip_ye) continue;
+            if (invertColors) on = !on;
+
+            uint8_t c;
+            if (on) c = fgColor;
+            else if (solidBg) c = bgColor;
+            else continue;
+            uint8_t *p = &screen[(ay << 6) | (ax >> 1)];
+            *p = (ax & 1) ? (uint8_t)((*p & 0x0f) | (c << 4))
+                          : (uint8_t)((*p & 0xf0) | c);
+        }
+    }
+}
+
+TEST_CASE("glyph blitter matches the legacy per-pixel implementation") {
+    std::string fontdata = get_font_data();
+    PicoRam picoRam;
+    picoRam.Reset();
+    Graphics* graphics = new Graphics(fontdata, &picoRam);
+    graphics->cls();
+
+    uint32_t rng = 0x1D0C5A11u;
+    auto next = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 16; };
+
+    // the five mode bits the blitter reads; cycled by trial so all 32
+    // combinations appear, since the modes interact (stripey only bites
+    // under wide/tall, invert decides which pixels a solid bg claims)
+    static const uint8_t modeBits[] = {
+        PRINT_MODE_WIDE, PRINT_MODE_TALL, PRINT_MODE_STRIPEY,
+        PRINT_MODE_INVERTED, PRINT_MODE_SOLID_BG,
+    };
+
+    uint8_t refScreen[128 * 64];
+    uint8_t chBytes[8];
+
+    for (int trial = 0; trial < 400; trial++) {
+        for (int i = 0; i < 128 * 64; i++) {
+            picoRam.screenBuffer[i] = (uint8_t)next();
+        }
+        for (int i = 0; i < 8; i++) {
+            //all-set and all-clear rows too, so whole-byte stores get exercised
+            chBytes[i] = trial % 9 == 0 ? 0xff
+                       : trial % 9 == 1 ? 0x00
+                       : (uint8_t)next();
+        }
+
+        auto &ds = picoRam.drawState;
+        ds.camera_x = (int16_t)((int)(next() % 41) - 20);
+        ds.camera_y = (int16_t)((int)(next() % 41) - 20);
+        if (trial % 3 == 0) {
+            ds.clip_xb = 0; ds.clip_yb = 0; ds.clip_xe = 128; ds.clip_ye = 128;
+        } else {
+            ds.clip_xb = next() % 64; ds.clip_xe = ds.clip_xb + 1 + next() % 64;
+            ds.clip_yb = next() % 64; ds.clip_ye = ds.clip_yb + 1 + next() % 64;
+        }
+
+        memcpy(refScreen, picoRam.screenBuffer, sizeof(refScreen));
+
+        //every 33rd trial sets the mode bits without PRINT_MODE_ON, which
+        //has to leave every one of them inert
+        uint8_t printMode = (trial % 33 == 0) ? 0 : PRINT_MODE_ON;
+        for (int b = 0; b < 5; b++) {
+            if ((trial >> b) & 1) printMode |= modeBits[b];
+        }
+        const int x = (int)(next() % 160) - 20;
+        const int y = (int)(next() % 160) - 20;
+        const uint8_t fg = next() & 0x0f;
+        const uint8_t bg = next() & 0x0f;
+        //sizes run past the 8x8 of font data, where nothing may be drawn
+        const uint8_t cw = next() % 12;
+        const uint8_t chh = next() % 14;
+
+        graphics->drawCharacterFromBytes(chBytes, x, y, fg, bg, printMode, cw, chh);
+        referenceGlyphBlit(picoRam, refScreen, chBytes, x, y, fg, bg, printMode, cw, chh);
+
+        const bool matchesReference =
+            memcmp(refScreen, picoRam.screenBuffer, sizeof(refScreen)) == 0;
+        if (!matchesReference) {
+            MESSAGE("glyph trial " << trial << " at(" << x << "," << y << ") "
+                << (int)cw << "x" << (int)chh << " mode " << (int)printMode
+                << " fg " << (int)fg << " bg " << (int)bg
+                << " camera(" << (int)ds.camera_x << "," << (int)ds.camera_y << ")");
+        }
+        CHECK(matchesReference);
+    }
+
+    delete graphics;
+}
+
+// clip() clamps to the screen, but nothing stops a cart poking 0x5f20-0x5f23
+// past it. The old per-pixel path trusted those bytes and let setPixelNibble
+// walk off the end of the frame buffer; the rewrite bounds the glyph to the
+// 128x128 screen as well as to the clip rect.
+TEST_CASE("a poked clip rect cannot push a glyph outside the frame buffer") {
+    std::string fontdata = get_font_data();
+    PicoRam picoRam;
+    picoRam.Reset();
+    Graphics* graphics = new Graphics(fontdata, &picoRam);
+    graphics->cls(0);
+
+    uint8_t chBytes[8];
+    memset(chBytes, 0xff, sizeof(chBytes));
+
+    auto &ds = picoRam.drawState;
+    ds.clip_xb = 0; ds.clip_yb = 0; ds.clip_xe = 255; ds.clip_ye = 255;
+
+    //Reset() leaves upper memory alone, so lay a sentinel rather than
+    //assert on whatever an earlier test left on the stack
+    const uint8_t sentinel = 0xa5;
+    memset(picoRam.userData, sentinel, 256);
+
+    //straddles the bottom-right corner: half on screen, half past both edges
+    graphics->drawCharacterFromBytes(chBytes, 124, 124, 7, 0, 0, 8, 8);
+
+    for (int py = 0; py < 128; py++) {
+        for (int px = 0; px < 128; px++) {
+            const uint8_t byte = picoRam.screenBuffer[(py << 6) | (px >> 1)];
+            const uint8_t got = (px & 1) ? (uint8_t)(byte >> 4)
+                                         : (uint8_t)(byte & 0x0f);
+            const uint8_t want = (px >= 124 && py >= 124) ? 7 : 0;
+            REQUIRE_MESSAGE(got == want, "pixel " << px << "," << py);
+        }
+    }
+    //and the RAM right after the frame buffer never saw a wrapped-around row
+    for (int i = 0; i < 256; i++) {
+        REQUIRE_EQ((int)picoRam.userData[i], (int)sentinel);
+    }
+
+    delete graphics;
+}
