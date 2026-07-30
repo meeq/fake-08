@@ -150,6 +150,16 @@ N64_CFLAGS += -DFAKE08_HEAPLOG
 N64_CXXFLAGS += -DFAKE08_HEAPLOG
 endif
 
+# `make AUDIO_RATEPROBE=1` reports whether the main loop actually keeps the DAC
+# fed. The loop fills at most one buffer per frame (see vm.cpp), so the sample
+# rate it can deliver is capped at fps * audio_get_buffer_length(); below that
+# break-even frame rate the queue drains and playback starves. This measures
+# the delivered rate directly instead of inferring it.
+ifdef AUDIO_RATEPROBE
+N64_CFLAGS += -DFAKE08_AUDIO_RATEPROBE
+N64_CXXFLAGS += -DFAKE08_AUDIO_RATEPROBE
+endif
+
 # `make LUAPOOL=0` puts Lua back on plain malloc (luaL_newstate). Only for
 # A/B'ing the pool against what it replaced -- the pool is what ships, because
 # without it a cart that grows a string in a loop exhausts an 8MB heap while

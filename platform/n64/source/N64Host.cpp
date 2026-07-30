@@ -429,8 +429,25 @@ void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMod
     rdpq_detach_show();
 }
 
+#if defined(FAKE08_AUDIO_RATEPROBE)
+// Is the one-fill-per-frame main loop actually keeping the DAC fed? Counts the
+// gate's answers and the delivered sample rate. See AUDIO_RATEPROBE in the
+// Makefile for what the numbers mean.
+static uint32_t s_probeGateTrue = 0, s_probeGateFalse = 0;
+static uint32_t s_probeFills = 0, s_probeStart = 0;
+// A separate flag rather than `s_probeStart == 0`: TICKS_READ is the COP0 count
+// register, so zero is a value it really does return once per wrap.
+static bool s_probeStarted = false;
+#endif
+
 bool Host::shouldFillAudioBuff() {
-    return audio_can_write();
+    bool const can = audio_can_write();
+#if defined(FAKE08_AUDIO_RATEPROBE)
+    // If this never comes back false, the queue never fills, which means the
+    // loop is producing samples slower than the DAC drains them.
+    can ? ++s_probeGateTrue : ++s_probeGateFalse;
+#endif
+    return can;
 }
 
 void* Host::getAudioBufferPointer() {
@@ -445,6 +462,28 @@ size_t Host::getAudioBufferSize() {
 
 void Host::playFilledAudioBuffer() {
     audio_write_end();
+#if defined(FAKE08_AUDIO_RATEPROBE)
+    if (!s_probeStarted) {
+        s_probeStart = TICKS_READ();
+        s_probeStarted = true;
+    }
+    if (++s_probeFills >= 128) {
+        uint32_t const us = TIMER_MICROS(TICKS_SINCE(s_probeStart));
+        uint32_t const len = (uint32_t)audio_get_buffer_length();
+        // 128 fills is seconds of guest time, so `us` is never really zero --
+        // but this is a diagnostic, and a diagnostic that can divide by zero is
+        // worse than no diagnostic.
+        debugf("audio rate: %lu fills x %lu smp in %luus = %lu smp/s of %d "
+               "(gate true %lu / false %lu)\n",
+            (unsigned long)s_probeFills, (unsigned long)len,
+            (unsigned long)us,
+            us ? (unsigned long)((uint64_t)s_probeFills * len * 1000000ull / us) : 0ul,
+            kAudioSampleRate,
+            (unsigned long)s_probeGateTrue, (unsigned long)s_probeGateFalse);
+        s_probeFills = s_probeGateTrue = s_probeGateFalse = 0;
+        s_probeStart = TICKS_READ();
+    }
+#endif
 }
 
 std::vector<std::string> Host::listcarts() {
