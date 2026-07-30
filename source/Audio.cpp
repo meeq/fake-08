@@ -47,6 +47,12 @@ namespace {
         // Diagnostics, only filled under FAKE08_AUDIO_WARMPROBE.
         uint32_t warm;       // repeat calls of the state machine, caches hot
         uint32_t warmCalls;
+        // st_fx is the largest single block on both reference carts and, like
+        // `state` before it, "the fx block" is not an actionable answer. These
+        // split it the same way: one field per structural piece.
+        uint32_t px_harsh;   // harsh-change detection + the last_synth copy
+        uint32_t px_decode;  // per-sample decode of the sfx filter byte
+        uint32_t px_hwfx;    // the four hwState register reads and their tests
         uint32_t state;   // music/sfx state machine, note lookup, phase advance
         uint32_t synth;   // get_synth_sample_fixed (oscillator + detune + volume)
         uint32_t reverb;  // the two per-channel delay-line ring buffers
@@ -1552,6 +1558,54 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     }
 #endif
 
+    // Everything here is read out of hwState and is constant for the whole
+    // buffer, so it moves out of the per-sample loop. Read per channel-sample it
+    // was four loads, four shifts and four tests for the fx forcing plus two
+    // more for the rate; read once per fill it is free. That block measured 33
+    // of every channel-sample's cycles on lootslime and 40 on ld45
+    // (`make AUDIO_PROBE=1`, the "audio fx split" line).
+    //
+    // WHY IT IS CONSTANT, precisely, because the hoist is only as good as this:
+    // the sole writers of these registers are cart Lua (poke, and the PicoRam
+    // union aliases 0x5f40..0x5f43 onto them) and host input polling, and this
+    // function's only callers are the N64 main loop -- vm.cpp calls it straight
+    // after Step() on the same stack -- and the tests. The N64 registers no
+    // libdragon audio callback, and nothing here runs on another thread, so no
+    // writer can interleave with a fill. The pre-existing distort hoist above
+    // already depends on the same thing.
+    //
+    // This does NOT generalise to the float engine: SDL-family hosts fill that
+    // one from an audio callback thread while Lua runs. Wiring this engine into
+    // a callback host would invalidate every hoist below.
+    struct ChannelFillConst {
+        int32_t rate_denom;
+        bool half_rate;
+        bool force_reverb1, force_reverb2, force_damp1, force_damp2;
+    };
+    ChannelFillConst chanConst[4];
+    for (int chan = 0; chan < 4; ++chan) {
+        ChannelFillConst &cc = chanConst[chan];
+        cc.rate_denom     = (_memory->hwState.half_rate & (1 << chan)) ? 44100 : 22050;
+        cc.half_rate      = (_memory->hwState.half_rate & (1 << (chan + 4))) != 0;
+        cc.force_reverb1  = (_memory->hwState.reverb    & (1 << (chan + 4))) != 0;
+        cc.force_reverb2  = (_memory->hwState.reverb    & (1 << chan)) != 0;
+        cc.force_damp1    = (_memory->hwState.lowpass   & (1 << (chan + 4))) != 0;
+        cc.force_damp2    = (_memory->hwState.lowpass   & (1 << chan)) != 0;
+    }
+
+    // The four filter enables are a pure function of the playing sfx's
+    // `filters` byte, and that byte only changes when the note does -- but they
+    // were re-derived from two divisions and four selects on every
+    // channel-sample, which measured 91 cycles of every one. Memo per channel,
+    // keyed on the byte. 0x100 cannot occur in a uint8_t, so the first
+    // channel-sample of every fill always decodes.
+    struct FilterDecode {
+        int key;
+        fixed16_t reverb1, reverb2, damp1, damp2;
+    };
+    FilterDecode filterMemo[4];
+    for (int chan = 0; chan < 4; ++chan) filterMemo[chan].key = 0x100;
+
     for (size_t base = 0; base < size; base += kAudioChunk){
     size_t const chunk_len = std::min(kAudioChunk, size - base);
 
@@ -1562,7 +1616,8 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
 
         for (int chan = 0; chan < 4; ++chan) {
             AUDIO_STAGE_BEGIN();
-            int32_t rate_denom = (_memory->hwState.half_rate & (1 << chan)) ? 44100 : 22050;
+            ChannelFillConst const &cc = chanConst[chan];
+            int32_t rate_denom = cc.rate_denom;
 
             sfxChannel_fixed& channel_state = _audioStateFixed._sfxChannels[chan];
 
@@ -1640,7 +1695,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             if (!is_pause)
             {
                 fixed16_t main_sfx_base_offset = channel_state.main_sfx.offset;
-                bool half_rate = _memory->hwState.half_rate & (1 << (chan + 4));
+                bool half_rate = cc.half_rate;
                 AUDIO_PROBE_MARK(st_pre);
                 // update main sfx
                 update_sfx_state_fixed(channel_state.main_sfx, new_synth, FIXED16_ONE, channel_state.length,
@@ -1697,13 +1752,23 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 new_synth.phi = fixed16_frac(new_synth.phi);
             }
             last_synth = new_synth;
+            AUDIO_PROBE_MARK(px_harsh);
 
-            uint8_t reverb = (last_synth.filters / 24) % 3;
-            uint8_t dampen = (last_synth.filters / 72) % 3;
-            fixed16_t chan_reverb1_value = reverb == 1 ? FIXED16_ONE : 0;
-            fixed16_t chan_reverb2_value = reverb == 2 ? FIXED16_ONE : 0;
-            fixed16_t chan_damp1_value = dampen == 1 ? FIXED16_ONE : 0;
-            fixed16_t chan_damp2_value = dampen == 2 ? FIXED16_ONE : 0;
+            FilterDecode &fm = filterMemo[chan];
+            if (fm.key != (int)last_synth.filters) {
+                uint8_t const reverb = (last_synth.filters / 24) % 3;
+                uint8_t const dampen = (last_synth.filters / 72) % 3;
+                fm.key = last_synth.filters;
+                fm.reverb1 = reverb == 1 ? FIXED16_ONE : 0;
+                fm.reverb2 = reverb == 2 ? FIXED16_ONE : 0;
+                fm.damp1 = dampen == 1 ? FIXED16_ONE : 0;
+                fm.damp2 = dampen == 2 ? FIXED16_ONE : 0;
+            }
+            fixed16_t chan_reverb1_value = fm.reverb1;
+            fixed16_t chan_reverb2_value = fm.reverb2;
+            fixed16_t chan_damp1_value = fm.damp1;
+            fixed16_t chan_damp2_value = fm.damp2;
+            AUDIO_PROBE_MARK(px_decode);
 
             if (channel_state.fade > 0)
             {
@@ -1749,11 +1814,14 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             }
 #endif
 
+            AUDIO_PROBE_MARK(st_fx);
+
             // hw can force fx passes
-            if (_memory->hwState.reverb & (1 << (chan + 4))) chan_reverb1_value = FIXED16_ONE;
-            if (_memory->hwState.reverb & (1 << chan)) chan_reverb2_value = FIXED16_ONE;
-            if (_memory->hwState.lowpass & (1 << (chan + 4))) chan_damp1_value = FIXED16_ONE;
-            if (_memory->hwState.lowpass & (1 << chan)) chan_damp2_value = FIXED16_ONE;
+            if (cc.force_reverb1) chan_reverb1_value = FIXED16_ONE;
+            if (cc.force_reverb2) chan_reverb2_value = FIXED16_ONE;
+            if (cc.force_damp1) chan_damp1_value = FIXED16_ONE;
+            if (cc.force_damp2) chan_damp2_value = FIXED16_ONE;
+            AUDIO_PROBE_MARK(px_hwfx);
 
             AUDIO_STAGE_MARK(st_fx);
 
@@ -1946,8 +2014,12 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         // Per channel-sample, since that is the unit of work an RSP kernel
         // would replace: four channels are rendered for every output sample.
         uint32_t const units = p.units ? p.units : 1;
+        // The px_* fields are carved out of st_fx by the probe build, so they
+        // have to be added back or the total shrinks and every percentage
+        // silently inflates. They are zero when the probe is off.
         uint32_t const state = p.state + p.st_music + p.st_pre + p.st_main + p.st_custom
-                             + p.st_fade + p.st_fx;
+                             + p.st_fade + p.st_fx
+                             + p.px_harsh + p.px_decode + p.px_hwfx;
         uint32_t const total = state + p.synth + p.reverb + p.filter;
         debugf("audio stages (cycles/chan-sample): state=%lu synth=%lu reverb=%lu filter=%lu total=%lu\n",
             state / units, p.synth / units, p.reverb / units, p.filter / units, total / units);
@@ -1962,6 +2034,9 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             2 * p.st_pre / units, 2 * p.st_main / units,
             p.warmCalls ? 2 * p.warm / p.warmCalls : 0,
             (unsigned long)p.warmCalls);
+        debugf("audio fx split (cycles/chan-sample): harsh=%lu decode=%lu hwfx=%lu rest=%lu\n",
+            2 * p.px_harsh / units, 2 * p.px_decode / units,
+            2 * p.px_hwfx / units, 2 * p.st_fx / units);
 #endif
         // Divide the total down first: these are whole-buffer cycle sums, so
         // multiplying one by 100 overflows 32 bits well before the percentage
