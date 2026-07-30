@@ -457,3 +457,277 @@ TEST_CASE("PHASER beat rate matches PICO-8 measurements") {
         CHECK(std::fabs(err_fixed) < 2.0);
     }
 }
+
+// A byte-exact lock on the fixed-point engine's rendered output.
+//
+// The N64 runs this engine -- vm.cpp routes its fill through
+// FillAudioBufferFixed -- and its per-sample cost is being cut down. Every one
+// of those cuts claims to leave the samples untouched, and that is a claim only
+// an exact oracle can settle. The fixed-vs-float test above cannot: its
+// tolerances are wide enough to hide a real change, and it renders one song in
+// one configuration.
+//
+// The matrix also closes a coverage hole. Before this, most of the eight sfx
+// effects and neither filter stage had any test at all, so a rewrite could have
+// broken them without a single assertion failing.
+namespace {
+
+// FNV-1a over the packed stereo words. It folds each word in by byte
+// significance rather than by memory order, so the expected values below are
+// the same on a big-endian host and test/bigendian.sh covers this file too.
+uint32_t audio_fixture_checksum(uint32_t const *buf, size_t count) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < count; ++i) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            h ^= (buf[i] >> shift) & 0xFFu;
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+struct AudioFixture {
+    char const *name;
+    uint8_t waveform;    // z8::synth::INST_*, or the target sfx when custom
+    uint8_t effect;      // 0..7
+    uint8_t volume;      // 0..7; 0 is deliberately included
+    uint8_t speed;       // sfx speed; small values keep note changes frequent
+    uint8_t sfxFilters;  // sfx filter byte: reverb is /24 % 3, dampen is /72 % 3
+    uint8_t halfRate;    // hwState audio registers
+    uint8_t reverb;
+    uint8_t distort;
+    uint8_t lowpass;
+    bool    custom;      // notes point at sfx `waveform` as a custom instrument
+    int     channels;    // how many of the four channels are driven
+    uint32_t expected;
+    // Defaulted so the rows above stay as they are. These exist to reach the
+    // states a steady playing note never does: a channel going quiet part way
+    // through, a channel starting from quiet, and a paused machine.
+    int  length = 32;        // notes handed to api_sfx; 1 ends almost at once
+    bool startLate = false;  // trigger between the two fills, not before them
+    bool pause = false;      // soundPauseState, which gates the state machine
+    bool music = false;      // drive via api_music instead of api_sfx
+    bool loopSfx = false;    // give the sfx real loop points
+    int  fillLen = 448;      // samples per fill; 448 is what the N64 asks for
+    int  fills = 2;          // how many buffers to render back to back
+};
+
+// Fills sfx `index` with 32 notes. The keys walk in fourths so consecutive
+// notes are always a large jump, which is what forces the engine's
+// harsh-change fade path to run between every note rather than never.
+void build_test_sfx(PicoRam &ram, int index, uint8_t waveform, uint8_t effect,
+                    uint8_t volume, uint8_t speed, uint8_t filters, bool custom,
+                    bool loopSfx = false) {
+    for (int i = 0; i < 32; ++i) {
+        note &n = ram.sfx[index].notes[i];
+        n.setKey((uint8_t)(24 + (i * 5) % 40));
+        n.setWaveform(waveform);
+        n.setVolume(volume);
+        n.setEffect(effect);
+        n.setCustom(custom ? 1 : 0);
+    }
+    ram.sfx[index].speed = speed;
+    ram.sfx[index].filters = filters;
+    // A loop range of zero disables looping, which is what every fixture used
+    // to get -- leaving the engine's loop-wrap branch unexercised. The range has
+    // to be tiny and the speed low, or the wrap point sits beyond the end of the
+    // rendered window and the fixture proves nothing: at speed 1 a note lasts
+    // 183 samples, so ending the loop at note 2 wraps twice inside two fills.
+    ram.sfx[index].loopRangeStart = 0;
+    ram.sfx[index].loopRangeEnd = loopSfx ? 2 : 0;
+}
+
+uint32_t render_audio_fixture(AudioFixture const &f, std::vector<uint32_t> &buf) {
+    PicoRam ram;
+    ram.Reset();
+
+    // Noise draws from a PRNG whose state outlives a fill, so it has to be put
+    // back or fixture N's samples depend on fixtures 0..N-1.
+    z8::synth::seed_noise_fixed(0x1234567u);
+    ram.hwState.rngState[0] = 0x0d15ea5eu;
+    ram.hwState.rngState[1] = 0x0badf00du;
+
+    ram.hwState.half_rate = f.halfRate;
+    ram.hwState.reverb    = f.reverb;
+    ram.hwState.distort   = f.distort;
+    ram.hwState.lowpass   = f.lowpass;
+
+    build_test_sfx(ram, 0, f.waveform, f.effect, f.volume, f.speed, f.sfxFilters,
+                   f.custom, f.loopSfx);
+    // The custom-instrument target, and the material for channels 1..3. A
+    // different waveform and speed each, so a bug that crosses two channels'
+    // state cannot hide behind identical output.
+    build_test_sfx(ram, 1, z8::synth::INST_SQUARE, 1, 5, 8, 0, false);
+    build_test_sfx(ram, 2, z8::synth::INST_SAW, 3, 6, 6, 24, false);
+    build_test_sfx(ram, 3, z8::synth::INST_PULSE, 5, 4, 11, 72, false);
+
+    // Pattern 0 plays sfx 0..3 on the four channels with no start/loop/stop
+    // flag set. Only the music fixtures reach it, but it is cheap to always
+    // define so the music path has something coherent to play.
+    ram.songs[0].data[0] = 0;
+    ram.songs[0].data[1] = 1;
+    ram.songs[0].data[2] = 2;
+    ram.songs[0].data[3] = 3;
+
+    ram.drawState.soundPauseState = f.pause ? 1 : 0;
+
+    Audio audio(&ram);
+    audio.resetAudioState();
+    // api_music is the only way to reach the music clock, the per-channel music
+    // pickup, and the "channel 0 drives the clock" arm of the fill's idle test.
+    auto trigger = [&]() {
+        if (f.music) {
+            audio.api_music(0, 0, 0);
+        } else {
+            for (int c = 0; c < f.channels; ++c) {
+                audio.api_sfx(c, c, 0, f.length);
+            }
+        }
+    };
+    if (!f.startLate) trigger();
+
+    // More than one fill, always: the state that carries between fills -- the
+    // reverb ring taps, the note memo, last_synth -- only starts mattering once
+    // a fill has to resume where the last one stopped. A few fixtures ask for
+    // many more, to reach things that need seconds of audio rather than
+    // milliseconds.
+    size_t const len = (size_t)f.fillLen;
+    REQUIRE(f.fills >= 2);
+    buf.assign(len * (size_t)f.fills, 0u);
+    audio.FillAudioBufferFixed(buf.data(), 0, len);
+    // The first fill therefore renders four idle channels, and the second has
+    // to bring one back to life from that state.
+    if (f.startLate) trigger();
+    for (int i = 1; i < f.fills; ++i) {
+        audio.FillAudioBufferFixed(buf.data() + len * (size_t)i, 0, len);
+    }
+    return audio_fixture_checksum(buf.data(), buf.size());
+}
+
+}  // namespace
+
+TEST_CASE("fixed-point audio output is byte-for-byte stable") {
+    // 896 words = two 448-sample fills, which is exactly the buffer size the
+    // N64 runs (libdragon's CALC_BUFFER at 22050Hz), so the chunking this
+    // exercises is the chunking that ships.
+    std::vector<uint32_t> buf(896);
+
+    // clang-format off
+    static const AudioFixture fixtures[] = {
+      // name                    wav eff vol spd filt half rev dist low cust ch  expected
+        {"triangle",               0,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x3075fc41},
+        {"tilted saw",             1,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0xc189d841},
+        {"saw",                    2,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0xc7d5f939},
+        {"square",                 3,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x42593fe1},
+        {"pulse",                  4,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x74bce345},
+        {"organ",                  5,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x7c560799},
+        {"noise",                  6,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x7a45c621},
+        {"phaser",                 7,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x451f9409},
+        {"effect slide",           0,  1,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x04bfe5cd},
+        {"effect vibrato",         0,  2,  5,  4,   0,   0,  0,  0,  0, false, 1, 0xa2254459},
+        {"effect drop",            0,  3,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x5664d2f9},
+        {"effect fade in",         0,  4,  5,  4,   0,   0,  0,  0,  0, false, 1, 0xc3467d45},
+        {"effect fade out",        0,  5,  5,  4,   0,   0,  0,  0,  0, false, 1, 0xdcb3b541},
+        {"effect arp fast",        0,  6,  5,  4,   0,   0,  0,  0,  0, false, 1, 0xf20cbca9},
+        {"effect arp slow",        0,  7,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x5bfc2a65},
+        {"sfx reverb stage 1",     0,  0,  5,  4,  24,   0,  0,  0,  0, false, 1, 0x73ed6469},
+        {"sfx reverb stage 2",     0,  0,  5,  4,  48,   0,  0,  0,  0, false, 1, 0xc4333851},
+        {"sfx dampen stage 1",     0,  0,  5,  4,  72,   0,  0,  0,  0, false, 1, 0xf0b0c529},
+        {"sfx dampen stage 2",     0,  0,  5,  4, 144,   0,  0,  0,  0, false, 1, 0xabee4aad},
+        {"sfx reverb and dampen",  0,  0,  5,  4,  96,   0,  0,  0,  0, false, 1, 0x11aca491},
+        // Which hardware bit reaches which tap is not obvious and these two were
+        // named backwards at first. Bit 4 of the reverb register forces stage 1,
+        // which reads the SHORT tap 366 samples back; bit 0 forces stage 2, which
+        // reads the LONG tap 732 samples back. Their checksums equal the two
+        // sfx-driven fixtures above because both routes end up setting the same
+        // pair of enables, which is the cross-check, not a redundancy.
+        {"hw reverb long tap",     0,  0,  5,  4,   0,   0,  1,  0,  0, false, 1, 0xc4333851},
+        {"hw reverb short tap",    0,  0,  5,  4,   0,   0, 16,  0,  0, false, 1, 0x73ed6469},
+        {"hw lowpass stage 1",     0,  0,  5,  4,   0,   0,  0,  0, 16, false, 1, 0x85984499},
+        {"hw lowpass stage 2",     0,  0,  5,  4,   0,   0,  0,  0,  1, false, 1, 0x86308e85},
+        {"hw distort",             0,  0,  5,  4,   0,   0,  0,  1,  0, false, 1, 0x99fa4385},
+        {"hw half rate",           0,  0,  5,  4,   0,  17,  0,  0,  0, false, 1, 0xce13fc61},
+        {"custom instrument",      1,  0,  5,  4,   0,   0,  0,  0,  0,  true, 1, 0x8955175d},
+        {"silent, volume zero",    0,  0,  0,  4,   0,   0,  0,  0,  0, false, 1, 0x85d575c5},
+        {"speed one",              0,  0,  5,  1,   0,   0,  0,  0,  0, false, 1, 0x2721b3b1},
+        {"slow speed",             0,  0,  5, 32,   0,   0,  0,  0,  0, false, 1, 0x1782d1b5},
+        {"four channels",          0,  0,  5,  4,   0,   0,  0,  0,  0, false, 4, 0x1fb395f1},
+        {"four channels, all fx",  0,  2,  5,  4,  96,  17, 17,  2, 17, false, 4, 0xca6bc53d},
+        // The states a steady note never reaches. Without these the idle fast
+        // path in FillAudioBufferFixed is only ever entered by channels that
+        // were silent from the first sample, and the two transitions across it
+        // -- falling quiet, and coming back -- go unchecked.
+        {"one note, then silence",  0,  0,  5,  1,   0,   0,  0,  0,  0, false, 1, 0xd9e8b2f5, 1},
+        // The sfx filter byte stops applying the instant the note ends, so it
+        // cannot test a silent channel's reverb tail. The hardware register can:
+        // it stays forced on while the channel is idle, and the tap it reads is
+        // 366 samples behind, so it is still pulling the finished note out of
+        // the ring long after the channel went quiet.
+        // One of these per forced pass, and all four are needed. The idle fast
+        // path resolves the four enables straight from the hardware register, and
+        // a fixture can only catch a break in that if the channel has a LIVE
+        // signal to be wrong about: the reverb rows need the finished note still
+        // sitting in the ring, and the lowpass rows need the biquads still
+        // ringing out. Zeroing all four multipliers in the fast path failed only
+        // one fixture before these were added, so three of the four enables had
+        // no test that could catch them being ignored entirely.
+        {"one note then silence, hw reverb short",
+                                    0,  0,  5,  1,   0,   0, 16,  0,  0, false, 1, 0x0555a54d, 1},
+        {"one note then silence, hw reverb long",
+                                    0,  0,  5,  1,   0,   0,  1,  0,  0, false, 1, 0x59fb9aa9, 1},
+        {"one note then silence, hw lowpass 1",
+                                    0,  0,  5,  1,   0,   0,  0,  0, 16, false, 1, 0x0a3a3c91, 1},
+        {"one note then silence, hw lowpass 2",
+                                    0,  0,  5,  1,   0,   0,  0,  0,  1, false, 1, 0x2e39ca19, 1},
+        // These two only assert that a channel which never played stays silent.
+        // Kept because that is worth asserting, but they cannot distinguish a
+        // correct forced pass from a broken one -- the ring is all zeros, so any
+        // multiplier yields zero. The four rows above are what actually test it.
+        {"all idle, hw reverb forced",
+                                    0,  0,  5,  4,   0,   0, 16,  0,  0, false, 0, 0x85d575c5},
+        {"all idle, hw lowpass forced",
+                                    0,  0,  5,  4,   0,   0,  0,  0, 17, false, 0, 0x85d575c5},
+        {"four notes end together", 0,  0,  5,  1,   0,   0,  0,  0,  0, false, 4, 0x4a0fa81d, 1},
+        {"starts after a silent fill",
+                                    0,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x22acb475, 32, true},
+        {"starts after silence, reverb",
+                                    0,  0,  5,  4,  24,   0,  0,  0,  0, false, 1, 0x0b1e35f5, 32, true},
+        {"paused machine",          0,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x85d575c5, 32, false, true},
+        // api_music is the only route to the music clock, the per-channel music
+        // pickup, and the "channel 0 drives the clock" arm of the fill's idle
+        // test -- all three had no coverage at all before this.
+        //                        wav eff vol spd filt half rev dist low cust ch  expected     len  late   pause  music
+        {"music pattern",           0,  0,  5,  4,   0,   0,  0,  0,  0, false, 0, 0x1fb395f1,           32, false, false, true},
+        {"music pattern, all fx",   0,  0,  5,  4,   0,   0, 17,  2, 17, false, 0, 0x1a1781b5,           32, false, false, true},
+        {"music starts after a silent fill",
+                                    0,  0,  5,  4,   0,   0,  0,  0,  0, false, 0, 0x6035de85,           32, true,  false, true},
+        // Loop points, so the engine's loop-wrap branch runs at all. Speed 1 is
+        // load-bearing: at speed 4 the wrap point falls past the end of the
+        // window and this rendered identically to the plain triangle fixture.
+        {"looping sfx",             0,  0,  5,  1,   0,   0,  0,  0,  0, false, 1, 0x39221889,           32, false, false, false, true},
+        // 440 is not a multiple of the 32-sample chunk the fill works in, so the
+        // last chunk of each buffer is a partial one. Every other fixture uses
+        // 448, which divides exactly and never takes that branch.
+        {"partial final chunk",     0,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0xdf620dd5,           32, false, false, false, false, 440},
+        // Twenty buffers of music, long enough for channel 0's own sfx to run out
+        // (32 notes at speed 1 is about 5,856 samples) while the pattern keeps
+        // playing on the others. That is a state no other fixture reaches.
+        //
+        // It was added to try to cover the fill's channel-0 term, and it does
+        // not: deleting that term leaves this checksum unchanged, because the
+        // music clock advances outside the branch the term guards. The term is
+        // redundant, and no fixture here can prove otherwise -- see the note on
+        // it in FillAudioBufferFixed.
+        {"music, channel 0 sfx ends",
+                                    0,  0,  5,  1,   0,   0,  0,  0,  0, false, 0, 0x7f610a15,                    32, false, false, true, false, 448, 20},
+    };
+    // clang-format on
+
+    for (AudioFixture const &f : fixtures) {
+        uint32_t const actual = render_audio_fixture(f, buf);
+        // Printed on every run so a deliberate regeneration is a copy/paste
+        // rather than a guess, and so a failure names the fixture.
+        MESSAGE("fixture \"", f.name, "\" checksum 0x", std::hex, actual, std::dec);
+        CHECK_MESSAGE(actual == f.expected, "fixture \"", f.name, "\" changed");
+    }
+}

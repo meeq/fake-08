@@ -214,6 +214,13 @@ static fixed16_t rand_fixed()
     return (fixed16_t)((int32_t)noise_rng_state >> 15);
 }
 
+void synth::seed_noise_fixed(uint32_t seed)
+{
+    // A xorshift32 cycle never reaches zero, so a zero seed would make the
+    // generator output a constant and silently disable the noise instrument.
+    noise_rng_state = seed ? seed : 0x1234567u;
+}
+
 // Every divisor below is a compile-time constant, and every one of them is
 // multiplied by its reciprocal rather than divided by. That is not just a
 // speed tweak: the RSP cannot divide at all, so this is the only form the

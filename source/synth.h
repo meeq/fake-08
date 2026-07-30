@@ -71,6 +71,13 @@ public:
 
     static float waveform(synth_param &params);
     static fixed16_t waveform_fixed(fixed_synth_param &params);
+
+    // INST_NOISE draws from a PRNG whose state persists between calls, so a
+    // test that wants byte-exact output has to be able to put that state back
+    // where it started. Without this, one fixture's noise consumption shifts
+    // every later fixture's samples and the expected values become an artifact
+    // of the test order.
+    static void seed_noise_fixed(uint32_t seed);
 };
 
 } // namespace z8
