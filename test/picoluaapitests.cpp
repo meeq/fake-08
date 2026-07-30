@@ -1,4 +1,6 @@
 #include "doctest.h"
+
+#include <vector>
 #include "stubhost.h"
 #include "../source/picoluaapi.h"
 #include "../source/fontdata.h"
@@ -9,6 +11,7 @@
   #include <lua.h>
   #include <lauxlib.h>
   #include <lualib.h>
+  #include <lstate.h>  // callfast below needs L->ci
 //}
 
 TEST_CASE("audio stats") {
@@ -246,6 +249,193 @@ TEST_CASE("peek with large count") {
 }
 
 
+// Most of the PICO-8 API is now a fast C function (LUA_TFCF): lvm.c's OP_CALL
+// calls it with no CallInfo, while every indirect call goes through
+// luaD_precall's LUA_TFCF case. Two routes into one function, and for these
+// the answer is not a return value -- they draw, or they write memory -- so
+// the oracle is the emulated machine itself: run the same call both ways and
+// require PicoRam to come out byte-identical.
+//
+// This is the test that catches an argument read from the wrong frame. A body
+// that still reaches for L->ci->func is CORRECT under precall (where L->ci is
+// its own frame) and wrong under OP_CALL (where it is the caller's), so the
+// two routes disagree and nothing else has to be known about the right answer.
+TEST_CASE("fast API builtins behave the same by either route") {
+  PicoRam picoRam;
+  picoRam.Reset();
+  Audio* audio = new Audio(&picoRam);
+  std::string fontdata = get_font_data();
+  Graphics* graphics = new Graphics(fontdata, &picoRam);
+  Input* input = new Input(&picoRam);
+  StubHost* stubHost = new StubHost();
+  Vm* vm = new Vm(stubHost, &picoRam, graphics, input, audio);
+  initPicoApi(&picoRam, graphics, input, vm, audio);
+
+  lua_State *L = luaL_newstate();
+  luaL_openlibs(L);
+
+  static const struct { const char *name; lua_FastFunction f; } REG[] = {
+    {"cls", cls}, {"pset", pset}, {"pget", pget}, {"color", color},
+    {"line", line}, {"tline", tline}, {"circ", circ}, {"circfill", circfill},
+    {"oval", oval}, {"ovalfill", ovalfill}, {"rect", rect},
+    {"rectfill", rectfill}, {"rrect", rrect}, {"rrectfill", rrectfill},
+    {"spr", spr}, {"sspr", sspr}, {"fget", fget}, {"fset", fset},
+    {"sget", sget}, {"sset", sset}, {"mget", mget}, {"mset", mset},
+    {"map", gfx_map}, {"palt", palt}, {"fillp", fillp}, {"btn", btn},
+    {"btnp", btnp}, {"time", time}, {"music", music}, {"sfx", sfx},
+    {"memcpy", api_memcpy}, {"memset", api_memset}, {"poke", poke},
+    {"poke2", poke2}, {"poke4", poke4}, {"peek2", peek2}, {"peek4", peek4},
+    {"dget", dget}, {"dset", dset}, {"srand", srand},
+    {"_update_buttons", _update_buttons},
+    {NULL, NULL}
+  };
+  for (int i = 0; REG[i].name != NULL; i++) {
+    lua_pushfastfunction(L, REG[i].f);
+    lua_setglobal(L, REG[i].name);
+  }
+
+  // Every converted builtin, at more than one arity where the arity changes
+  // which branch runs, plus the variadic poke forms -- which is where a
+  // computed argument index hides.
+  static const char *const CALLS[] = {
+    "cls()", "cls(3)",
+    "pset(4,5)", "pset(4,5,7)", "pget(4,5)",
+    "color()", "color(9)",
+    "line()", "line(7)", "line(1,2)", "line(1,2,7)", "line(1,2,9,9)",
+    "line(1,2,9,9,7)",
+    "tline(0,0,8,8,0,0)", "tline(0,0,8,8,0,0,0.5,0.5)",
+    "circ(8,8)", "circ(8,8,4)", "circ(8,8,4,7)",
+    "circfill(8,8)", "circfill(8,8,4,7)",
+    "oval(1,1,9,9)", "oval(1,1,9,9,7)", "ovalfill(1,1,9,9,7)",
+    "rect(1,1,9,9)", "rect(1,1,9,9,7)", "rectfill(1,1,9,9,7)",
+    "rrect(1,1,9,9,2)", "rrectfill(1,1,9,9,2,7)",
+    "spr(1,8,8)", "spr(1,8,8,2,2)", "spr(1,8,8,2,2,true,true)",
+    "sspr(0,0,8,8,16,16)", "sspr(0,0,8,8,16,16,16,16)",
+    "sspr(0,0,8,8,16,16,16,16,true,true)",
+    "fset(3,2)", "fset(3,1,true)", "fget(3)", "fget(3,1)",
+    "sset(2,3)", "sset(2,3,9)", "sget(2,3)",
+    "mset(1,1,5)", "mget(1,1)",
+    "map()", "map(0,0)", "map(0,0,8,8)", "map(0,0,8,8,4,4)",
+    "map(0,0,8,8,4,4,1)",
+    "palt()", "palt(3,true)", "fillp()", "fillp(0x5a5a)",
+    "btn()", "btn(1)", "btn(1,0)", "btnp()", "btnp(2)", "time()",
+    "music(0)", "music(0,100)", "music(0,100,3)",
+    "sfx(0)", "sfx(0,1)", "sfx(0,1,2)", "sfx(0,1,2,4)",
+    "memcpy(0x4300,0x0,64)", "memset(0x4300,0xff,64)",
+    "poke(0x4300,1)",
+    "poke(0x4300,1,2,3)",
+    "poke(0x4300,1,2,3,4,5,6,7,8,9,10,11,12)",
+    "poke2(0x4302,513)", "poke2(0x4302,1,2,3)",
+    "poke4(0x4310,7)", "poke4(0x4310,1,2,3)",
+    "peek2(0x4302)", "peek4(0x4310)",
+    "dset(1,9)", "dget(1)", "srand(7)", "_update_buttons(true)",
+    NULL
+  };
+
+  size_t const RAMSIZE = sizeof(picoRam.data);
+  std::vector<uint8_t> before(RAMSIZE), after(RAMSIZE);
+
+  // Returns the chunk's numeric result, and fills `out` with the machine's
+  // memory afterwards.
+  auto run = [&](std::string const &src, std::vector<uint8_t> &out) -> int {
+    picoRam.Reset();
+    // Reset zeroes drawState, which means an empty clip rectangle and an
+    // all-zero palette -- so without this every drawing call is clipped away
+    // or mapped to colour 0, and the comparison would be between two blank
+    // screens. Vm::Initialize does exactly these three after its own Reset.
+    graphics->color();
+    graphics->clip();
+    graphics->pal();
+    // Something to read back: the sprite, map and flag data the calls sample.
+    for (size_t i = 0; i < 0x3200; i++) picoRam.data[i] = (uint8_t)(i * 7 + 1);
+    REQUIRE_MESSAGE(luaL_dostring(L, src.c_str()) == LUA_OK,
+                    lua_tostring(L, -1));
+    int const res = (int) lua_tonumber(L, -1);
+    lua_settop(L, 0);
+    out.assign(picoRam.data, picoRam.data + RAMSIZE);
+    return res;
+  };
+
+  for (int i = 0; CALLS[i] != NULL; i++) {
+    std::string const expr = CALLS[i];
+    size_t const open = expr.find('(');
+    std::string const name = expr.substr(0, open);
+    std::string const arglist = expr.substr(open + 1, expr.size() - open - 2);
+
+    // Direct is the frameless OP_CALL path; pcall is luaD_precall's. Both the
+    // memory they leave behind and how many values they hand back have to
+    // match -- pcall prepends its own success flag, hence the -1.
+    int const nDirect = run("return select('#', " + expr + ")", before);
+    int const nPcall = run("return select('#', pcall(" + name +
+        (arglist.empty() ? "" : ", " + arglist) + ")) - 1", after);
+
+    CHECK_MESSAGE(before == after, expr);
+    CHECK_MESSAGE(nDirect == nPcall, expr);
+  }
+
+  SUBCASE("an absent colour argument is not the same as colour 0") {
+    // Route-against-route cannot see a mistake that is wrong in both, and
+    // arity dispatch is exactly that kind: a drawing call with no colour uses
+    // the current pen, with one it sets the pen, and the two are
+    // indistinguishable while the pen happens to be 0 -- which it is right
+    // after a reset. So set the pen first and check actual pixels. Every call
+    // below is at the arity where the colour argument is absent.
+    picoRam.Reset();
+    graphics->color();  // see the note in `run` above
+    graphics->clip();
+    graphics->pal();
+    REQUIRE_MESSAGE(luaL_dostring(L,
+        "color(7)\n"
+        "line(0, 0, 4, 0)\n"
+        "rect(0, 2, 4, 2)\n"
+        "rectfill(0, 4, 4, 4)\n"
+        "circfill(2, 8, 1)\n"
+        "pset(8, 8)\n"
+        "return 1") == LUA_OK, lua_tostring(L, -1));
+    CHECK_EQ(graphics->pget(0, 0), 7);
+    CHECK_EQ(graphics->pget(2, 2), 7);
+    CHECK_EQ(graphics->pget(2, 4), 7);
+    CHECK_EQ(graphics->pget(2, 8), 7);
+    CHECK_EQ(graphics->pget(8, 8), 7);
+    lua_settop(L, 0);
+  }
+
+  SUBCASE("a builtin that returns nothing yields nil, not a stale register") {
+    // Without OP_CALL's nil fill the caller sees whatever was in that
+    // register, so the preceding call has to leave something there: both
+    // calls below land on the same register, and mget puts a number in it.
+    REQUIRE_MESSAGE(luaL_dostring(L,
+        "local t = {}\n"
+        "t[1] = mget(1, 1)\n"     /* leaves a number in the call register */
+        "t[2] = pset(4, 5, 7)\n"  /* returns nothing: must read back nil */
+        "t[3] = cls(0)\n"
+        "return t[1] ~= nil and t[2] == nil and t[3] == nil") == LUA_OK,
+        lua_tostring(L, -1));
+    CHECK(lua_toboolean(L, -1));
+    lua_settop(L, 0);
+  }
+
+  lua_close(L);
+  delete vm;
+  delete audio;
+  delete graphics;
+  delete input;
+  delete stubHost;
+}
+
+
+// Calls a fast C function (LUA_TFCF) the way lvm.c's OP_CALL does, so that
+// these tests drive the same path a cart does. The frame is laid out
+// [function][arg1]..[argN] and the result is written back over the function
+// slot, so index 1 is a placeholder standing in for the function and the
+// result reads back at index 1 afterwards. Push the placeholder first.
+static int callfast(lua_State *L, lua_FastFunction f) {
+  int const nargs = lua_gettop(L) - 1;
+  REQUIRE(nargs >= 0);
+  return f(L, L->ci->func + 2, nargs);
+}
+
+
 // picoluaapi.cpp reads its arguments through the inline accessors in
 // libs/z8lua/luafastarg.h rather than through lapi.c. Those are meant to be
 // indistinguishable from the real API, so what is worth pinning here is the
@@ -272,13 +462,14 @@ TEST_CASE("api argument fetch") {
     graphics->sset(4, 5, 3);
     REQUIRE_EQ(graphics->sget(4, 5), 3);
 
+    lua_pushnil(L);  // the function slot
     lua_pushnumber(L, 4);
     lua_pushnumber(L, 5);
     lua_pushnumber(L, 12);
-    lua_settop(L, 2);
-    REQUIRE_EQ(lua_gettop(L), 2);
+    lua_settop(L, 3);
+    REQUIRE_EQ(lua_gettop(L), 3);
 
-    sset(L);  // sset(4, 5) -- the colour argument is absent
+    callfast(L, sset);  // sset(4, 5) -- the colour argument is absent
 
     CHECK_EQ(graphics->sget(4, 5), 0);
   }
@@ -286,11 +477,12 @@ TEST_CASE("api argument fetch") {
   SUBCASE("string arguments still coerce to numbers") {
     graphics->sset(6, 7, 9);
 
+    lua_pushnil(L);  // the function slot
     lua_pushstring(L, "6");
     lua_pushstring(L, "7");
-    sget(L);
+    REQUIRE_EQ(callfast(L, sget), 1);
 
-    CHECK_EQ((int) lua_tonumber(L, -1), 9);
+    CHECK_EQ((int) lua_tonumber(L, 1), 9);
   }
 
   SUBCASE("the table form of pal reaches its arguments by negative index") {
@@ -373,16 +565,18 @@ TEST_CASE("api argument fetch") {
     // starts, not just about how many values are on the stack.
     graphics->fset(3, 0x02);
 
+    lua_pushnil(L);  // the function slot
     lua_pushnumber(L, 3);
-    fget(L);
-    CHECK_EQ((int) lua_tonumber(L, -1), 0x02);
+    REQUIRE_EQ(callfast(L, fget), 1);
+    CHECK_EQ((int) lua_tonumber(L, 1), 0x02);
 
     lua_settop(L, 0);
+    lua_pushnil(L);
     lua_pushnumber(L, 3);
     lua_pushnumber(L, 1);
-    fget(L);
-    CHECK(lua_isboolean(L, -1));
-    CHECK(lua_toboolean(L, -1));
+    REQUIRE_EQ(callfast(L, fget), 1);
+    CHECK(lua_isboolean(L, 1));
+    CHECK(lua_toboolean(L, 1));
   }
 
   SUBCASE("peek returns a long run whole") {
@@ -392,9 +586,10 @@ TEST_CASE("api argument fetch") {
     // and a refusal must return nothing rather than push past the stack.
     for (int i = 0; i < 25; i++) {
       lua_settop(L, 0);
+      lua_pushnil(L);  // the function slot
       lua_pushnumber(L, 0x1000 + i);
       lua_pushnumber(L, i + 1);
-      poke(L);
+      REQUIRE_EQ(callfast(L, poke), 0);
     }
 
     lua_settop(L, 0);

@@ -58,97 +58,97 @@ int noopreturns(lua_State *L, const char * name) {
 
 /*functions to expose to lua*/
 //Graphics
-int cls(lua_State *L){
-    if (lua_gettop(L) == 0) {
+int cls(lua_State *L, StkId args, int nargs){
+    if (nargs == 0) {
         _graphicsForLuaApi->cls();
     }
     else {
-        int c = lua_tonumber(L,1);
+        int c = fastarg_num(args, nargs, 1);
         _graphicsForLuaApi->cls(c);
     }
 
     return 0;
 }
 
-int pset(lua_State *L){
-    int x = lua_tonumber(L,1);
-    int y = lua_tonumber(L,2);
+int pset(lua_State *L, StkId args, int nargs){
+    int x = fastarg_num(args, nargs, 1);
+    int y = fastarg_num(args, nargs, 2);
 
-    if (lua_gettop(L) <= 2) {
+    if (nargs <= 2) {
         _graphicsForLuaApi->pset(x, y);
         return 0;
     }
 
-    int c = lua_tonumber(L,3);
+    int c = fastarg_num(args, nargs, 3);
 
     _graphicsForLuaApi->pset(x, y, (uint8_t)c);
 
     return 0;
 }
 
-int pget(lua_State *L){
-    fix32 x = lua_tonumber(L,1);
-    fix32 y = lua_tonumber(L,2);
+int pget(lua_State *L, StkId args, int nargs){
+    fix32 x = fastarg_num(args, nargs, 1);
+    fix32 y = fastarg_num(args, nargs, 2);
 
     uint8_t color = _graphicsForLuaApi->pget((int)x, (int)y);
 
-    lua_pushinteger(L, color);
+    setnvalue(args - 1, cast_num(color));
 
     return 1;
 }
 
-int color(lua_State *L){
+int color(lua_State *L, StkId args, int nargs){
     uint8_t prev = 0;
     int16_t c = 0;
-    if (lua_gettop(L) > 0) {
-        c = lua_tonumber(L,1);
+    if (nargs > 0) {
+        c = fastarg_num(args, nargs, 1);
         prev = _graphicsForLuaApi->color(c);
     }
     else {
         prev = _graphicsForLuaApi->color();
     }
 
-    lua_pushinteger(L, prev);
+    setnvalue(args - 1, cast_num(prev));
 
     return 1;
 }
 
-int line (lua_State *L){
-    if (lua_gettop(L) == 0) {
+int line (lua_State *L, StkId args, int nargs){
+    if (nargs == 0) {
         _graphicsForLuaApi->line();
     }
-    else if (lua_gettop(L) == 1) {
-        fix32 c = lua_tonumber(L,1);
+    else if (nargs == 1) {
+        fix32 c = fastarg_num(args, nargs, 1);
 
         _graphicsForLuaApi->line(c);
     }
-    else if (lua_gettop(L) == 2) {
-        int x1 = lua_tonumber(L,1);
-        int y1 = lua_tonumber(L,2);
+    else if (nargs == 2) {
+        int x1 = fastarg_num(args, nargs, 1);
+        int y1 = fastarg_num(args, nargs, 2);
 
         _graphicsForLuaApi->line(x1, y1);
     }
-    else if (lua_gettop(L) == 3) {
-        int x1 = lua_tonumber(L,1);
-        int y1 = lua_tonumber(L,2);
-        int16_t c = lua_tonumber(L,3);
+    else if (nargs == 3) {
+        int x1 = fastarg_num(args, nargs, 1);
+        int y1 = fastarg_num(args, nargs, 2);
+        int16_t c = fastarg_num(args, nargs, 3);
 
         _graphicsForLuaApi->line(x1, y1, c);
     }
-    else if (lua_gettop(L) == 4) {
-        int x1 = lua_tonumber(L,1);
-        int y1 = lua_tonumber(L,2);
-        int x2 = lua_tonumber(L,3);
-        int y2 = lua_tonumber(L,4);
+    else if (nargs == 4) {
+        int x1 = fastarg_num(args, nargs, 1);
+        int y1 = fastarg_num(args, nargs, 2);
+        int x2 = fastarg_num(args, nargs, 3);
+        int y2 = fastarg_num(args, nargs, 4);
 
         _graphicsForLuaApi->line(x1, y1, x2, y2);
     }
     else {
-        int x1 = lua_tonumber(L,1);
-        int y1 = lua_tonumber(L,2);
-        int x2 = lua_tonumber(L,3);
-        int y2 = lua_tonumber(L,4);
-        int16_t c = lua_tonumber(L,5);
+        int x1 = fastarg_num(args, nargs, 1);
+        int y1 = fastarg_num(args, nargs, 2);
+        int x2 = fastarg_num(args, nargs, 3);
+        int y2 = fastarg_num(args, nargs, 4);
+        int16_t c = fastarg_num(args, nargs, 5);
 
         _graphicsForLuaApi->line(x1, y1, x2, y2, c);
     }
@@ -156,21 +156,21 @@ int line (lua_State *L){
     return 0;
 }
 
-int tline (lua_State *L){
+int tline (lua_State *L, StkId args, int nargs){
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     fix32 mx = 0, my = 0, mdx = fix32::frombits(0x2000), mdy = 0;
 
-    if (lua_gettop(L) >= 6) {
-        x0 = lua_tonumber(L,1);
-        y0 = lua_tonumber(L,2);
-        x1 = lua_tonumber(L,3);
-        y1 = lua_tonumber(L,4);
-        mx = lua_tonumber(L,5);
-        my = lua_tonumber(L,6);
+    if (nargs >= 6) {
+        x0 = fastarg_num(args, nargs, 1);
+        y0 = fastarg_num(args, nargs, 2);
+        x1 = fastarg_num(args, nargs, 3);
+        y1 = fastarg_num(args, nargs, 4);
+        mx = fastarg_num(args, nargs, 5);
+        my = fastarg_num(args, nargs, 6);
     }
-    if (lua_gettop(L) > 7){
-        mdx = lua_tonumber(L,7);
-        mdy = lua_tonumber(L,8);
+    if (nargs > 7){
+        mdx = fastarg_num(args, nargs, 7);
+        mdy = fastarg_num(args, nargs, 8);
     }
 
     _graphicsForLuaApi->tline(x0, y0, x1, y1, mx, my, mdx, mdy);
@@ -178,20 +178,20 @@ int tline (lua_State *L){
     return 0;
 }
 
-int circ(lua_State *L){
-    int ox = lua_tonumber(L,1);
-    int oy = lua_tonumber(L,2);
+int circ(lua_State *L, StkId args, int nargs){
+    int ox = fastarg_num(args, nargs, 1);
+    int oy = fastarg_num(args, nargs, 2);
 
-    if (lua_gettop(L) == 2) {
+    if (nargs == 2) {
         _graphicsForLuaApi->circ(ox, oy);
     } 
-    else if (lua_gettop(L) == 3){
-        int r = lua_tonumber(L,3);
+    else if (nargs == 3){
+        int r = fastarg_num(args, nargs, 3);
         _graphicsForLuaApi->circ(ox, oy, r);
     }
-    else if (lua_gettop(L) > 3){
-        int r = lua_tonumber(L,3);
-        int16_t c = lua_tonumber(L,4);
+    else if (nargs > 3){
+        int r = fastarg_num(args, nargs, 3);
+        int16_t c = fastarg_num(args, nargs, 4);
 
         _graphicsForLuaApi->circ(ox, oy, r, c);
     }
@@ -199,20 +199,20 @@ int circ(lua_State *L){
     return 0;
 }
 
-int circfill(lua_State *L){
-    int ox = lua_tonumber(L,1);
-    int oy = lua_tonumber(L,2);
+int circfill(lua_State *L, StkId args, int nargs){
+    int ox = fastarg_num(args, nargs, 1);
+    int oy = fastarg_num(args, nargs, 2);
 
-    if (lua_gettop(L) == 2) {
+    if (nargs == 2) {
         _graphicsForLuaApi->circfill(ox, oy);
     } 
-    else if (lua_gettop(L) == 3){
-        int r = lua_tonumber(L,3);
+    else if (nargs == 3){
+        int r = fastarg_num(args, nargs, 3);
         _graphicsForLuaApi->circfill(ox, oy, r);
     }
-    else if (lua_gettop(L) > 3){
-        int r = lua_tonumber(L,3);
-        int16_t c = lua_tonumber(L,4);
+    else if (nargs > 3){
+        int r = fastarg_num(args, nargs, 3);
+        int16_t c = fastarg_num(args, nargs, 4);
 
         _graphicsForLuaApi->circfill(ox, oy, r, c);
     }
@@ -220,20 +220,20 @@ int circfill(lua_State *L){
     return 0;
 }
 
-int oval(lua_State *L){
+int oval(lua_State *L, StkId args, int nargs){
 
-    if (lua_gettop(L) >= 4) {
-        int x1 = lua_tonumber(L,1);
-        int y1 = lua_tonumber(L,2);
-        int x2 = lua_tonumber(L,3);
-        int y2 = lua_tonumber(L,4);
+    if (nargs >= 4) {
+        int x1 = fastarg_num(args, nargs, 1);
+        int y1 = fastarg_num(args, nargs, 2);
+        int x2 = fastarg_num(args, nargs, 3);
+        int y2 = fastarg_num(args, nargs, 4);
 
-        if (lua_gettop(L) == 4){
+        if (nargs == 4){
             _graphicsForLuaApi->oval(x1, y1, x2, y2);
 
         }
         else {
-            int16_t c = lua_tonumber(L,5);
+            int16_t c = fastarg_num(args, nargs, 5);
 
             _graphicsForLuaApi->oval(x1, y1, x2, y2, c);
         }
@@ -242,19 +242,19 @@ int oval(lua_State *L){
     return 0;
 }
 
-int ovalfill(lua_State *L){
-    if (lua_gettop(L) >= 4) {
-        int x1 = lua_tonumber(L,1);
-        int y1 = lua_tonumber(L,2);
-        int x2 = lua_tonumber(L,3);
-        int y2 = lua_tonumber(L,4);
+int ovalfill(lua_State *L, StkId args, int nargs){
+    if (nargs >= 4) {
+        int x1 = fastarg_num(args, nargs, 1);
+        int y1 = fastarg_num(args, nargs, 2);
+        int x2 = fastarg_num(args, nargs, 3);
+        int y2 = fastarg_num(args, nargs, 4);
 
-        if (lua_gettop(L) == 4){
+        if (nargs == 4){
             _graphicsForLuaApi->ovalfill(x1, y1, x2, y2);
 
         }
         else {
-            int16_t c = lua_tonumber(L,5);
+            int16_t c = fastarg_num(args, nargs, 5);
 
             _graphicsForLuaApi->ovalfill(x1, y1, x2, y2, c);
         }
@@ -263,20 +263,20 @@ int ovalfill(lua_State *L){
     return 0;
 }
 
-int rect(lua_State *L){
+int rect(lua_State *L, StkId args, int nargs){
 
-    if (lua_gettop(L) >= 4) {
-        int x1 = lua_tonumber(L,1);
-        int y1 = lua_tonumber(L,2);
-        int x2 = lua_tonumber(L,3);
-        int y2 = lua_tonumber(L,4);
+    if (nargs >= 4) {
+        int x1 = fastarg_num(args, nargs, 1);
+        int y1 = fastarg_num(args, nargs, 2);
+        int x2 = fastarg_num(args, nargs, 3);
+        int y2 = fastarg_num(args, nargs, 4);
 
-        if (lua_gettop(L) == 4){
+        if (nargs == 4){
             _graphicsForLuaApi->rect(x1, y1, x2, y2);
 
         }
         else {
-            int16_t c = lua_tonumber(L,5);
+            int16_t c = fastarg_num(args, nargs, 5);
 
             _graphicsForLuaApi->rect(x1, y1, x2, y2, c);
         }
@@ -285,19 +285,19 @@ int rect(lua_State *L){
     return 0;
 }
 
-int rectfill(lua_State *L){
-    if (lua_gettop(L) >= 4) {
-        int x1 = lua_tonumber(L,1);
-        int y1 = lua_tonumber(L,2);
-        int x2 = lua_tonumber(L,3);
-        int y2 = lua_tonumber(L,4);
+int rectfill(lua_State *L, StkId args, int nargs){
+    if (nargs >= 4) {
+        int x1 = fastarg_num(args, nargs, 1);
+        int y1 = fastarg_num(args, nargs, 2);
+        int x2 = fastarg_num(args, nargs, 3);
+        int y2 = fastarg_num(args, nargs, 4);
 
-        if (lua_gettop(L) == 4){
+        if (nargs == 4){
             _graphicsForLuaApi->rectfill(x1, y1, x2, y2);
 
         }
         else {
-            int16_t c = lua_tonumber(L,5);
+            int16_t c = fastarg_num(args, nargs, 5);
 
             _graphicsForLuaApi->rectfill(x1, y1, x2, y2, c);
         }
@@ -306,20 +306,20 @@ int rectfill(lua_State *L){
     return 0;
 }
 
-int rrect(lua_State *L){
+int rrect(lua_State *L, StkId args, int nargs){
 
-    if (lua_gettop(L) >= 5) {
-        int x = lua_tonumber(L,1);
-        int y = lua_tonumber(L,2);
-        int w = lua_tonumber(L,3);
-        int h = lua_tonumber(L,4);
-        int r = lua_tonumber(L,5);
+    if (nargs >= 5) {
+        int x = fastarg_num(args, nargs, 1);
+        int y = fastarg_num(args, nargs, 2);
+        int w = fastarg_num(args, nargs, 3);
+        int h = fastarg_num(args, nargs, 4);
+        int r = fastarg_num(args, nargs, 5);
 
-        if (lua_gettop(L) == 5){
+        if (nargs == 5){
             _graphicsForLuaApi->rrect(x, y, w, h, r);
         }
         else {
-            int16_t c = lua_tonumber(L,6);
+            int16_t c = fastarg_num(args, nargs, 6);
 
             _graphicsForLuaApi->rrect(x, y, w, h, r, c);
         }
@@ -328,19 +328,19 @@ int rrect(lua_State *L){
     return 0;
 }
 
-int rrectfill(lua_State *L){
-    if (lua_gettop(L) >= 5) {
-        int x = lua_tonumber(L,1);
-        int y = lua_tonumber(L,2);
-        int w = lua_tonumber(L,3);
-        int h = lua_tonumber(L,4);
-        int r = lua_tonumber(L,5);
+int rrectfill(lua_State *L, StkId args, int nargs){
+    if (nargs >= 5) {
+        int x = fastarg_num(args, nargs, 1);
+        int y = fastarg_num(args, nargs, 2);
+        int w = fastarg_num(args, nargs, 3);
+        int h = fastarg_num(args, nargs, 4);
+        int r = fastarg_num(args, nargs, 5);
 
-        if (lua_gettop(L) == 5){
+        if (nargs == 5){
             _graphicsForLuaApi->rrectfill(x, y, w, h, r);
         }
         else {
-            int16_t c = lua_tonumber(L,6);
+            int16_t c = fastarg_num(args, nargs, 6);
 
             _graphicsForLuaApi->rrectfill(x, y, w, h, r, c);
         }
@@ -411,31 +411,31 @@ int print(lua_State *L){
     return 1;
 }
 
-int spr(lua_State *L) {
-    if (lua_gettop(L) < 3) {
+int spr(lua_State *L, StkId args, int nargs) {
+    if (nargs < 3) {
         return 0;
     }
 
-    int n = lua_tonumber(L,1);
-    int x = lua_tonumber(L,2);
-    int y = lua_tonumber(L,3);
+    int n = fastarg_num(args, nargs, 1);
+    int x = fastarg_num(args, nargs, 2);
+    int y = fastarg_num(args, nargs, 3);
     fix32 w = 1.0;
     fix32 h = 1.0;
     bool flip_x = false;
     bool flip_y = false;
 
 
-    if (lua_gettop(L) > 3){
-        w = lua_tonumber(L,4);
+    if (nargs > 3){
+        w = fastarg_num(args, nargs, 4);
     }
-    if (lua_gettop(L) > 4) {
-        h = lua_tonumber(L,5);
+    if (nargs > 4) {
+        h = fastarg_num(args, nargs, 5);
     }
-    if (lua_gettop(L) > 5) {
-        flip_x = lua_toboolean(L,6);
+    if (nargs > 5) {
+        flip_x = fastarg_bool(args, nargs, 6);
     }
-    if (lua_gettop(L) > 6) {
-        flip_y = lua_toboolean(L,7);
+    if (nargs > 6) {
+        flip_y = fastarg_bool(args, nargs, 7);
     }
 
     _graphicsForLuaApi->spr(n, x, y, w, h, flip_x, flip_y);
@@ -443,34 +443,34 @@ int spr(lua_State *L) {
     return 0;
 }
 
-int sspr(lua_State *L) {
-    if (lua_gettop(L) < 6) {
+int sspr(lua_State *L, StkId args, int nargs) {
+    if (nargs < 6) {
         return 0;
     }
 
-    int sx = lua_tonumber(L,1);
-    int sy = lua_tonumber(L,2);
-    int sw = lua_tonumber(L,3);
-    int sh = lua_tonumber(L,4);
-    int dx = lua_tonumber(L,5);
-    int dy = lua_tonumber(L,6);
+    int sx = fastarg_num(args, nargs, 1);
+    int sy = fastarg_num(args, nargs, 2);
+    int sw = fastarg_num(args, nargs, 3);
+    int sh = fastarg_num(args, nargs, 4);
+    int dx = fastarg_num(args, nargs, 5);
+    int dy = fastarg_num(args, nargs, 6);
 
     int dw = sw;
     int dh = sh;
     bool flip_x = false;
     bool flip_y = false;
 
-    if (lua_gettop(L) > 6){
-        dw = lua_tonumber(L,7);
+    if (nargs > 6){
+        dw = fastarg_num(args, nargs, 7);
     }
-    if (lua_gettop(L) > 7){
-        dh = lua_tonumber(L,8);
+    if (nargs > 7){
+        dh = fastarg_num(args, nargs, 8);
     }
-    if (lua_gettop(L) > 8){
-        flip_x = lua_toboolean(L,9);
+    if (nargs > 8){
+        flip_x = fastarg_bool(args, nargs, 9);
     }
-    if (lua_gettop(L) > 9){
-        flip_y = lua_toboolean(L,10);
+    if (nargs > 9){
+        flip_y = fastarg_bool(args, nargs, 10);
     }
 
     _graphicsForLuaApi->sspr(
@@ -488,51 +488,51 @@ int sspr(lua_State *L) {
     return 0;
 }
 
-LUAI_HOTSEC int fget(lua_State *L) {
-    fix32 n = lua_tonumber(L,1);
+LUAI_HOTSEC int fget(lua_State *L, StkId args, int nargs) {
+    fix32 n = fastarg_num(args, nargs, 1);
 
-    if (lua_gettop(L) == 1) {
+    if (nargs == 1) {
         uint8_t result = _graphicsForLuaApi->fget((uint8_t)n);
-        lua_pushinteger(L, result);
+        setnvalue(args - 1, cast_num(result));
     }
     else {
-        fix32 f = lua_tonumber(L,2);
+        fix32 f = fastarg_num(args, nargs, 2);
         bool result = _graphicsForLuaApi->fget((uint8_t)n, (uint8_t)f);
-        lua_pushboolean(L, result);
+        setbvalue(args - 1, (result) != 0);
     }
 
     return 1;
 }
 
-int fset(lua_State *L) {
-    fix32 n = lua_tonumber(L,1);
+int fset(lua_State *L, StkId args, int nargs) {
+    fix32 n = fastarg_num(args, nargs, 1);
 
-    if (lua_gettop(L) > 2) {
-        fix32 f = lua_tonumber(L,2);
-        bool v = lua_toboolean(L,3);
+    if (nargs > 2) {
+        fix32 f = fastarg_num(args, nargs, 2);
+        bool v = fastarg_bool(args, nargs, 3);
         _graphicsForLuaApi->fset((uint8_t)n, (uint8_t)f, v);
     }
     else {
-        fix32 v = lua_tonumber(L,2);
+        fix32 v = fastarg_num(args, nargs, 2);
         _graphicsForLuaApi->fset((uint8_t)n, (uint8_t)v);
     }
 
     return 0;
 }
 
-int sget(lua_State *L) {
-    int x = lua_tonumber(L,1);
-    int y = lua_tonumber(L,2);
+int sget(lua_State *L, StkId args, int nargs) {
+    int x = fastarg_num(args, nargs, 1);
+    int y = fastarg_num(args, nargs, 2);
     uint8_t result = _graphicsForLuaApi->sget((uint8_t)x, (uint8_t)y);
-    lua_pushinteger(L, result);
+    setnvalue(args - 1, cast_num(result));
 
     return 1;
 }
 
-int sset(lua_State *L) {
-    int x = lua_tonumber(L,1);
-    int y = lua_tonumber(L,2);
-    int16_t c = lua_tonumber(L,3);
+int sset(lua_State *L, StkId args, int nargs) {
+    int x = fastarg_num(args, nargs, 1);
+    int y = fastarg_num(args, nargs, 2);
+    int16_t c = fastarg_num(args, nargs, 3);
     _graphicsForLuaApi->sset(x, y, c);
 
     return 0;
@@ -580,53 +580,53 @@ int clip(lua_State *L) {
     return 4;
 }
 
-LUAI_HOTSEC int mget(lua_State *L) {
-    int celx = lua_tonumber(L,1);
-    int cely = lua_tonumber(L,2);
+LUAI_HOTSEC int mget(lua_State *L, StkId args, int nargs) {
+    int celx = fastarg_num(args, nargs, 1);
+    int cely = fastarg_num(args, nargs, 2);
 
     uint8_t result = _graphicsForLuaApi->mget(celx, cely);
-    lua_pushnumber(L, result);
+    setnvalue(args - 1, cast_num(result));
 
     return 1;
 }
 
-int mset(lua_State *L) {
-    int celx = lua_tonumber(L,1);
-    int cely = lua_tonumber(L,2);
-    int16_t snum = lua_tonumber(L, 3);
+int mset(lua_State *L, StkId args, int nargs) {
+    int celx = fastarg_num(args, nargs, 1);
+    int cely = fastarg_num(args, nargs, 2);
+    int16_t snum = fastarg_num(args, nargs, 3);
 
     _graphicsForLuaApi->mset(celx, cely, snum);
 
     return 0;
 }
 
-int gfx_map(lua_State *L) {
+int gfx_map(lua_State *L, StkId args, int nargs) {
     const Graphics::MapGeometry& geo = _graphicsForLuaApi->getMapGeometry();
 
     int celx = 0, cely = 0, sx = 0, sy = 0, celw = geo.mapW, celh = geo.mapH, argc;
-    argc = lua_gettop(L);
+    argc = nargs;
     if (argc > 0) {
-        celx = lua_tonumber(L,1);
+        celx = fastarg_num(args, nargs, 1);
     }
     if (argc > 1) {
-        cely = lua_tonumber(L,2);
+        cely = fastarg_num(args, nargs, 2);
     }
     if (argc > 2) {
-        sx = lua_tonumber(L,3);
+        sx = fastarg_num(args, nargs, 3);
     }
     if (argc > 3) {
-        sy = lua_tonumber(L,4);
+        sy = fastarg_num(args, nargs, 4);
     }
     if (argc > 4) {
-        celw = lua_tonumber(L,5);
+        celw = fastarg_num(args, nargs, 5);
     }
     if (argc > 5) {
-        celh = lua_tonumber(L,6);
+        celh = fastarg_num(args, nargs, 6);
     }
     int16_t layer = 0;
 
     if (argc > 6){
-        layer = lua_tonumber(L,7);
+        layer = fastarg_num(args, nargs, 7);
     }
 
     _graphicsForLuaApi->map(celx, cely, sx, sy, celw, celh, layer);
@@ -702,14 +702,14 @@ int pal(lua_State *L) {
     return 1;
 }
 
-int palt(lua_State *L) {
+int palt(lua_State *L, StkId args, int nargs) {
     int16_t prev = 0;
     //only 0th color is set to transparent if called with no args
     int16_t c = 0;
     c |= 1UL << 15;
-    if (lua_gettop(L) < 2) {
-        if (lua_gettop(L) == 1){
-            c = lua_tonumber(L,1);
+    if (nargs < 2) {
+        if (nargs == 1){
+            c = fastarg_num(args, nargs, 1);
         }
         //c is a bitfield of what colors should be transparent
         for (int i = 0; i < 16; i++){
@@ -723,12 +723,12 @@ int palt(lua_State *L) {
         }
     }
     else {
-        c = lua_tonumber(L,1);
-        bool t = lua_toboolean(L,2);
+        c = fastarg_num(args, nargs, 1);
+        bool t = fastarg_bool(args, nargs, 2);
         prev = _graphicsForLuaApi->palt(c, t);
     }
 
-    lua_pushnumber(L, prev);
+    setnvalue(args - 1, cast_num(prev));
 
     return 1;
 }
@@ -754,15 +754,15 @@ int cursor(lua_State *L) {
     return 2;
 }
 
-int fillp(lua_State *L) {
+int fillp(lua_State *L, StkId args, int nargs) {
     fix32 pat = 0;
-    if (lua_gettop(L) > 0) {
-        pat = lua_tonumber(L, 1);
+    if (nargs > 0) {
+        pat = fastarg_num(args, nargs, 1);
     }
 
     fix32 prev = _graphicsForLuaApi->fillp(pat);
 
-    lua_pushnumber(L, prev);
+    setnvalue(args - 1, cast_num(prev));
 
     return 1;
 }
@@ -776,57 +776,57 @@ int fillp(lua_State *L) {
 //Input
 
 //input api
-int btn(lua_State *L){
-    int numArgs = lua_gettop(L);
+int btn(lua_State *L, StkId args, int nargs){
+    int numArgs = nargs;
     if (numArgs == 0) {
         uint8_t btnstate = _inputForLuaApi->btn();
 
-        lua_pushnumber(L, btnstate);
+        setnvalue(args - 1, cast_num(btnstate));
     }
     else {
-        fix32 i = lua_tonumber(L,1);
+        fix32 i = fastarg_num(args, nargs, 1);
         int p = 0;
         if (numArgs > 1){
-            p = lua_tonumber(L,2);
+            p = fastarg_num(args, nargs, 2);
         };
 
         bool pressed = _inputForLuaApi->btn((int)i, p);
 
-        lua_pushboolean(L, pressed);
+        setbvalue(args - 1, (pressed) != 0);
     }
 
     return 1;
 }
-int btnp(lua_State *L){
-    int numArgs = lua_gettop(L);
+int btnp(lua_State *L, StkId args, int nargs){
+    int numArgs = nargs;
     if (numArgs == 0) {
         uint8_t btnpstate = _inputForLuaApi->btnp();
 
-        lua_pushnumber(L, btnpstate);
+        setnvalue(args - 1, cast_num(btnpstate));
     }
     else {
-        fix32 i = lua_tonumber(L,1);
+        fix32 i = fastarg_num(args, nargs, 1);
         int p = 0;
         if (numArgs > 1){
-            p = lua_tonumber(L,2);
+            p = fastarg_num(args, nargs, 2);
         };
 
         bool pressed = _inputForLuaApi->btnp((int)i, p);
 
-        lua_pushboolean(L, pressed);
+        setbvalue(args - 1, (pressed) != 0);
     }
 
     return 1;
 }
 
 //System
-LUAI_HOTSEC int time(lua_State *L) {
+LUAI_HOTSEC int time(lua_State *L, StkId args, int nargs) {
     int frameCount = _vmForLuaApi->GetFrameCount();
     int targetFps = _vmForLuaApi->GetTargetFps();
 
     fix32 seconds = (fix32)frameCount / (fix32)targetFps;
 
-    lua_pushnumber(L, seconds);
+    setnvalue(args - 1, cast_num(seconds));
 
     return 1;
 }
@@ -1042,38 +1042,38 @@ int stat(lua_State *L) {
 }
 
 //Audio
-int music(lua_State *L) {
-    int n = lua_tonumber(L,1);
+int music(lua_State *L, StkId args, int nargs) {
+    int n = fastarg_num(args, nargs, 1);
     int fadems = 0;
-    if (lua_gettop(L) > 1) {
-        fadems = (int)lua_tonumber(L, 2);
+    if (nargs > 1) {
+        fadems = (int)fastarg_num(args, nargs, 2);
     }
     int channelmask = 0;
-    if (lua_gettop(L) > 2) {
-        channelmask = (int)lua_tonumber(L, 3);
+    if (nargs > 2) {
+        channelmask = (int)fastarg_num(args, nargs, 3);
     }
 
     _audioForLuaApi->api_music(n, fadems, channelmask);
     return 0;
 }
 
-int sfx(lua_State *L) {
-    fix32 n = lua_tonumber(L,1);
+int sfx(lua_State *L, StkId args, int nargs) {
+    fix32 n = fastarg_num(args, nargs, 1);
     int channel = -1;
-    if (lua_gettop(L) > 1) {
-        channel = (int)lua_tonumber(L, 2);
+    if (nargs > 1) {
+        channel = (int)fastarg_num(args, nargs, 2);
     }
     int offset = 0;
-    if (lua_gettop(L) > 2) {
-        offset = (int)lua_tonumber(L, 3);
+    if (nargs > 2) {
+        offset = (int)fastarg_num(args, nargs, 3);
     }
     int length = -1;
-    if (lua_gettop(L) > 3) {
-        length = (int)lua_tonumber(L, 4);
+    if (nargs > 3) {
+        length = (int)fastarg_num(args, nargs, 4);
     }
 
     int result = _audioForLuaApi->api_sfx((int)n, channel, offset, length);
-    lua_pushnumber(L, result);
+    setnvalue(args - 1, cast_num(result));
 
     return 1;
 }
@@ -1085,20 +1085,20 @@ int cstore(lua_State *L) {
     return noop("cstore");
 }
 
-int api_memcpy(lua_State *L) {
-    uint16_t dest = (uint16_t)lua_tointeger(L,1);
-    uint16_t src = (uint16_t)lua_tointeger(L,2);
-    uint16_t len = (uint16_t)lua_tointeger(L,3);
+int api_memcpy(lua_State *L, StkId args, int nargs) {
+    uint16_t dest = (uint16_t)fastarg_int(args, nargs, 1);
+    uint16_t src = (uint16_t)fastarg_int(args, nargs, 2);
+    uint16_t len = (uint16_t)fastarg_int(args, nargs, 3);
 
     _vmForLuaApi->vm_memcpy(dest, src, len);
 
     return 0;
 }
 
-int api_memset(lua_State *L) {
-    uint16_t dest = (uint16_t)lua_tointeger(L,1);
-    uint16_t val = (uint16_t)lua_tointeger(L,2);
-    uint16_t len = (uint16_t)lua_tointeger(L,3);
+int api_memset(lua_State *L, StkId args, int nargs) {
+    uint16_t dest = (uint16_t)fastarg_int(args, nargs, 1);
+    uint16_t val = (uint16_t)fastarg_int(args, nargs, 2);
+    uint16_t len = (uint16_t)fastarg_int(args, nargs, 3);
 
     _vmForLuaApi->vm_memset(dest, val, len);
 
@@ -1136,13 +1136,13 @@ int peek(lua_State *L) {
     return numToReturn;
 }
 
-int poke(lua_State *L) {
-    int numArgs = lua_gettop(L);
+int poke(lua_State *L, StkId args, int nargs) {
+    int numArgs = nargs;
 
-    uint16_t dest = (uint16_t)lua_tointeger(L,1);
+    uint16_t dest = (uint16_t)fastarg_int(args, nargs, 1);
     uint8_t val = 0;
     if (numArgs > 1) {
-        val = lua_tonumber(L,2);
+        val = fastarg_num(args, nargs, 2);
     }
 
     _vmForLuaApi->vm_poke(dest, val);
@@ -1154,7 +1154,7 @@ int poke(lua_State *L) {
             effectiveNumArgs = 8192;
         }
         for(int i = 1; i <= effectiveNumArgs; i++) {
-            val = lua_tonumber(L, 2 + i);
+            val = fastarg_num(args, nargs, 2 + i);
             _vmForLuaApi->vm_poke(dest + i, val);
         }
     }
@@ -1162,31 +1162,31 @@ int poke(lua_State *L) {
     return 0;
 }
 
-int peek2(lua_State *L) {
-    uint16_t addr = (uint16_t)lua_tointeger(L,1);
+int peek2(lua_State *L, StkId args, int nargs) {
+    uint16_t addr = (uint16_t)fastarg_int(args, nargs, 1);
 
     int16_t val = _vmForLuaApi->vm_peek2(addr);
 
-    lua_pushinteger(L, val);
+    setnvalue(args - 1, cast_num(val));
 
     return 1;
 }
 
-int poke2(lua_State *L) {
-    int numArgs = lua_gettop(L);
+int poke2(lua_State *L, StkId args, int nargs) {
+    int numArgs = nargs;
 
-    uint16_t dest = (uint16_t)lua_tointeger(L,1);
+    uint16_t dest = (uint16_t)fastarg_int(args, nargs, 1);
 
     int val = 0;
     if (numArgs > 1) {
-        val = lua_tonumber(L,2);
+        val = fastarg_num(args, nargs, 2);
     }
 
     _vmForLuaApi->vm_poke2(dest, (int16_t)val);
 
     if (numArgs > 2) {
         for(int i = 1; i <= (numArgs - 2); i++) {
-            val = lua_tonumber(L, 2 + i);
+            val = fastarg_num(args, nargs, 2 + i);
             _vmForLuaApi->vm_poke2(dest + i, (int16_t)val);
         }
     }
@@ -1194,31 +1194,31 @@ int poke2(lua_State *L) {
     return 0;
 }
 
-int peek4(lua_State *L) {
-    uint16_t addr = (uint16_t)lua_tointeger(L,1);
+int peek4(lua_State *L, StkId args, int nargs) {
+    uint16_t addr = (uint16_t)fastarg_int(args, nargs, 1);
 
     fix32 val = _vmForLuaApi->vm_peek4(addr);
 
-    lua_pushnumber(L, val);
+    setnvalue(args - 1, cast_num(val));
 
     return 1;
 }
 
-int poke4(lua_State *L) {
-    int numArgs = lua_gettop(L);
+int poke4(lua_State *L, StkId args, int nargs) {
+    int numArgs = nargs;
 
-    uint16_t dest = (uint16_t)lua_tointeger(L,1);
+    uint16_t dest = (uint16_t)fastarg_int(args, nargs, 1);
 
     fix32 val = 0;
     if (numArgs > 1) {
-        val = lua_tonumber(L,2);
+        val = fastarg_num(args, nargs, 2);
     }
 
     _vmForLuaApi->vm_poke4(dest, val);
 
     if (numArgs > 2) {
         for(int i = 1; i <= (numArgs - 2); i++) {
-            val = lua_tonumber(L, 2 + i);
+            val = fastarg_num(args, nargs, 2 + i);
             _vmForLuaApi->vm_poke4(dest + i, val);
         }
     }
@@ -1266,19 +1266,19 @@ int cartdata(lua_State *L) {
     return 1;
 }
 
-int dget(lua_State *L) {
-    int addr = lua_tonumber(L,1);
+int dget(lua_State *L, StkId args, int nargs) {
+    int addr = fastarg_num(args, nargs, 1);
 
     fix32 val = _vmForLuaApi->vm_dget(addr);
 
-    lua_pushnumber(L, val);
+    setnvalue(args - 1, cast_num(val));
 
     return 1;
 }
 
-int dset(lua_State *L) {
-    int dest = lua_tonumber(L,1);
-    fix32 val = lua_tonumber(L,2);
+int dset(lua_State *L, StkId args, int nargs) {
+    int dest = fastarg_num(args, nargs, 1);
+    fix32 val = fastarg_num(args, nargs, 2);
 
     _vmForLuaApi->vm_dset(dest, val);
 
@@ -1327,16 +1327,16 @@ LUAI_HOTSEC int rnd(lua_State *L) {
     return 1;
 }
 
-int srand(lua_State *L) {
-    fix32 seed = lua_tonumber(L,1);
+int srand(lua_State *L, StkId args, int nargs) {
+    fix32 seed = fastarg_num(args, nargs, 1);
     _vmForLuaApi->api_srand(seed);
 
     return 0;
 }
 
-int _update_buttons(lua_State *L) {
+int _update_buttons(lua_State *L, StkId args, int nargs) {
     //truthy arg marks the scan whose presses the cart's _update consumes
-    _vmForLuaApi->update_buttons(lua_toboolean(L, 1));
+    _vmForLuaApi->update_buttons(fastarg_bool(args, nargs, 1));
 
     return 0;
 }

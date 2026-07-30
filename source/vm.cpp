@@ -35,12 +35,23 @@
   #include <luaprof.h>
 //}
 
+// Most of the PICO-8 API is registered as a fast C function (LUA_TFCF), which
+// OP_CALL calls without building a CallInfo. See libs/z8lua/luafastcall.h for
+// what those promise; the ones that allocate, throw, walk a table or return a
+// variable number of results stay ordinary lua_register calls below.
+// The cast is not decoration: `time` also names C's time(), so without it the
+// profiler's void* argument cannot pick an overload.
+#define lua_register_fast(L,n,f) \
+    (luaprof_name((void *)(lua_FastFunction)(f), (n)), \
+     lua_pushfastfunction(L, (f)), lua_setglobal(L, (n)))
+
 #if defined(LUA_PROFILE)
-// The profiler can only see a bare lua_CFunction pointer at the call site in
-// luaD_precall, so names have to be captured where they're still known.
-// luaL_setfuncs covers the batch-registered libraries; this covers the 76
-// individually-registered PICO-8 API functions below without touching each
-// call, since lua_register is itself just a macro over pushcfunction+setglobal.
+// The profiler can only see a bare function pointer at the call site in
+// luaD_precall (or in OP_CALL's fast path), so names have to be captured where
+// they're still known. luaL_setfuncs covers the batch-registered libraries;
+// this covers the individually-registered PICO-8 API functions below without
+// touching each call, since lua_register is itself just a macro over
+// pushcfunction+setglobal. lua_register_fast above does its own naming.
 #undef lua_register
 #define lua_register(L,n,f) \
     (luaprof_name((void *)(lua_CFunction)(f), (n)), \
@@ -157,83 +168,83 @@ bool _initializeLuaState(lua_State* luaState) {
     //register global functions first, they will get local aliases when
     //the rest of the api is registered
     //graphics
-    lua_register(luaState, "cls", cls);
-    lua_register(luaState, "pset", pset);
-    lua_register(luaState, "pget", pget);
-    lua_register(luaState, "color", color);
-    lua_register(luaState, "line", line);
-    lua_register(luaState, "tline", tline);
-    lua_register(luaState, "circ", circ);
-    lua_register(luaState, "circfill", circfill);
-    lua_register(luaState, "oval", oval);
-    lua_register(luaState, "ovalfill", ovalfill);
-    lua_register(luaState, "rect", rect);
-    lua_register(luaState, "rectfill", rectfill);
-    lua_register(luaState, "rrect", rrect);
-    lua_register(luaState, "rrectfill", rrectfill);
+    lua_register_fast(luaState, "cls", cls);
+    lua_register_fast(luaState, "pset", pset);
+    lua_register_fast(luaState, "pget", pget);
+    lua_register_fast(luaState, "color", color);
+    lua_register_fast(luaState, "line", line);
+    lua_register_fast(luaState, "tline", tline);
+    lua_register_fast(luaState, "circ", circ);
+    lua_register_fast(luaState, "circfill", circfill);
+    lua_register_fast(luaState, "oval", oval);
+    lua_register_fast(luaState, "ovalfill", ovalfill);
+    lua_register_fast(luaState, "rect", rect);
+    lua_register_fast(luaState, "rectfill", rectfill);
+    lua_register_fast(luaState, "rrect", rrect);
+    lua_register_fast(luaState, "rrectfill", rrectfill);
     lua_register(luaState, "print", print);
     lua_register(luaState, "cursor", cursor);
-    lua_register(luaState, "spr", spr);
-    lua_register(luaState, "sspr", sspr);
-    lua_register(luaState, "fget", fget);
-    lua_register(luaState, "fset", fset);
-    lua_register(luaState, "sget", sget);
-    lua_register(luaState, "sset", sset);
+    lua_register_fast(luaState, "spr", spr);
+    lua_register_fast(luaState, "sspr", sspr);
+    lua_register_fast(luaState, "fget", fget);
+    lua_register_fast(luaState, "fset", fset);
+    lua_register_fast(luaState, "sget", sget);
+    lua_register_fast(luaState, "sset", sset);
     lua_register(luaState, "camera", camera);
     lua_register(luaState, "clip", clip);
 
     lua_register(luaState, "pal", pal);
-    lua_register(luaState, "palt", palt);
+    lua_register_fast(luaState, "palt", palt);
 
-    lua_register(luaState, "mget", mget);
-    lua_register(luaState, "mset", mset);
-    lua_register(luaState, "map", gfx_map);
-    lua_register(luaState, "mapdraw", gfx_map);
+    lua_register_fast(luaState, "mget", mget);
+    lua_register_fast(luaState, "mset", mset);
+    lua_register_fast(luaState, "map", gfx_map);
+    lua_register_fast(luaState, "mapdraw", gfx_map);
 
     //stubbed in graphics:
-    lua_register(luaState, "fillp", fillp);
+    lua_register_fast(luaState, "fillp", fillp);
 
     //input
-    lua_register(luaState, "btn", btn);
-    lua_register(luaState, "btnp", btnp);
+    lua_register_fast(luaState, "btn", btn);
+    lua_register_fast(luaState, "btnp", btnp);
 
-    lua_register(luaState, "time", time);
-    lua_register(luaState, "t", time);
+    lua_register_fast(luaState, "time", time);
+    lua_register_fast(luaState, "t", time);
 
     //audio:
-    lua_register(luaState, "music", music);
-    lua_register(luaState, "sfx", sfx);
+    lua_register_fast(luaState, "music", music);
+    lua_register_fast(luaState, "sfx", sfx);
 
     //memory
     lua_register(luaState, "cstore", cstore);
-    lua_register(luaState, "memcpy", api_memcpy);
-    lua_register(luaState, "memset", api_memset);
+    lua_register_fast(luaState, "memcpy", api_memcpy);
+    lua_register_fast(luaState, "memset", api_memset);
     lua_register(luaState, "peek", peek);
-    lua_register(luaState, "poke", poke);
-    lua_register(luaState, "peek2", peek2);
-    lua_register(luaState, "poke2", poke2);
-    lua_register(luaState, "peek4", peek4);
-    lua_register(luaState, "poke4", poke4); 
+    lua_register_fast(luaState, "poke", poke);
+    lua_register_fast(luaState, "peek2", peek2);
+    lua_register_fast(luaState, "poke2", poke2);
+    lua_register_fast(luaState, "peek4", peek4);
+    lua_register_fast(luaState, "poke4", poke4); 
     lua_register(luaState, "reload", reload);
     lua_register(luaState, "reset", reset);
 
     //cart data
     // lua_register(luaState, "cartdata", cartdata);
     lua_register(luaState, "__cartdata", cartdata);
-    lua_register(luaState, "dget", dget);
-    lua_register(luaState, "dset", dset);
+    lua_register_fast(luaState, "dget", dget);
+    lua_register_fast(luaState, "dset", dset);
 
     //
     lua_register(luaState, "printh", printh);
     lua_register(luaState, "stat", stat);
-    lua_register(luaState, "_update_buttons", _update_buttons);
+    lua_register_fast(luaState, "_update_buttons", _update_buttons);
     lua_register(luaState, "run", run);
     lua_register(luaState, "extcmd", extcmd);
     lua_register(luaState, "_set_fps", setFps);
 
     //rng
     lua_register(luaState, "rnd", rnd);
-    lua_register(luaState, "srand", srand);
+    lua_register_fast(luaState, "srand", srand);
 
     //load in global lua fuctions for pico 8- part of this is setting a local variable
     //with the same name as all the globals we just registered

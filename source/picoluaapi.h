@@ -8,6 +8,11 @@
   #include <lauxlib.h>
 //}
 
+// Most of the API below is declared as a fast C function, which takes its
+// arguments directly rather than through the Lua stack API. That needs StkId
+// and lua_FastFunction. See libs/z8lua/luafastcall.h for the contract.
+#include <luafastcall.h>
+
 #include "graphics.h"
 #include "Input.h"
 #include "vm.h"
@@ -17,37 +22,37 @@
 void initPicoApi(PicoRam* memory, Graphics* graphics, Input* input, Vm* vm, Audio* audio);
 
 //graphics api
-int cls(lua_State *L);
-int pset(lua_State *L);
-int pget(lua_State *L);
-int color(lua_State *L);
-int line (lua_State *L);
-int tline (lua_State *L);
-int circ(lua_State *L);
-int circfill(lua_State *L);
-int oval(lua_State *L);
-int ovalfill(lua_State *L);
-int rect(lua_State *L);
-int rectfill(lua_State *L);
-int rrect(lua_State *L);
-int rrectfill(lua_State *L);
+int cls(lua_State *L, StkId args, int nargs);
+int pset(lua_State *L, StkId args, int nargs);
+int pget(lua_State *L, StkId args, int nargs);
+int color(lua_State *L, StkId args, int nargs);
+int line (lua_State *L, StkId args, int nargs);
+int tline (lua_State *L, StkId args, int nargs);
+int circ(lua_State *L, StkId args, int nargs);
+int circfill(lua_State *L, StkId args, int nargs);
+int oval(lua_State *L, StkId args, int nargs);
+int ovalfill(lua_State *L, StkId args, int nargs);
+int rect(lua_State *L, StkId args, int nargs);
+int rectfill(lua_State *L, StkId args, int nargs);
+int rrect(lua_State *L, StkId args, int nargs);
+int rrectfill(lua_State *L, StkId args, int nargs);
 int print(lua_State *L);
-int spr(lua_State *L);
-int sspr(lua_State *L);
-int fget(lua_State *L);
-int fset(lua_State *L);
-int sget(lua_State *L);
-int sset(lua_State *L);
+int spr(lua_State *L, StkId args, int nargs);
+int sspr(lua_State *L, StkId args, int nargs);
+int fget(lua_State *L, StkId args, int nargs);
+int fset(lua_State *L, StkId args, int nargs);
+int sget(lua_State *L, StkId args, int nargs);
+int sset(lua_State *L, StkId args, int nargs);
 int camera(lua_State *L);
 int clip(lua_State *L);
-int mget(lua_State *L);
-int mset(lua_State *L);
-int gfx_map(lua_State *L);
+int mget(lua_State *L, StkId args, int nargs);
+int mset(lua_State *L, StkId args, int nargs);
+int gfx_map(lua_State *L, StkId args, int nargs);
 int pal(lua_State *L);
-int palt(lua_State *L);
+int palt(lua_State *L, StkId args, int nargs);
 int cursor(lua_State *L);
 //todo:
-int fillp(lua_State *L); 
+int fillp(lua_State *L, StkId args, int nargs);
 int flip(lua_State *L);
 //end todo
 
@@ -62,33 +67,33 @@ int flip(lua_State *L);
 */
 
 //input api
-int btn(lua_State *L);
-int btnp(lua_State *L);
+int btn(lua_State *L, StkId args, int nargs);
+int btnp(lua_State *L, StkId args, int nargs);
 
 //audio api
-int music(lua_State *L);
-int sfx(lua_State *L);
+int music(lua_State *L, StkId args, int nargs);
+int sfx(lua_State *L, StkId args, int nargs);
 
 //system
-int time(lua_State *L);
+int time(lua_State *L, StkId args, int nargs);
 int stat(lua_State *L);
 
 //memory api
 int cstore(lua_State *L);
-int api_memcpy(lua_State *L);
-int api_memset(lua_State *L);
+int api_memcpy(lua_State *L, StkId args, int nargs);
+int api_memset(lua_State *L, StkId args, int nargs);
 int peek(lua_State *L);
-int poke(lua_State *L);
-int peek2(lua_State *L);
-int poke2(lua_State *L);
-int peek4(lua_State *L);
-int poke4(lua_State *L);
+int poke(lua_State *L, StkId args, int nargs);
+int peek2(lua_State *L, StkId args, int nargs);
+int poke2(lua_State *L, StkId args, int nargs);
+int peek4(lua_State *L, StkId args, int nargs);
+int poke4(lua_State *L, StkId args, int nargs);
 int reload(lua_State *L);
 
 //cart data
 int cartdata(lua_State *L);
-int dget(lua_State *L);
-int dset(lua_State *L);
+int dget(lua_State *L, StkId args, int nargs);
+int dset(lua_State *L, StkId args, int nargs);
 
 //
 int printh(lua_State *L);
@@ -122,8 +127,8 @@ int getlualine(lua_State *L);
 //system functions
 
 int rnd(lua_State *L);
-int srand(lua_State *L);
-int _update_buttons(lua_State *L);
+int srand(lua_State *L, StkId args, int nargs);
+int _update_buttons(lua_State *L, StkId args, int nargs);
 int run(lua_State *L);
 int extcmd(lua_State *L);
 int load(lua_State *L);
