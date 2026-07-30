@@ -1606,6 +1606,25 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     FilterDecode filterMemo[4];
     for (int chan = 0; chan < 4; ++chan) filterMemo[chan].key = 0x100;
 
+    // A channel with nothing playing and no fade left reaches an exact fixed
+    // point after a single pass through the loop below, and then repeats that
+    // pass 447 more times per buffer for no effect. update_sfx_state_fixed
+    // returns immediately on `sfx == -1`, so `new_synth` keeps the zeros its
+    // constructor gave it apart from the three fields carried over from
+    // last_synth; volume is then 0 so no sample is generated; the harsh-change
+    // test compares zero against zero and cannot fire; and last_synth and
+    // last_main_* already hold exactly what the pass would write. The one
+    // thing that does keep happening is the reverb ring write, so the fast
+    // path below still does that.
+    //
+    // `settled` is deliberately fill-local rather than a new field on the
+    // channel: the first sample of each buffer runs the full path for every
+    // idle channel, which costs 4 channel-samples out of 1,792 and means there
+    // is no extra state to keep coherent across fills or through a save.
+    // lootslime holds all four channels idle permanently and was paying the
+    // full ~280 cycles per channel-sample for it.
+    bool settled[4] = {false, false, false, false};
+
     for (size_t base = 0; base < size; base += kAudioChunk){
     size_t const chunk_len = std::min(kAudioChunk, size - base);
 
@@ -1686,11 +1705,51 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             AUDIO_STAGE_MARK(st_music);
 
             z8::fixed_synth_param& last_synth = channel_state.last_synth;
+
+            // See `settled` above for why this is exact. Evaluated here rather
+            // than at the top of the channel so it sees the result of the music
+            // pickup block: if that just launched an sfx, the channel is busy.
+            //
+            // The channel-0 term is REDUNDANT and kept only because it makes the
+            // predicate mean what it says -- "this channel has nothing left to
+            // do". The music clock advance and the music pickup both sit above
+            // this test, outside the branch below, so they keep running for
+            // channel 0 whichever path it takes; and a channel reaching here
+            // with pattern != -1 has sfx == -1 anyway, so the skipped work would
+            // have done nothing. Deleting the term changes no output, which is
+            // why no fixture in test/audiotests.cpp can tell it apart -- do not
+            // read its presence as evidence that the clock depends on it.
+            bool const channel_idle =
+                channel_state.main_sfx.sfx == -1 &&
+                channel_state.sfx_music == -1 &&
+                channel_state.fade <= 0 &&
+                !(chan == 0 && _audioStateFixed._musicChannel.pattern != -1);
+
+            fixed16_t value = 0;
+            fixed16_t chan_reverb1_value, chan_reverb2_value, chan_damp1_value, chan_damp2_value;
+
+            if (channel_idle && settled[chan]) {
+                // A settled idle channel has last_synth.filters == 0, so the
+                // memoised decode would only hand back four zeros; the hardware
+                // registers are the sole remaining way to force a pass on.
+                //
+                // This path also leaves last_main_instrument and last_main_key
+                // holding whatever the settling pass left, where the full path
+                // would keep rewriting them. That is safe twice over: they are
+                // read only by the restart_custom test below, whose value is
+                // used only when volume > 0, and launch_sfx_fixed resets both to
+                // 0xff before this channel can play again. If restart_custom
+                // ever grows a second reader, revisit this.
+                chan_reverb1_value = cc.force_reverb1 ? FIXED16_ONE : 0;
+                chan_reverb2_value = cc.force_reverb2 ? FIXED16_ONE : 0;
+                chan_damp1_value   = cc.force_damp1 ? FIXED16_ONE : 0;
+                chan_damp2_value   = cc.force_damp2 ? FIXED16_ONE : 0;
+                AUDIO_STAGE_MARK(st_fx);
+            } else {
             z8::fixed_synth_param new_synth;
             new_synth.phi = last_synth.phi;
             new_synth.last_advance = last_synth.last_advance;
             new_synth.last_sample = last_synth.last_sample;
-            fixed16_t value = 0;
 
             if (!is_pause)
             {
@@ -1764,10 +1823,10 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 fm.damp1 = dampen == 1 ? FIXED16_ONE : 0;
                 fm.damp2 = dampen == 2 ? FIXED16_ONE : 0;
             }
-            fixed16_t chan_reverb1_value = fm.reverb1;
-            fixed16_t chan_reverb2_value = fm.reverb2;
-            fixed16_t chan_damp1_value = fm.damp1;
-            fixed16_t chan_damp2_value = fm.damp2;
+            chan_reverb1_value = fm.reverb1;
+            chan_reverb2_value = fm.reverb2;
+            chan_damp1_value = fm.damp1;
+            chan_damp2_value = fm.damp2;
             AUDIO_PROBE_MARK(px_decode);
 
             if (channel_state.fade > 0)
@@ -1825,6 +1884,11 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
 
             AUDIO_STAGE_MARK(st_fx);
 
+            // One full pass is all an idle channel needs; from here its state
+            // cannot change until something starts playing again.
+            settled[chan] = channel_idle;
+            }
+
             // One ring, two taps (see sfxChannel_fixed). The long tap is the
             // entry about to be overwritten -- 732 samples old -- and the
             // short tap sits half a lap ahead of it, so it was written 366
@@ -1858,7 +1922,10 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 static sfx_state_fixed probe_sfx;
                 static z8::fixed_synth_param probe_synth;
                 probe_sfx = channel_state.main_sfx;
-                probe_synth = new_synth;
+                // last_synth, not new_synth: the copy at the end of the slow
+                // path just made them equal, and new_synth is scoped to that
+                // path now that idle channels skip it entirely.
+                probe_synth = last_synth;
                 bool const probe_half = _memory->hwState.half_rate & (1 << (chan + 4));
                 int const note_before = probe_sfx.note_cache.note_id;
                 // Untimed: faults in the scratch copy and the callee's code.
