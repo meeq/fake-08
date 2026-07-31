@@ -229,12 +229,14 @@ void Audio::resetAudioState() {
         _audioStateFixed._sfxChannels[i].fade = 0;
         _audioStateFixed._sfxChannels[i].last_main_instrument = 0;
         _audioStateFixed._sfxChannels[i].last_main_key = 0;
+#if !defined(__N64__)
         _audioStateFixed._sfxChannels[i].reverb_index = 0;
         _audioStateFixed._sfxChannels[i].reverb_silence =
             sfxChannel_fixed::kReverbRingSize;
 
         // Reset reverb buffers
         std::memset(_audioStateFixed._sfxChannels[i].reverb_ring, 0, sizeof(_audioStateFixed._sfxChannels[i].reverb_ring));
+#endif
 
         // damp1/damp2 are shared with _audioState._sfxChannels[i] (see
         // Audio.h) and were already reset above.
@@ -2550,14 +2552,14 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 // timing code moved waveform_fixed to a non-conflicting color and cut the
 // *uninstrumented* oscillator time by roughly two thirds; without an explicit
 // pad, merely turning the profiler off moved it back and made the fused build
-// slower than its baseline. The effect-path split above added 256 bytes ahead
-// of the oscillator, so the pad is now 64 nops shorter to preserve the proven
-// 0x8005ce20 waveform address. It runs only once during RSP initialization;
-// its purpose is the link placement of the hot function that follows it.
+// slower than its baseline. Keep this pad tuned when the audio code ahead of
+// it changes so the oscillator remains at the proven 0x8005ce20 address. It
+// runs only once during RSP initialization; its purpose is the link placement
+// of the hot function that follows it.
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_pad() {
     __asm__ volatile(
-        ".rept 190\n"
+        ".rept 206\n"
         "nop\n"
         ".endr\n");
 }

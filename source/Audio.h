@@ -185,7 +185,7 @@ struct sfxChannel_fixed {
     uint8_t last_main_instrument = 0;
     uint8_t last_main_key = 0;
 
-    // One delay line, not two. The float engine keeps a 366-entry and a
+    // One portable delay line, not two. The float engine keeps a 366-entry and a
     // 732-entry ring, but both are fed the *same* value on every sample --
     // they differ only in how far back they read. A single 732-entry ring
     // serves both: the 732-sample tap is the entry about to be overwritten,
@@ -196,17 +196,22 @@ struct sfxChannel_fixed {
     // engine's delay lines were 17.6KB across four channels against the
     // VR4300's 8KB data cache, streaming through all of it every sample and
     // evicting the much smaller, much hotter filter and channel state in the
-    // process; this brings that to 11.7KB. And it leaves one contiguous
-    // window per channel to DMA rather than two, which is the shape the RSP
-    // port needs.
+    // process; this brings that to 11.7KB.
+    //
+    // N64 does not allocate this CPU ring at all: its live implementation is
+    // compiled out below and AudioRsp.cpp owns a separate interleaved ring in
+    // the RSP's preferred layout. Keep the constants available on every
+    // platform because that RSP storage uses them as its ABI dimensions.
     static constexpr int kReverbRingSize = 732;
     static constexpr int kReverbShortTap = 366;
+#if !defined(__N64__)
     int reverb_index = 0;
     // Consecutive zero writes into the ring, capped at its size. Once a whole
     // lap is zero and the channel is idle, the hot loop can stop streaming
     // this 2.9KB buffer through the VR4300's 8KB D-cache.
     int reverb_silence = kReverbRingSize;
     fixed16_t reverb_ring[kReverbRingSize] = {};
+#endif
 };
 
 struct audioState_fixed_t {
