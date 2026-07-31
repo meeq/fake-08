@@ -1121,9 +1121,17 @@ void apply_sfx_effect_fixed(const struct sfx& sfx_data,
         int const m =
             (memo.speed <= 8 ? 32 : 16) / (fx == FX_ARP_FAST ? 4 : 8);
         fixed16_t const m75 = fixed16_from_float((float)m * 7.5f);
-        fixed16_t const val = fixed16_div(
-            fixed16_mul(m75, offset), memo.offset_per_second);
-        int const n = fixed16_to_int(val);
+        fixed16_t const numerator = fixed16_mul(m75, offset);
+        // We only consume floor(val), not its Q16.16 fraction. For positive
+        // values (the entire SFX-offset domain):
+        //
+        // floor(((numerator << 16) / denominator) / 65536)
+        //     == floor(numerator / denominator)
+        //
+        // The old spelling forced a 64-bit ddiv on VR4300 and then threw its
+        // fractional result away. This plain quotient is bit-identical for
+        // the selected arp note and uses the much cheaper 32-bit divide.
+        int const n = numerator / memo.offset_per_second;
         int const arp_note = (note_id & ~3) | (n & 3);
         freq = key_to_freq_fixed(sfx_data.notes[arp_note].getKey());
         break;
@@ -1652,6 +1660,20 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         cc.force_damp2    = (_memory->hwState.lowpass   & (1 << chan)) != 0;
     }
 
+    // The music clock belongs to channel 0, and neither its sample rate nor
+    // fade rate can change while this synchronous fill runs. Compute both
+    // increments once instead of looking up the former and dividing for the
+    // latter on every output sample. This also makes an active master fade
+    // cheap; its per-sample sequence remains exactly the same.
+    fixed16_t const music_offset_step =
+        sfx_rate_for(1, chanConst[0].rate_denom).per_frame;
+    fixed16_t const music_fade_step =
+        _audioStateFixed._musicChannel.fade_volume_step == 0
+            ? 0
+            : fixed16_div_int(
+                _audioStateFixed._musicChannel.fade_volume_step,
+                chanConst[0].rate_denom);
+
     // The four filter enables are a pure function of the playing sfx's
     // `filters` byte, and that byte only changes when the note does -- but they
     // were re-derived from two divisions and four selects on every
@@ -1717,28 +1739,41 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             {
                 // Speed 1 is exactly this channel's 22050/183 advance, so the
                 // memo above already covers it -- no divides needed here either.
-                _audioStateFixed._musicChannel.offset += sfx_rate_for(1, rate_denom).per_frame;
-                _audioStateFixed._musicChannel.fade_volume += fixed16_div_int(_audioStateFixed._musicChannel.fade_volume_step, rate_denom);
-                _audioStateFixed._musicChannel.fade_volume = fixed16_clamp(_audioStateFixed._musicChannel.fade_volume, 0, FIXED16_ONE);
+                musicChannel_fixed &music = _audioStateFixed._musicChannel;
+                music.offset += music_offset_step;
 
-                if (_audioStateFixed._musicChannel.fade_volume_step < 0 && _audioStateFixed._musicChannel.fade_volume <= 0)
-                {
-                    set_music_pattern_fixed(-1);
+                // A normal song has no master fade, but this used to execute
+                // a signed 64-bit divide by 22050 for every output sample
+                // anyway -- even though 0 / 22050 can only be zero. VR4300
+                // ddiv is roughly 69 cycles, making this dead calculation a
+                // visible fraction of a music-heavy fill. Keep the exact
+                // per-sample ramp when a fade is actually active.
+                bool fade_ended = false;
+                if (music.fade_volume_step != 0) {
+                    music.fade_volume += music_fade_step;
+                    music.fade_volume =
+                        fixed16_clamp(music.fade_volume, 0, FIXED16_ONE);
+                    if (music.fade_volume_step < 0
+                        && music.fade_volume <= 0) {
+                        set_music_pattern_fixed(-1);
+                        fade_ended = true;
+                    }
                 }
-                else if (_audioStateFixed._musicChannel.offset >= _audioStateFixed._musicChannel.length)
+
+                if (!fade_ended && music.offset >= music.length)
                 {
-                    int16_t next_pattern = _audioStateFixed._musicChannel.pattern + 1;
-                    int16_t next_count = _audioStateFixed._musicChannel.count + 1;
-                    if (_memory->songs[_audioStateFixed._musicChannel.pattern].getStop())
+                    int16_t next_pattern = music.pattern + 1;
+                    int16_t next_count = music.count + 1;
+                    if (_memory->songs[music.pattern].getStop())
                     {
                         next_pattern = -1;
                         next_count = -1;
                     }
-                    else if (_memory->songs[_audioStateFixed._musicChannel.pattern].getLoop())
+                    else if (_memory->songs[music.pattern].getLoop())
                         while (--next_pattern > 0 && !_memory->songs[next_pattern].getStart())
                             ;
 
-                    _audioStateFixed._musicChannel.count = next_count;
+                    music.count = next_count;
                     set_music_pattern_fixed(next_pattern);
                 }
             }
