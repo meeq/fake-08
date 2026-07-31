@@ -265,7 +265,7 @@ def stage_cart(cart: Path, stage_dir: Path) -> tuple[Path, bool]:
 
 def stage_images(
     carts: list[Path], pads: list[int], stage_dir: Path, jobs: int,
-    make_args: list[str],
+    make_args: list[str], artifact_dir: Path,
 ) -> dict:
     """One clean kiosk build per pad; per-cart images are embed-only."""
     staged: dict = {}
@@ -296,6 +296,15 @@ def stage_images(
             if hot.returncode != 0:
                 print(f"[build] pad={pad}: HOTCHECK FAILED\n{hot.stdout}"
                       f"{hot.stderr}", flush=True)
+            pad_artifacts = artifact_dir / f"pad-{pad:04d}"
+            pad_artifacts.mkdir(parents=True, exist_ok=True)
+            for name in (
+                "fake08-kiosk.elf", "fake08.map",
+                "fake08-kiosk.elf.sym", "rsp_synth.map",
+            ):
+                source = N64 / "build" / name
+                if source.exists():
+                    shutil.copy2(source, pad_artifacts / name)
     finally:
         set_layout_pad(0)
 
@@ -504,6 +513,8 @@ def main() -> int:
                     help="let ares windows appear (hidden by default)")
     ap.add_argument("--make-args", default="",
                     help="extra make variables, e.g. 'PROFILE=1'")
+    ap.add_argument("--seed", type=lambda value: int(value, 0), default=0xf08,
+                    help="fixed guest RNG seed (default: 0xf08)")
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("A", "B"),
                     help="compare two result dirs instead of sweeping")
     args = ap.parse_args()
@@ -520,12 +531,24 @@ def main() -> int:
         ap.error("--jobs must be at least 1")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    make_args = args.make_args.split()
+    make_args.append(f"PERF_SEED={args.seed}")
+    revision = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
+        capture_output=True, text=True,
+    ).stdout.strip()
+    (out / "build-manifest.json").write_text(json.dumps({
+        "revision": revision,
+        "pads": pads,
+        "seed": args.seed,
+        "make_args": make_args,
+    }, indent=2) + "\n")
 
     results: list[dict] = []
     had_failures = False
     with tempfile.TemporaryDirectory(prefix="f8-images-") as stage:
         staged = stage_images(carts, pads, Path(stage), os.cpu_count() or 4,
-                              args.make_args.split())
+                              make_args, out / "build-artifacts")
         work = [(cart, pad) for pad in pads for cart in carts]
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=args.jobs

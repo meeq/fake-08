@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <cstring>
 
 #include <libdragon.h>
 
@@ -9,29 +10,26 @@
 
 #include "AudioRsp.h"
 
-// PICO-8's native framebuffer is a fixed 128x128 4bpp indexed image. VI's
-// scanout hardware (VI_X_SCALE/VI_Y_SCALE) resamples an arbitrary-sized
-// framebuffer up to the physical CRT resolution on its own, so there's no
-// need for drawFrame's RDP blit to upscale anything first -- the display
-// framebuffer is just PICO-8's native 128x128, and VI does the one and only
-// resize from there to the screen. aspect_ratio=1.0f keeps the image square
-// (letterboxed within the 4:3 picture) rather than VI's default of
-// stretching to fill 4:3.
+// Keep a standard 320x240 scanout even though PICO-8 is 128x128. On NTSC N64
+// hardware, 16-bit framebuffers narrower than 320 pixels cannot safely use
+// FILTERS_DISABLED (libdragon guards the VI hardware bug). The PICO-8 image is
+// therefore drawn unscaled in the center, with the RDP clearing the border.
 static const resolution_t kN64Resolution = {
-    .width = 128,
-    .height = 128,
+    .width = 320,
+    .height = 240,
     .interlaced = INTERLACE_OFF,
-    .aspect_ratio = 1.0f,
+    .aspect_ratio = 4.0f / 3.0f,
     .overscan_margin = 0,
 };
 
 static const int kPicoScreenSize = 128;
+static const int kPicoScreenX = (320 - kPicoScreenSize) / 2;
+static const int kPicoScreenY = (240 - kPicoScreenSize) / 2;
 
 // drawFrame hands the whole 128x128 PICO-8 screen to the RDP as a CI4
 // (4bpp paletted) texture and lets the texture unit do the palette lookup
-// in hardware (VI handles the upscale to the physical display, see
-// kN64Resolution above), instead of a CPU loop doing a lookup+write per
-// pixel. PICO-8's own nibble packing (nibblehelpers.cpp: even x -> low
+// in hardware, instead of a CPU loop doing a lookup+write per pixel. PICO-8's
+// own nibble packing (nibblehelpers.cpp: even x -> low
 // nibble, odd x -> high nibble) is the mirror image of RDP's CI4 convention
 // (leftmost pixel -> high nibble, confirmed against libdragon's
 // tools/mksprite/mksprite.c), so picoFb can't be handed to RDP as-is --
@@ -42,6 +40,7 @@ alignas(8) static uint8_t s_ci4Buffer[kPicoCi4BufferSize];
 // The 16-entry TLUT (screenPaletteMap+palette resolved down to one RGBA16
 // color per nibble value) that gives the CI4 texture its colors.
 alignas(8) static uint16_t s_tlut[16];
+static bool s_tlutValid = false;
 
 // PICO-8's synth always mixes at a fixed 22050Hz (see source/Audio.cpp) --
 // libdragon's audio_init() plays back at whatever rate it's given, so no
@@ -203,7 +202,7 @@ Host::Host(int windowWidth, int windowHeight) {
     dfs_init(DFS_DEFAULT_LOCATION);
     debugf("N64Host: dfs_init done\n");
 
-    display_init(kN64Resolution, DEPTH_32_BPP, 2, GAMMA_NONE, FILTERS_DISABLED);
+    display_init(kN64Resolution, DEPTH_16_BPP, 2, GAMMA_NONE, FILTERS_DISABLED);
     debugf("N64Host: display_init done\n");
 
     rdpq_init();
@@ -392,26 +391,36 @@ void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMod
     // Collapse screenPaletteMap+palette down to one RGBA16 color per nibble
     // value (16 entries total) -- the per-pixel version of this lookup that
     // used to run 128*128 times now only runs 16 times per frame.
+    uint16_t nextTlut[16];
     for (int c = 0; c < 16; c++) {
         Color col = GetPaletteColors()[screenPaletteMap[c] & 0x8f];
-        s_tlut[c] = color_to_packed16(RGBA32(col.Red, col.Green, col.Blue, col.Alpha));
+        nextTlut[c] = color_to_packed16(
+            RGBA32(col.Red, col.Green, col.Blue, col.Alpha));
+    }
+    bool const tlutChanged =
+        !s_tlutValid || std::memcmp(s_tlut, nextTlut, sizeof(s_tlut)) != 0;
+    if (tlutChanged) {
+        std::memcpy(s_tlut, nextTlut, sizeof(s_tlut));
+        s_tlutValid = true;
     }
 
     // Nibble-swap picoFb into RDP's CI4 byte order (see s_ci4Buffer's comment).
     // The swap is a per-byte bit permutation with no carry between bytes, so a
-    // word does four of them with the same three operations the byte version
-    // needed for one: 2048 iterations per frame instead of 8192, and a quarter
-    // the load/store traffic. Both sides are 4-aligned by construction --
+    // doubleword does eight of them with the same three operations the byte
+    // version needed for one: 1024 iterations per frame instead of 8192, and
+    // one eighth the load/store traffic. Both sides are 8-aligned by construction --
     // s_ci4Buffer is alignas(8), and PicoRam is alignas(8) with every mapping
     // GetP8FrameBuffer can return sitting at a multiple of 8 within it (there
     // are static_asserts on that in PicoRam.h). That alignment is load-bearing
-    // rather than incidental: an unaligned lw on MIPS traps.
-    static_assert(kPicoCi4BufferSize % 4 == 0, "nibble swap runs a word at a time");
-    const uint32_t* src = reinterpret_cast<const uint32_t*>(picoFb);
-    uint32_t* dst = reinterpret_cast<uint32_t*>(s_ci4Buffer);
-    for (int i = 0; i < kPicoCi4BufferSize / 4; i++) {
-        const uint32_t w = src[i];
-        dst[i] = ((w & 0x0f0f0f0fu) << 4) | ((w >> 4) & 0x0f0f0f0fu);
+    // rather than incidental: an unaligned ld on MIPS traps.
+    static_assert(kPicoCi4BufferSize % 8 == 0,
+                  "nibble swap runs a doubleword at a time");
+    const uint64_t* src = reinterpret_cast<const uint64_t*>(picoFb);
+    uint64_t* dst = reinterpret_cast<uint64_t*>(s_ci4Buffer);
+    for (int i = 0; i < kPicoCi4BufferSize / 8; i++) {
+        const uint64_t w = src[i];
+        dst[i] = ((w & 0x0f0f0f0f0f0f0f0full) << 4)
+               | ((w >> 4) & 0x0f0f0f0f0f0f0f0full);
     }
 
     surface_t ci4Surf = surface_make_linear(s_ci4Buffer, FMT_CI4, kPicoScreenSize, kPicoScreenSize);
@@ -419,12 +428,14 @@ void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMod
     surface_t* disp = display_get();
     rdpq_attach(disp, NULL);
 
+    rdpq_clear(RGBA32(0, 0, 0, 255));
     rdpq_set_mode_standard();
     rdpq_mode_tlut(TLUT_RGBA16);
     rdpq_mode_filter(FILTER_POINT);
-    rdpq_tex_upload_tlut(s_tlut, 0, 16);
+    if (tlutChanged)
+        rdpq_tex_upload_tlut(s_tlut, 0, 16);
 
-    rdpq_tex_blit(&ci4Surf, 0, 0, NULL);
+    rdpq_tex_blit(&ci4Surf, kPicoScreenX, kPicoScreenY, NULL);
 
     rdpq_detach_show();
 }
@@ -443,6 +454,14 @@ static bool s_probeStarted = false;
 bool Host::shouldFillAudioBuff() {
     bool const can = audio_can_write();
 #if defined(FAKE08_AUDIO_RATEPROBE)
+    if (can && !s_probeStarted) {
+        // Start before the first measured fill. Starting in
+        // playFilledAudioBuffer counted that fill but omitted its production
+        // time, biasing the first 128-fill window high.
+        s_probeStart = TICKS_READ();
+        s_probeFills = s_probeGateTrue = s_probeGateFalse = 0;
+        s_probeStarted = true;
+    }
     // If this never comes back false, the queue never fills, which means the
     // loop is producing samples slower than the DAC drains them.
     can ? ++s_probeGateTrue : ++s_probeGateFalse;
@@ -463,10 +482,6 @@ size_t Host::getAudioBufferSize() {
 void Host::playFilledAudioBuffer() {
     audio_write_end();
 #if defined(FAKE08_AUDIO_RATEPROBE)
-    if (!s_probeStarted) {
-        s_probeStart = TICKS_READ();
-        s_probeStarted = true;
-    }
     if (++s_probeFills >= 128) {
         uint32_t const us = TIMER_MICROS(TICKS_SINCE(s_probeStart));
         uint32_t const len = (uint32_t)audio_get_buffer_length();

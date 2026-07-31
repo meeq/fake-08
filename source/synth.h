@@ -47,6 +47,13 @@ struct fixed_synth_param
     fixed16_t phi = 0;
     fixed16_t last_advance = 0;
     fixed16_t last_sample = 0;
+    // Noise-only invariants. PICO-8 colors noise by both pitch and note volume;
+    // keeping the derived scale/gain here avoids rebuilding them every sample
+    // for the overwhelmingly common steady-note case.
+    fixed16_t noise_phi_delta = INT32_MIN;
+    fixed16_t noise_scale = 0;
+    uint8_t noise_gain_key = 0xff;
+    fixed16_t noise_gain_term = 0;
     bool is_music = false;
 };
 

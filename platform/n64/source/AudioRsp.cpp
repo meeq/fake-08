@@ -201,10 +201,7 @@ namespace {
     // unsigned low half, eight lanes each. Every RSP-side buffer in this file
     // that carries Q16.16 uses this shape, because it is what the vector unit
     // consumes without a transpose.
-    struct LanePair {
-        int16_t hi[8];
-        uint16_t lo[8];
-    };
+    using LanePair = N64AudioRspLanePair;
     static_assert(sizeof(LanePair) == 32, "must match the RSP's 8-lane hi/lo pair");
 
     inline void lane_set(LanePair &p, int lane, fixed16_t v) {
@@ -947,7 +944,11 @@ namespace {
     // extra sync (fill_end syncs regardless). Still off by default: it re-does
     // on the CPU precisely the work the RSP was brought in to take away, so
     // any timing measured with it on is meaningless.
+#if defined(FAKE08_AUDIO_RSP_VERIFY)
+    constexpr bool kVerifyLiveChunks = true;
+#else
     constexpr bool kVerifyLiveChunks = false;
+#endif
 
     z8::filter s_verifyF1[4], s_verifyF2[4];
     bool s_verifyValid = false;
@@ -1115,15 +1116,8 @@ namespace {
 
 }
 
-void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
-                             const fixed16_t (*damp1)[4],
-                             const fixed16_t (*damp2)[4],
-                             size_t len, uint8_t distortA, uint8_t distortB,
-                             void *out,
-                             z8::filter *const *f1, z8::filter *const *f2) {
-    if (len == 0) return;
-    assertf(len <= kMixSamples, "n64_audio_rsp_mix_chunk: %zu > kernel block %zu", len, kMixSamples);
-
+N64AudioRspChunk n64_audio_rsp_begin_chunk(z8::filter *const *f1,
+                                           z8::filter *const *f2) {
     if (kVerifyLiveChunks && !s_verifyValid) {
         // Once, ever: adopt the live filter state as the model's starting
         // point. From here it runs on its own and never resyncs -- that
@@ -1143,7 +1137,8 @@ void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
 
     if (s_liveStageNext >= kLiveStageChunks) {
         // Wrapped: the slot about to be reused may still be in flight. Only
-        // reachable on a buffer larger than the ring (512 frames).
+        // two chunks can be in flight because this ring deliberately fits in
+        // the VR4300's 8KB D-cache, so a normal 448-frame fill wraps often.
         uint32_t const t0 = TICKS_READ();
         rspq_highpri_sync();
         s_liveSyncTicks += TICKS_SINCE(t0);
@@ -1153,25 +1148,35 @@ void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
     LanePair *stage = s_liveStage[slot];
     LanePair *dampA = s_liveDampAmt1[slot];
     LanePair *dampB = s_liveDampAmt2[slot];
+    return { stage, dampA, dampB };
+}
 
-    for (size_t k = 0; k < len; k++) {
-        for (int chan = 0; chan < 4; chan++) {
-            lane_set(stage[k], chan, value[k][chan]);
-            // Per sample, not per chunk. This is the whole reason there is no
-            // CPU fallback left: a fade ramps these every sample, and the
-            // kernel now follows the ramp instead of flattening it.
-            lane_set(dampA[k], chan, damp1[k][chan]);
-            lane_set(dampB[k], chan, damp2[k][chan]);
+void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
+                                size_t len, uint8_t distortA, uint8_t distortB,
+                                void *out) {
+    if (len == 0) return;
+    assertf(len <= kMixSamples, "n64_audio_rsp_submit_chunk: %zu > kernel block %zu",
+            len, kMixSamples);
+
+    LanePair *stage = chunk.value;
+    LanePair *dampA = chunk.damp1;
+    LanePair *dampB = chunk.damp2;
+
+    if (kVerifyLiveChunks) {
+        fixed16_t value[kMixSamples][4];
+        fixed16_t damp1[kMixSamples][4];
+        fixed16_t damp2[kMixSamples][4];
+        for (size_t k = 0; k < len; ++k) {
+            for (int chan = 0; chan < 4; ++chan) {
+                value[k][chan] = lane_get(stage[k], chan);
+                damp1[k][chan] = lane_get(dampA[k], chan);
+                damp2[k][chan] = lane_get(dampB[k], chan);
+            }
         }
-        // Lanes 4-7 are deliberately left alone. The chain has four channels
-        // and the vector unit has eight lanes, so the top four carry nothing;
-        // the biquads do run them and the RSP writes filter output back over
-        // them, but the mix's horizontal sum cannot move anything from them
-        // into lane 0 -- n64_audio_rsp_test_mix asserts exactly that, by
-        // filling them with large values instead of zeros so a leak fails
-        // loudly. Zeroing them was 12 stores per sample, 5376 per fill, to
-        // tidy a result nothing reads.
+        live_verify_chunk(value, damp1, damp2, len,
+                          distortA, distortB, (uint32_t const *)out);
     }
+
     // The staging ring is cached (unlike the filter blocks above): the CPU
     // writes it and the RSP only reads it, so one writeback per chunk is all
     // the coherency it needs, and cached stores are several times cheaper
@@ -1193,22 +1198,29 @@ void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
         ((uint32_t)distortB << 12) | ((uint32_t)distortA << 8) | (uint32_t)len);
     rspq_highpri_end();
 
-    // There is deliberately no rspq_highpri_sync() here. There used to be, and
-    // it undid the handoff the comment above describes: libdragon documents
-    // that call as a spin-lock "meant for debugging purposes", so draining the
-    // queue every chunk serialized each back half against the CPU's next front
-    // half and made the staging ring pointless -- the ring exists precisely so
-    // a slot can still be in flight. Nothing needed it: the wrap check above
-    // covers slot reuse, live_sync_out covers the end of the fill, and the
-    // verifier below reads no RSP output (it records `out` and models the
-    // expected samples; the diff happens in live_verify_fill, after the
-    // fill-end sync). It hid from the instrumentation too -- s_liveSyncTicks
-    // is sampled at the wrap and at fill_end, not here, so the "waiting on
-    // RSP" figure read healthy *because* the wait sat where nothing timed it.
     s_liveChunksRsp++;
 
-    if (kVerifyLiveChunks)
-        live_verify_chunk(value, damp1, damp2, len, distortA, distortB, (uint32_t const *)out);
+}
+
+void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
+                             const fixed16_t (*damp1)[4],
+                             const fixed16_t (*damp2)[4],
+                             size_t len, uint8_t distortA, uint8_t distortB,
+                             void *out,
+                             z8::filter *const *f1, z8::filter *const *f2) {
+    if (len == 0) return;
+    assertf(len <= kMixSamples, "n64_audio_rsp_mix_chunk: %zu > kernel block %zu", len, kMixSamples);
+
+    N64AudioRspChunk const chunk = n64_audio_rsp_begin_chunk(f1, f2);
+    for (size_t k = 0; k < len; k++) {
+        for (int chan = 0; chan < 4; chan++) {
+            lane_set(chunk.value[k], chan, value[k][chan]);
+            lane_set(chunk.damp1[k], chan, damp1[k][chan]);
+            lane_set(chunk.damp2[k], chan, damp2[k][chan]);
+        }
+    }
+    n64_audio_rsp_submit_chunk(chunk, len, distortA, distortB, out);
+
 }
 
 void n64_audio_rsp_fill_end(z8::filter *const *f1, z8::filter *const *f2) {
@@ -1242,13 +1254,14 @@ void n64_audio_rsp_init() {
     // of the RSP's state later.
     data_cache_hit_writeback_invalidate(&s_liveDamp1Storage, sizeof(BiquadBlock));
     data_cache_hit_writeback_invalidate(&s_liveDamp2Storage, sizeof(BiquadBlock));
-    data_cache_hit_writeback_invalidate(s_continuityStorage, sizeof(s_continuityStorage));
-    s_continuityOut = (uint32_t *)UncachedAddr(s_continuityStorage);
     s_liveDamp1 = (BiquadBlock *)UncachedAddr(&s_liveDamp1Storage);
     s_liveDamp2 = (BiquadBlock *)UncachedAddr(&s_liveDamp2Storage);
     *s_liveDamp1 = BiquadBlock{};
     *s_liveDamp2 = BiquadBlock{};
 
+#if defined(FAKE08_AUDIO_RSP_VERIFY)
+    data_cache_hit_writeback_invalidate(s_continuityStorage, sizeof(s_continuityStorage));
+    s_continuityOut = (uint32_t *)UncachedAddr(s_continuityStorage);
     n64_audio_rsp_test_fixed_mul();
     n64_audio_rsp_test_waveforms();
     n64_audio_rsp_test_biquad();
@@ -1259,6 +1272,7 @@ void n64_audio_rsp_init() {
     n64_audio_rsp_test_distort();
     n64_audio_rsp_benchmark_biquad();
     n64_audio_rsp_benchmark();
+#endif
 }
 
 void n64_audio_rsp_fill_buffer(Audio *audio, void *audioBuffer, size_t offset, size_t size) {

@@ -120,6 +120,32 @@ void Audio::setPaused(bool paused) {
     _paused = paused;
 }
 
+void Audio::notifyMemoryWrite(int address, size_t length) {
+    constexpr int kSfxStart = 0x3200;
+    constexpr int kSfxEnd = 0x4300;
+    if (length == 0 || address >= kSfxEnd
+        || (int64_t)address + (int64_t)length <= kSfxStart) {
+        return;
+    }
+
+    int const firstByte = std::max(address, kSfxStart) - kSfxStart;
+    int const lastByte = std::min<int64_t>(
+        (int64_t)address + (int64_t)length, kSfxEnd) - kSfxStart - 1;
+    int const firstSfx = firstByte / (int)sizeof(struct sfx);
+    int const lastSfx = lastByte / (int)sizeof(struct sfx);
+
+    for (int chan = 0; chan < 4; ++chan) {
+        sfx_note_cache *const caches[] = {
+            &_audioStateFixed._sfxChannels[chan].main_sfx.note_cache,
+            &_audioStateFixed._sfxChannels[chan].custom_sfx.note_cache,
+        };
+        for (sfx_note_cache *cache : caches) {
+            if (cache->sfx >= firstSfx && cache->sfx <= lastSfx)
+                cache->valid = false;
+        }
+    }
+}
+
 void Audio::resetAudioState() {
     _audioState._musicChannel.count = -1;
     _audioState._musicChannel.pattern = -1;
@@ -173,8 +199,10 @@ void Audio::resetAudioState() {
         _audioStateFixed._sfxChannels[i].main_sfx.time = 0;
         _audioStateFixed._sfxChannels[i].main_sfx.prev_key = 24;
         _audioStateFixed._sfxChannels[i].main_sfx.prev_vol = 0;
+        _audioStateFixed._sfxChannels[i].main_sfx.note_cache.valid = false;
 
         _audioStateFixed._sfxChannels[i].custom_sfx.sfx = -1;
+        _audioStateFixed._sfxChannels[i].custom_sfx.note_cache.valid = false;
         _audioStateFixed._sfxChannels[i].sfx_music = -1;
         _audioStateFixed._sfxChannels[i].length = 0;
         _audioStateFixed._sfxChannels[i].can_loop = true;
@@ -183,6 +211,8 @@ void Audio::resetAudioState() {
         _audioStateFixed._sfxChannels[i].last_main_instrument = 0;
         _audioStateFixed._sfxChannels[i].last_main_key = 0;
         _audioStateFixed._sfxChannels[i].reverb_index = 0;
+        _audioStateFixed._sfxChannels[i].reverb_silence =
+            sfxChannel_fixed::kReverbRingSize;
 
         // Reset reverb buffers
         std::memset(_audioStateFixed._sfxChannels[i].reverb_ring, 0, sizeof(_audioStateFixed._sfxChannels[i].reverb_ring));
@@ -1493,18 +1523,6 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         return;
     }
 
-    // Drop the per-note memos at the start of every fill. A cart can poke SFX
-    // memory (notes, speed, loop range) from Lua between frames, and the memo
-    // keys on the SFX *index*, not its contents, so it would otherwise keep
-    // serving the old note until the note index happened to change. Lua cannot
-    // run during a fill, so one fill is exactly the window over which the data
-    // is guaranteed to hold still. Costs one rebuild per note per fill.
-    for (int chan = 0; chan < 4; ++chan)
-    {
-        _audioStateFixed._sfxChannels[chan].main_sfx.note_cache.valid = false;
-        _audioStateFixed._sfxChannels[chan].custom_sfx.note_cache.valid = false;
-    }
-
 #if defined(FAKE08_AUDIO_WARMPROBE)
     // Paired A/B of the rate memo: flip it on and off on alternate fills and
     // time both halves in the same binary. Comparing two separately-compiled
@@ -1538,9 +1556,11 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // that is the RSP kernel's block size -- SYNTH_MIX_SAMPLES in rsp_synth.S,
     // one DMEM buffer's worth of 8-lane hi/lo pairs.
     constexpr size_t kAudioChunk = 32;
+#if !defined(__N64__)
     fixed16_t stage_value[kAudioChunk][4];
     fixed16_t stage_damp1[kAudioChunk][4];
     fixed16_t stage_damp2[kAudioChunk][4];
+#endif
 
     // Hoisted out of the sample loop: Lua cannot run during a fill, so nothing
     // can poke the hardware distort register while one is in progress.
@@ -1614,8 +1634,9 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // last_synth; volume is then 0 so no sample is generated; the harsh-change
     // test compares zero against zero and cannot fire; and last_synth and
     // last_main_* already hold exactly what the pass would write. The one
-    // thing that does keep happening is the reverb ring write, so the fast
-    // path below still does that.
+    // thing that can keep happening is draining old samples out of the reverb
+    // ring. reverb_silence tracks that separately; once a whole ring is known
+    // zero, the fast path skips the write as well.
     //
     // `settled` is deliberately fill-local rather than a new field on the
     // channel: the first sample of each buffer runs the full path for every
@@ -1627,6 +1648,10 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
 
     for (size_t base = 0; base < size; base += kAudioChunk){
     size_t const chunk_len = std::min(kAudioChunk, size - base);
+#if defined(__N64__)
+    N64AudioRspChunk const rsp_chunk =
+        n64_audio_rsp_begin_chunk(damp_f1, damp_f2);
+#endif
 
     for (size_t k = 0; k < chunk_len; ++k){
         AUDIO_STAGE_SAMPLE(base + k);
@@ -1750,6 +1775,10 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             new_synth.phi = last_synth.phi;
             new_synth.last_advance = last_synth.last_advance;
             new_synth.last_sample = last_synth.last_sample;
+            new_synth.noise_phi_delta = last_synth.noise_phi_delta;
+            new_synth.noise_scale = last_synth.noise_scale;
+            new_synth.noise_gain_key = last_synth.noise_gain_key;
+            new_synth.noise_gain_term = last_synth.noise_gain_term;
 
             if (!is_pause)
             {
@@ -1791,16 +1820,36 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                         new_synth.volume = fixed16_mul(new_synth.volume, main_sfx_volume);
                     }
                     AUDIO_STAGE_MARK(st_custom);
+                    if (new_synth.instrument == z8::synth::INST_NOISE
+                        && new_synth.volume != last_synth.volume) {
+                        // PICO-8's noise pole and normalization move with note
+                        // volume. Invalidate the derived terms only at a
+                        // transition; steady notes keep the optimized hot path.
+                        new_synth.noise_phi_delta = INT32_MIN;
+                        new_synth.noise_gain_key = 0xff;
+                    }
                     value = get_synth_sample_fixed(new_synth);
                     AUDIO_STAGE_MARK(synth);
                 }
             }
 
             // detect harsh changes of states, and do a small fade
-            fixed16_t freq_threshold = fixed16_mul(std::min(new_synth.freq, last_synth.freq), fixed16_from_float(0.01f));
-            if (fixed16_abs(new_synth.volume - last_synth.volume) > fixed16_from_float(0.1f)
-                || fixed16_abs(new_synth.freq - last_synth.freq) > freq_threshold
-                || new_synth.instrument != last_synth.instrument)
+            bool const volume_changed =
+                fixed16_abs(new_synth.volume - last_synth.volume)
+                    > fixed16_from_float(0.1f);
+            bool const instrument_changed =
+                new_synth.instrument != last_synth.instrument;
+            bool frequency_changed = false;
+            if (!volume_changed && !instrument_changed
+                && new_synth.freq != last_synth.freq) {
+                fixed16_t const freq_threshold = fixed16_mul(
+                    std::min(new_synth.freq, last_synth.freq),
+                    fixed16_from_float(0.01f));
+                frequency_changed =
+                    fixed16_abs(new_synth.freq - last_synth.freq)
+                        > freq_threshold;
+            }
+            if (volume_changed || frequency_changed || instrument_changed)
             {
                 if (channel_state.fade <= 0) // avoid continuous fades, it messes with noise algo
                 {
@@ -1889,21 +1938,48 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             settled[chan] = channel_idle;
             }
 
-            // One ring, two taps (see sfxChannel_fixed). The long tap is the
-            // entry about to be overwritten -- 732 samples old -- and the
-            // short tap sits half a lap ahead of it, so it was written 366
-            // samples ago.
-            int const long_tap = channel_state.reverb_index % sfxChannel_fixed::kReverbRingSize;
-            int const short_tap = (channel_state.reverb_index + sfxChannel_fixed::kReverbShortTap)
-                                  % sfxChannel_fixed::kReverbRingSize;
+            bool const ring_is_clear =
+                channel_state.reverb_silence
+                    >= sfxChannel_fixed::kReverbRingSize;
+            bool const skip_reverb_ring =
+                channel_idle && settled[chan] && ring_is_clear
+                && chan_reverb1_value <= 0 && chan_reverb2_value <= 0;
+            if (!skip_reverb_ring) {
+                // One ring, two taps (see sfxChannel_fixed). The long tap is
+                // the entry about to be overwritten -- 732 samples old -- and
+                // the short tap sits half a lap ahead of it.
+                int const long_tap = channel_state.reverb_index;
 
-            if (chan_reverb1_value > 0)
-                value += fixed16_mul(chan_reverb1_value, fixed16_mul(channel_state.reverb_ring[short_tap], fixed16_from_float(0.5f)));
-            if (chan_reverb2_value > 0)
-                value += fixed16_mul(chan_reverb2_value, fixed16_mul(channel_state.reverb_ring[long_tap], fixed16_from_float(0.5f)));
+                if (chan_reverb1_value > 0) {
+                    int short_tap =
+                        long_tap + sfxChannel_fixed::kReverbShortTap;
+                    if (short_tap >= sfxChannel_fixed::kReverbRingSize)
+                        short_tap -= sfxChannel_fixed::kReverbRingSize;
+                    value += fixed16_mul(
+                        chan_reverb1_value,
+                        fixed16_mul(channel_state.reverb_ring[short_tap],
+                                    fixed16_from_float(0.5f)));
+                }
+                if (chan_reverb2_value > 0)
+                    value += fixed16_mul(
+                        chan_reverb2_value,
+                        fixed16_mul(channel_state.reverb_ring[long_tap],
+                                    fixed16_from_float(0.5f)));
 
-            channel_state.reverb_ring[long_tap] = value;
-            ++channel_state.reverb_index;
+                channel_state.reverb_ring[long_tap] = value;
+                if (++channel_state.reverb_index
+                    == sfxChannel_fixed::kReverbRingSize)
+                    channel_state.reverb_index = 0;
+
+                if (value == 0 && chan_reverb1_value <= 0
+                    && chan_reverb2_value <= 0) {
+                    if (channel_state.reverb_silence
+                        < sfxChannel_fixed::kReverbRingSize)
+                        ++channel_state.reverb_silence;
+                } else {
+                    channel_state.reverb_silence = 0;
+                }
+            }
             AUDIO_STAGE_MARK(reverb);
 
 #if defined(FAKE08_AUDIO_WARMPROBE)
@@ -1950,9 +2026,15 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             // End of the front half. Everything past this point is a pure
             // sink -- see the chunking comment above -- so it is staged and
             // run in a second pass over the chunk.
+#if defined(__N64__)
+            n64_audio_rsp_stage_set(rsp_chunk.value, k, chan, value);
+            n64_audio_rsp_stage_set(rsp_chunk.damp1, k, chan, chan_damp1_value);
+            n64_audio_rsp_stage_set(rsp_chunk.damp2, k, chan, chan_damp2_value);
+#else
             stage_value[k][chan] = value;
             stage_damp1[k][chan] = chan_damp1_value;
             stage_damp2[k][chan] = chan_damp2_value;
+#endif
         }
     }
 
@@ -1961,9 +2043,8 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // Entirely on the RSP, with no fallback -- it covers every case the CPU
     // loop below does. That loop stays as the portable implementation (and as
     // the reference the host suite diffs against), it just never runs here.
-    n64_audio_rsp_mix_chunk(stage_value, stage_damp1, stage_damp2,
-                            chunk_len, distort_a, distort_b,
-                            &buffer[base], damp_f1, damp_f2);
+    n64_audio_rsp_submit_chunk(rsp_chunk, chunk_len, distort_a, distort_b,
+                               &buffer[base]);
 #else
     for (size_t k = 0; k < chunk_len; ++k){
         AUDIO_STAGE_SAMPLE(base + k);

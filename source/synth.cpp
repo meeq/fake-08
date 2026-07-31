@@ -106,6 +106,38 @@ static fixed16_t phaser_ratio_fixed(int key)
     return lut[key & 63];
 }
 
+// PICO-8's noise oscillator changes color with note volume, not just output
+// amplitude. These seven scale factors were measured from one-second native
+// 22050 Hz captures of real PICO-8 0.2.7 at key 1, using lag-1 correlation to
+// recover the one-pole scale. The matching gain factors keep stationary RMS
+// constant as that pole moves; real PICO-8 likewise stays almost perfectly
+// linear in note volume while its high-frequency content changes.
+//
+// This matters audibly in ld45: its title SFX is key 1, volume 2. Treating it
+// like volume 7 puts roughly 2.5x too much sample-to-sample high-frequency
+// energy into the signal, heard as a steady hiss.
+static float const noise_scale_by_volume[8] = {
+    0.0f, 0.3832955f, 0.4403234f, 0.4810862f,
+    0.5429295f, 0.6173734f, 0.7411241f, 0.8047598f,
+};
+static float const noise_gain_by_volume[8] = {
+    1.0f, 1.6083729f, 1.5012021f, 1.4366005f,
+    1.3528864f, 1.2693528f, 1.1595284f, 1.1132278f,
+};
+
+static int noise_volume_index(float volume)
+{
+    int const index = (int)(volume * 7.0f + 0.5f);
+    return index < 1 ? 1 : (index > 7 ? 7 : index);
+}
+
+static int noise_volume_index_fixed(fixed16_t volume)
+{
+    int const index = fixed16_to_int(
+        fixed16_mul(volume, fixed16_from_int(7)) + FIXED16_ONE / 2);
+    return index < 1 ? 1 : (index > 7 ? 7 : index);
+}
+
 float synth::waveform(synth_param &params)
 {
     using std::fabs, std::fmod;
@@ -162,11 +194,14 @@ float synth::waveform(synth_param &params)
         {
             //const float tscale = 22050 / key_to_freq(63);
             const float tscale = 8.858923f;
-            float scale = (advance - params.last_advance) * tscale;
+            int const volume_index = noise_volume_index(params.volume);
+            float scale = (advance - params.last_advance) * tscale
+                        * noise_scale_by_volume[volume_index];
             float new_sample = (params.last_sample + scale * rand_float()) / (1.0f + scale);
             
             float factor = 1.0f - params.key / 63.0f;
-            ret = new_sample * 1.5f * (1.0f + factor * factor);
+            ret = new_sample * 1.5f * (1.0f + factor * factor)
+                * noise_gain_by_volume[volume_index];
                         
             if (noiz)
             {
@@ -332,11 +367,45 @@ fixed16_t synth::waveform_fixed(fixed_synth_param &params)
         {
             //const float tscale = 22050 / key_to_freq(63);
             static fixed16_t const tscale = fixed16_from_float(8.858923f);
-            fixed16_t scale = fixed16_mul(advance - params.last_advance, tscale);
+            fixed16_t const phi_delta = advance - params.last_advance;
+            if (phi_delta != params.noise_phi_delta) {
+                params.noise_phi_delta = phi_delta;
+                int const volume_index =
+                    noise_volume_index_fixed(params.volume);
+                // Calibrated independently to the same captures as the float
+                // table. A direct Q16 conversion is not enough here: fixed's
+                // integer PRNG/divide have a slightly different lag-1
+                // correlation, which was still audible on ld45 at volume 2.
+                static fixed16_t const scale_by_volume[8] = {
+                    0, 20598, 23663, 25853, 29176, 33177, 39827, 43248,
+                };
+                params.noise_scale = fixed16_mul(
+                    fixed16_mul(phi_delta, tscale),
+                    scale_by_volume[volume_index]);
+            }
+            fixed16_t const scale = params.noise_scale;
             fixed16_t new_sample = fixed16_div(params.last_sample + fixed16_mul(scale, rand_fixed()), FIXED16_ONE + scale);
 
-            fixed16_t factor = FIXED16_ONE - fixed16_div(fixed16_from_int(params.key), fixed16_from_int(63));
-            ret = fixed16_mul(fixed16_mul(new_sample, fixed16_from_float(1.5f)), FIXED16_ONE + fixed16_mul(factor, factor));
+            if (params.key != params.noise_gain_key) {
+                int const volume_index =
+                    noise_volume_index_fixed(params.volume);
+                fixed16_t const factor = FIXED16_ONE
+                    - fixed16_div(fixed16_from_int(params.key),
+                                  fixed16_from_int(63));
+                // Paired with scale_by_volume: keep stationary noise energy
+                // constant while moving the pole to PICO-8's measured color.
+                static fixed16_t const gain_by_volume[8] = {
+                    FIXED16_ONE, 116346, 108586, 103908,
+                    97846, 91796, 83841, 80487,
+                };
+                params.noise_gain_key = params.key;
+                params.noise_gain_term = fixed16_mul(
+                    FIXED16_ONE + fixed16_mul(factor, factor),
+                    gain_by_volume[volume_index]);
+            }
+            ret = fixed16_mul(
+                fixed16_mul(new_sample, fixed16_from_float(1.5f)),
+                params.noise_gain_term);
 
             if (noiz)
             {

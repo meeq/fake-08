@@ -199,9 +199,13 @@ struct sfxChannel_fixed {
     // process; this brings that to 11.7KB. And it leaves one contiguous
     // window per channel to DMA rather than two, which is the shape the RSP
     // port needs.
-    int reverb_index = 0;
     static constexpr int kReverbRingSize = 732;
     static constexpr int kReverbShortTap = 366;
+    int reverb_index = 0;
+    // Consecutive zero writes into the ring, capped at its size. Once a whole
+    // lap is zero and the channel is idle, the hot loop can stop streaming
+    // this 2.9KB buffer through the VR4300's 8KB D-cache.
+    int reverb_silence = kReverbRingSize;
     fixed16_t reverb_ring[kReverbRingSize] = {};
 };
 
@@ -262,6 +266,12 @@ class Audio {
     // output against FillAudioBuffer's (see test/audiotests.cpp) -- not
     // wired into any real playback path.
     void FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size);
+
+    // Notify the fixed engine after guest-visible RAM writes. This only does
+    // work for the SFX range and lets note memos survive across consecutive
+    // catch-up fills while still observing poke/reload/memcpy edits exactly
+    // at the next fill boundary.
+    void notifyMemoryWrite(int address, size_t length);
 
     void setPaused(bool paused);
 };

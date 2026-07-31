@@ -160,6 +160,21 @@ N64_CFLAGS += -DFAKE08_AUDIO_RATEPROBE
 N64_CXXFLAGS += -DFAKE08_AUDIO_RATEPROBE
 endif
 
+# The RSP oracle suite and microbenchmarks are valuable while changing ucode,
+# but they execute before the first cart frame and are not shipping work.
+# `make AUDIO_RSP_VERIFY=1` restores all startup checks.
+ifdef AUDIO_RSP_VERIFY
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_VERIFY
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_VERIFY
+endif
+
+# Fix the guest RNG stream for repeatable performance runs. This is deliberately
+# opt-in for normal builds; catalog_sweep.py supplies it by default.
+ifdef PERF_SEED
+N64_CFLAGS += -DFAKE08_PERF_SEED=$(PERF_SEED)
+N64_CXXFLAGS += -DFAKE08_PERF_SEED=$(PERF_SEED)
+endif
+
 # `make LUAPOOL=0` puts Lua back on plain malloc (luaL_newstate). Only for
 # A/B'ing the pool against what it replaced -- the pool is what ships, because
 # without it a cart that grows a string in a loop exhausts an 8MB heap while

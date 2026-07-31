@@ -5,7 +5,6 @@
 #include <stack>
 #include <array>
 #include <algorithm>
-#include <regex>
 
 #include "lodepng.h"
 
@@ -27,7 +26,41 @@
 
 
 static char const *legacyCompressionLut = "\n 0123456789abcdefghijklmnopqrstuvwxyz!#%(){}[]<>+=/*:;.,~_";
-static std::regex _includeRegex = std::regex("\\s*#include\\s+([\\\\/A-Za-z0-9_\\-\\.]+)");
+
+static bool asciiSpace(unsigned char ch) {
+    return ch == ' ' || (ch >= '\t' && ch <= '\r');
+}
+
+static bool asciiAlnum(unsigned char ch) {
+    return (ch >= '0' && ch <= '9')
+        || (ch >= 'A' && ch <= 'Z')
+        || (ch >= 'a' && ch <= 'z');
+}
+
+static bool parseIncludeLine(std::string const& line, std::string& path) {
+    size_t p = 0;
+    while (p < line.size() && asciiSpace((unsigned char)line[p])) ++p;
+
+    static char const directive[] = "#include";
+    constexpr size_t directiveLen = sizeof(directive) - 1;
+    if (line.compare(p, directiveLen, directive) != 0) return false;
+    p += directiveLen;
+    if (p == line.size() || !asciiSpace((unsigned char)line[p])) return false;
+    while (p < line.size() && asciiSpace((unsigned char)line[p])) ++p;
+
+    size_t const start = p;
+    while (p < line.size()) {
+        unsigned char const ch = (unsigned char)line[p];
+        if (!(asciiAlnum(ch) || ch == '\\' || ch == '/' || ch == '_'
+              || ch == '-' || ch == '.')) {
+            return false;
+        }
+        ++p;
+    }
+    if (p == start) return false;
+    path.assign(line, start, p - start);
+    return true;
+}
 
 //https://github.com/samhocevar/zepto8/blob/b1a13516945c49e47495c739e6a43a241ad99291/src/pico8/code.cpp
 // Move to front structure
@@ -327,7 +360,7 @@ bool Cart::loadCartFromString(std::string cartStr) {
     std::istringstream s(cartStr);
     std::string line;
     std::string currSec = "";
-    std::smatch sm;
+    std::string includePath;
     
     while (std::getline(s, line)) {
         line = utils::trimright(line, " \n\r");
@@ -347,15 +380,15 @@ bool Cart::loadCartFromString(std::string cartStr) {
             currSec = line;
         }
         else if (currSec == "__lua__"){
-            if (std::regex_match(line, sm, _includeRegex)) {
+            if (parseIncludeLine(line, includePath)) {
                 auto dir = getDirectory(FullCartPath);
-                auto fullPath = dir + "/" + sm[1].str();
+                auto fullPath = dir + "/" + includePath;
 
                 std::string includeContents;
                 // bundled multi-cart games carry their #include files as
                 // named pod entries alongside the carts
                 const std::vector<uint8_t>* bundled =
-                    CartBundle::find(sm[1].str());
+                    CartBundle::find(includePath);
                 if (bundled != nullptr) {
                     includeContents = std::string(
                         (const char*)bundled->data(), bundled->size());
@@ -733,5 +766,3 @@ void Cart::setSfx(std::string sfxString) {
         sfxIdx++;
     } 
 }
-
-

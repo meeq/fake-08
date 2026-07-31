@@ -221,6 +221,119 @@ TEST_CASE("audio class behaves as expected") {
 
 }
 
+TEST_CASE("fixed note cache survives fills and invalidates on SFX RAM writes") {
+    PicoRam ram;
+    ram.Reset();
+    Audio audio(&ram);
+
+    ram.sfx[0].notes[0].setKey(24);
+    ram.sfx[0].notes[0].setWaveform(3);
+    ram.sfx[0].notes[0].setVolume(7);
+    ram.sfx[0].speed = 255;
+    audio.api_sfx(0, 0, 0, 31);
+
+    uint32_t sample = 0;
+    audio.FillAudioBufferFixed(&sample, 0, 1);
+    sfx_note_cache &cache =
+        audio.getAudioStateFixed()->_sfxChannels[0].main_sfx.note_cache;
+    REQUIRE(cache.valid);
+    CHECK_EQ(cache.sfx, 0);
+
+    // Catch-up fills run without Lua between them; the memo should remain hot.
+    audio.FillAudioBufferFixed(&sample, 0, 1);
+    CHECK(cache.valid);
+
+    // Writes outside SFX memory are free; writes touching the cached SFX
+    // invalidate it before the next fill can observe stale note data.
+    audio.notifyMemoryWrite(0x2000, 4);
+    CHECK(cache.valid);
+    audio.notifyMemoryWrite(0x3200, 1);
+    CHECK_FALSE(cache.valid);
+}
+
+TEST_CASE("ld45 noise color matches real PICO-8 reference") {
+    PicoRam ram;
+    ram.Reset();
+    Audio audio(&ram);
+
+    // ld45's title pattern is only SFX 1: a quiet, low-pitch noise note
+    // repeated across the pattern. PICO-8 changes the noise pole with note
+    // volume as well as pitch. Treating volume 2 like volume 7 is heard as
+    // broadband hiss even when playback never underruns.
+    for (int note = 0; note < 32; ++note) {
+        ram.sfx[1].notes[note].setKey(1);
+        ram.sfx[1].notes[note].setWaveform(6);
+        ram.sfx[1].notes[note].setVolume(2);
+    }
+    ram.sfx[1].speed = 5;
+    audio.api_sfx(1, 0, 0, 31);
+
+    std::srand(0x1234567);
+    z8::synth::seed_noise_fixed(0x1234567);
+    constexpr size_t sampleCount = 22050;
+    static uint32_t floatSamples[sampleCount];
+    static uint32_t fixedSamples[sampleCount];
+    audio.FillAudioBuffer(floatSamples, 0, sampleCount);
+    audio.FillAudioBufferFixed(fixedSamples, 0, sampleCount);
+
+    struct NoiseStats {
+        double rms;
+        double lag1;
+        double deltaOverRms;
+    };
+    auto stats = [](uint32_t const *samples) {
+        // Ignore the short note-on crossfade; the reference captures likewise
+        // measure the stationary middle of the note.
+        constexpr size_t begin = 256;
+        double energy = 0.0;
+        double priorEnergy = 0.0;
+        double lagProduct = 0.0;
+        double deltaEnergy = 0.0;
+        for (size_t i = begin; i < sampleCount; ++i) {
+            double const value = (int16_t)(samples[i] & 0xffff);
+            energy += value * value;
+            if (i > begin) {
+                double const prior = (int16_t)(samples[i - 1] & 0xffff);
+                priorEnergy += prior * prior;
+                lagProduct += value * prior;
+                double const delta = value - prior;
+                deltaEnergy += delta * delta;
+            }
+        }
+        size_t const count = sampleCount - begin;
+        double const rms = std::sqrt(energy / count);
+        return NoiseStats{
+            rms,
+            lagProduct / priorEnergy,
+            std::sqrt(deltaEnergy / (count - 1)) / rms,
+        };
+    };
+
+    NoiseStats const floatStats = stats(floatSamples);
+    NoiseStats const fixedStats = stats(fixedSamples);
+    MESSAGE("ld45 reference color: float lag1=", floatStats.lag1,
+            " delta/rms=", floatStats.deltaOverRms,
+            " fixed lag1=", fixedStats.lag1,
+            " delta/rms=", fixedStats.deltaOverRms,
+            " fixed rms=", fixedStats.rms);
+
+    // Four native 22050 Hz PICO-8 0.2.7 captures (SFX 1 and equivalent
+    // generated carts) measured lag1 0.98789..0.98878 and delta/rms
+    // 0.1496..0.1559. These normalized color metrics are independent of the
+    // host volume setting and PRNG phase.
+    constexpr double referenceLag1 = 0.9883;
+    constexpr double referenceDeltaOverRms = 0.1530;
+    CHECK(std::abs(floatStats.lag1 - referenceLag1) < 0.004);
+    CHECK(std::abs(fixedStats.lag1 - referenceLag1) < 0.004);
+    CHECK(std::abs(floatStats.deltaOverRms - referenceDeltaOverRms) < 0.015);
+    CHECK(std::abs(fixedStats.deltaOverRms - referenceDeltaOverRms) < 0.015);
+
+    // PICO-8 measured about 1785 RMS at sound volume 256. FAKE-08's default
+    // per-channel master is 0.5, so its corresponding target is about 893.
+    CHECK(fixedStats.rms > 800.0);
+    CHECK(fixedStats.rms < 980.0);
+}
+
 // Validates the fixed-point synth rewrite (Audio::FillAudioBufferFixed and
 // friends -- see fixedpoint.h) against the existing float engine before it's
 // used as the reference for a future hand-written RSP synth ucode. Drives
@@ -621,7 +734,7 @@ TEST_CASE("fixed-point audio output is byte-for-byte stable") {
         {"square",                 3,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x42593fe1},
         {"pulse",                  4,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x74bce345},
         {"organ",                  5,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x7c560799},
-        {"noise",                  6,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x7a45c621},
+        {"noise",                  6,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x27f3d535},
         {"phaser",                 7,  0,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x451f9409},
         {"effect slide",           0,  1,  5,  4,   0,   0,  0,  0,  0, false, 1, 0x04bfe5cd},
         {"effect vibrato",         0,  2,  5,  4,   0,   0,  0,  0,  0, false, 1, 0xa2254459},

@@ -27,6 +27,15 @@
 
 #include "NoLabel.h"
 
+static fix32 vmInitialRandomSeed() {
+#if defined(FAKE08_PERF_SEED)
+    return fix32::frombits((int32_t)FAKE08_PERF_SEED);
+#else
+    auto const now = std::chrono::high_resolution_clock::now();
+    return fix32::frombits((int32_t)now.time_since_epoch().count());
+#endif
+}
+
 //extern "C" {
   #include <lua.h>
   #include <lualib.h>
@@ -381,8 +390,7 @@ Vm::Vm(
     _memory->Reset();
 
     //seed rng
-    auto now = std::chrono::high_resolution_clock::now();
-    api_srand(fix32::frombits((int32_t)now.time_since_epoch().count()));
+    api_srand(vmInitialRandomSeed());
 
     //set graphics state
     _graphics->color();
@@ -461,8 +469,7 @@ bool Vm::loadCart(Cart* cart) {
     _memory->Reset();
 
     //seed rng
-    auto now = std::chrono::high_resolution_clock::now();
-    api_srand(fix32::frombits((int32_t)now.time_since_epoch().count()));
+    api_srand(vmInitialRandomSeed());
 
     //set graphics state
     _graphics->color();
@@ -1151,9 +1158,26 @@ void Vm::GameLoop() {
             PROFILE_START(kProfileAudio);
             #endif
 
-            FillAudioBuffer(_host->getAudioBufferPointer(), 0, _host->getAudioBufferSize());
-
-            _host->playFilledAudioBuffer();
+            // A slow guest frame can consume several DMA buffers. Drain every
+            // writable slot before returning to Lua; one-fill-per-frame caps
+            // delivered audio at fps * buffer_length and guarantees starvation
+            // below ~49.2 fps for the N64's 448-frame buffers.
+#if defined(__N64__)
+            int fillsThisFrame = 0;
+#endif
+            do {
+                FillAudioBuffer(_host->getAudioBufferPointer(), 0,
+                                _host->getAudioBufferSize());
+                _host->playFilledAudioBuffer();
+#if defined(__N64__)
+                ++fillsThisFrame;
+                // Never let an audio workload slower than real time turn this
+                // into an infinite producer loop. Four mirrors the N64 DMA
+                // ring depth: after that, give the guest one chance to advance.
+            } while (fillsThisFrame < 4 && _host->shouldFillAudioBuff());
+#else
+            } while (false);
+#endif
 
             #if defined(__N64__)
             PROFILE_STOP(kProfileAudio);
@@ -1281,6 +1305,7 @@ void Vm::vm_poke(int addr, uint8_t value){
     }
     
     _memory->data[addr] = value;
+    _audio->notifyMemoryWrite(addr, 1);
 }
 
 void Vm::vm_poke2(int addr, int16_t value){
@@ -1290,6 +1315,7 @@ void Vm::vm_poke2(int addr, int16_t value){
 
     _memory->data[addr] = (uint8_t)value;
     _memory->data[addr + 1] = (uint8_t)(value >> 8);
+    _audio->notifyMemoryWrite(addr, 2);
 
 }
 
@@ -1303,6 +1329,7 @@ void Vm::vm_poke4(int addr, fix32 value){
     _memory->data[addr + 1] = (uint8_t)(ubits >> 8);
     _memory->data[addr + 2] = (uint8_t)(ubits >> 16);
     _memory->data[addr + 3] = (uint8_t)(ubits >> 24);
+    _audio->notifyMemoryWrite(addr, 4);
 }
 
 //Real PICO-8 flushes cartdata to disk on every dset, so a multi-cart game can
@@ -1403,6 +1430,7 @@ void Vm::vm_reload(int destaddr, int sourceaddr, int len, Cart* cart){
         return;
     }
     memcpy(&_memory->data[destaddr], &cart->CartRom.data[sourceaddr], len);
+    _audio->notifyMemoryWrite(destaddr, len);
 }
 
 void Vm::clearReloadCache(){
@@ -1483,6 +1511,7 @@ void Vm::vm_reload(int destaddr, int sourceaddr, int len, string filename){
             return;
         }
         memcpy(&_memory->data[destaddr], &rom->data[sourceaddr], len);
+        _audio->notifyMemoryWrite(destaddr, len);
         return;
     }
 
@@ -1498,6 +1527,7 @@ void Vm::vm_memset(int destaddr, uint8_t val, int len){
     }
 
     memset(&_memory->data[destaddr], val, len);
+    _audio->notifyMemoryWrite(destaddr, len);
 
 }
 void Vm::vm_memcpy(int destaddr, int sourceaddr, int len){
@@ -1512,6 +1542,7 @@ void Vm::vm_memcpy(int destaddr, int sourceaddr, int len){
     }
 
     memcpy(&_memory->data[destaddr], &_memory->data[sourceaddr], len);
+    _audio->notifyMemoryWrite(destaddr, len);
 }
 
 //The two rng words are also RAM at 0x5f44 and 0x5f48, and carts peek4/poke4
@@ -1672,8 +1703,7 @@ void Vm::vm_run() {
     _memory->Reset();
 
     //seed rng
-    auto now = std::chrono::high_resolution_clock::now();
-    api_srand(fix32::frombits((int32_t)now.time_since_epoch().count()));
+    api_srand(vmInitialRandomSeed());
 
     //set graphics state
     _graphics->color();
@@ -1923,4 +1953,3 @@ void Vm::deserializeLuaState(const char* src, size_t len) {
 	}
 	lua_pop(_luaState, 1);
 }
-
