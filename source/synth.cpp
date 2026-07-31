@@ -444,3 +444,27 @@ fixed16_t synth::waveform_fixed(fixed_synth_param &params)
 }
 
 } // namespace z8
+
+#if defined(__N64__) && !defined(FAKE08_AUDIO_DETAIL_PROBE)
+// Complete the cache-color sweep window opened by
+// n64_audio_icache_color_pad() at the end of Audio.o.  The two reservations
+// have a constant combined size, so changing the front pad moves synth.o in
+// the I$ without also moving later text/data through the D$.  17236 is
+// deliberate: after the linker's 32-byte function-section rounding, the
+// complete window grows the historical 888-byte-only layout by exactly one
+// 16 KiB cache period. Thus later code keeps its I$ color and data keeps its
+// D$ color.
+#ifndef FAKE08_AUDIO_ICACHE_PAD
+#define FAKE08_AUDIO_ICACHE_PAD 10752
+#endif
+#define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
+#define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)
+extern "C" __attribute__((noinline, used))
+void n64_audio_icache_color_tail() {
+    __asm__ volatile(
+        ".space (17236 - "
+        FAKE08_AUDIO_PAD_STRING(FAKE08_AUDIO_ICACHE_PAD) ")\n");
+}
+#undef FAKE08_AUDIO_PAD_STRING
+#undef FAKE08_AUDIO_PAD_STRING_INNER
+#endif

@@ -139,6 +139,44 @@ N64_CFLAGS += -DFAKE08_AUDIO_DETAIL_PROBE
 N64_CXXFLAGS += -DFAKE08_AUDIO_DETAIL_PROBE
 endif
 
+# Ares-only cache attribution around the complete fixed-point audio fill.
+# This uses emux profiling opcodes, which intentionally trap on real hardware;
+# it is a layout-sweep diagnostic, never a shipping option. The report splits
+# a fill into retired instructions (where supported), instruction fetches,
+# I$ misses, D$ misses, and total emulated cycles so a source-level
+# "optimization" cannot hide an adverse cache roll.
+ifdef AUDIO_ARESPROF
+N64_CFLAGS += -DFAKE08_AUDIO_ARESPROF
+N64_CXXFLAGS += -DFAKE08_AUDIO_ARESPROF
+endif
+
+# Shift synth.o after Audio.o without changing the audio implementation.
+# A complementary reservation at the end of synth.o keeps all later text and
+# data at a fixed cache phase, making this an I$ experiment rather than an
+# accidental I$ + D$ recoloring. The shipping default is the replay-swept
+# 10752-byte front reservation; pass another multiple of 32 to re-sweep the
+# VR4300's 16 KiB direct-mapped I$.
+# Every sweep arm must use a distinct BUILD_DIR because n64.mk does not track
+# command-line flag changes as object prerequisites.
+ifdef AUDIO_ICACHE_PAD
+N64_CFLAGS += -DFAKE08_AUDIO_ICACHE_PAD=$(AUDIO_ICACHE_PAD)
+N64_CXXFLAGS += -DFAKE08_AUDIO_ICACHE_PAD=$(AUDIO_ICACHE_PAD)
+endif
+
+# `used` keeps the compiler from deleting the tail reservation; this linker
+# root keeps --gc-sections from deleting it without adding a runtime reference
+# that would perturb AudioRsp.o's own I-cache phase.
+ifndef AUDIO_PROBE
+LDFLAGS += --undefined=n64_audio_icache_color_tail
+endif
+
+# Lock the measured shipping phase. Observer builds change Audio.o, explicit
+# AUDIO_ICACHE_PAD builds are sweep arms, and AUDIO_PROBE removes the window;
+# all three must remain free to link at deliberately different addresses.
+ifeq ($(strip $(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)),)
+LDFLAGS += -T$(CURDIR)/audio_icache_layout.ld
+endif
+
 # `make AUDIO_MEMO_PROBE=1` is the paired on/off experiment that originally
 # justified the note/rate memo. It intentionally makes every other fill slow.
 # Keep it separate from AUDIO_PROBE: mixing that artificial workload into a

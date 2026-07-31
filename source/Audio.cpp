@@ -14,6 +14,9 @@
 
 #if defined(__N64__)
 #include <libdragon.h>
+#if defined(FAKE08_AUDIO_ARESPROF)
+#include <emux.h>
+#endif
 #include "../platform/n64/source/AudioRsp.h"
 
 // Where the N64's audio budget actually goes. libdragon's profile.h puts
@@ -1606,6 +1609,23 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
 #endif
 #if defined(__N64__)
     uint32_t const fillStart = TICKS_READ();
+#if defined(FAKE08_AUDIO_ARESPROF)
+    // Ares-only hardware-model counters. Aggregate enough fills to amortize
+    // ISViewer output. Together with the existing wall clock this
+    // distinguishes less retired work from a lucky I$/D$ phase -- the
+    // distinction that made WonderSwan's layout sweeps actionable instead of
+    // a linker lottery. Compare observer builds only against observer builds.
+    uint64_t const aresCyclesStart =
+        emux_prof_read(-1, EMUX_PROF_CYCLES);
+    uint64_t const aresInsnsStart =
+        emux_prof_read(-1, EMUX_PROF_INSNS);
+    uint64_t const aresIHitsStart =
+        emux_prof_read(-1, EMUX_PROF_ICACHE_HITS);
+    uint64_t const aresIMissStart =
+        emux_prof_read(-1, EMUX_PROF_ICACHE_MISSES);
+    uint64_t const aresDMissStart =
+        emux_prof_read(-1, EMUX_PROF_DCACHE_MISSES);
+#endif
 #endif
 
     // The fill runs in chunks: the CPU produces oscillator samples and five
@@ -2275,6 +2295,31 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // objects) sees it.
     n64_audio_rsp_fill_end(damp_f1, damp_f2);
 
+#if defined(FAKE08_AUDIO_ARESPROF)
+    {
+        static uint64_t cycles = 0, insns = 0, iHits = 0, iMisses = 0;
+        static uint64_t dMisses = 0;
+        static uint32_t fills = 0;
+        cycles += emux_prof_read(-1, EMUX_PROF_CYCLES) - aresCyclesStart;
+        insns += emux_prof_read(-1, EMUX_PROF_INSNS) - aresInsnsStart;
+        iHits += emux_prof_read(-1, EMUX_PROF_ICACHE_HITS) - aresIHitsStart;
+        iMisses += emux_prof_read(-1, EMUX_PROF_ICACHE_MISSES) - aresIMissStart;
+        dMisses += emux_prof_read(-1, EMUX_PROF_DCACHE_MISSES) - aresDMissStart;
+        if (++fills >= 256) {
+            // Some ares builds expose EMUX_PROF_INSNS but return zero. I-cache
+            // fetches remain a useful retired-work cross-check in those builds.
+            debugf("audio aresprof/fill: cyc=%llu insn=%llu ifetch=%llu ic-miss=%llu dc-miss=%llu\n",
+                (unsigned long long)(cycles / fills),
+                (unsigned long long)(insns / fills),
+                (unsigned long long)((iHits + iMisses) / fills),
+                (unsigned long long)(iMisses / fills),
+                (unsigned long long)(dMisses / fills));
+            cycles = insns = iHits = iMisses = dMisses = 0;
+            fills = 0;
+        }
+    }
+#endif
+
     {
         // Whole-fill wall time, which is the number the RSP switchover is
         // actually trying to move. The AUDIO_STAGE breakdown above cannot
@@ -2594,19 +2639,23 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 #if defined(__N64__) && !defined(FAKE08_AUDIO_DETAIL_PROBE)
 // Cache-color the code linked after Audio.o. The VR4300 has a 16KB
 // direct-mapped I-cache, and this fill calls synth::waveform_fixed from a loop
-// whose own body is several kilobytes. The diagnostic build's extra 1KB of
-// timing code moved waveform_fixed to a non-conflicting color and cut the
-// *uninstrumented* oscillator time by roughly two thirds; without an explicit
-// pad, merely turning the profiler off moved it back and made the fused build
-// slower than its baseline. Keep this pad tuned when the audio code ahead of
-// it changes so the oscillator remains at the proven 0x8005ce20 address. It
-// runs only once during RSP initialization; its purpose is the link placement
-// of the hot function that follows it.
+// whose own body is several kilobytes. A fixed-window ares sweep of the saved
+// ld45 replay selected 10752 bytes: versus the old 888-byte phase it reduced
+// modeled fill cycles by 18.7% and I$ misses by 85.3%. The complementary tail
+// in synth.cpp keeps later text and data at a constant cache phase while this
+// front reservation moves the oscillator. It runs only once during RSP
+// initialization; its purpose is the link placement of the hot function that
+// follows it.
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_pad() {
+#ifndef FAKE08_AUDIO_ICACHE_PAD
+#define FAKE08_AUDIO_ICACHE_PAD 10752
+#endif
+#define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
+#define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)
     __asm__ volatile(
-        ".rept 222\n"
-        "nop\n"
-        ".endr\n");
+        ".space " FAKE08_AUDIO_PAD_STRING(FAKE08_AUDIO_ICACHE_PAD) "\n");
 }
+#undef FAKE08_AUDIO_PAD_STRING
+#undef FAKE08_AUDIO_PAD_STRING_INNER
 #endif
