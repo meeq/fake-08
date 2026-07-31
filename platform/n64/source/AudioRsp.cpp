@@ -1185,8 +1185,9 @@ namespace {
                     n64_audio_rsp_stage_reverb(
                         chunk, i, chan,
                         reverbs[c][i][chan][0], reverbs[c][i][chan][1]);
-                    effect_set(chunk.damp1[i], chan, damps[c][i][chan][0]);
-                    effect_set(chunk.damp2[i], chan, damps[c][i][chan][1]);
+                    n64_audio_rsp_stage_damp(
+                        chunk, i, chan,
+                        damps[c][i][chan][0], damps[c][i][chan][1]);
                 }
             }
             n64_audio_rsp_submit_chunk(
@@ -1328,7 +1329,10 @@ N64AudioRspChunk n64_audio_rsp_begin_chunk(z8::filter *const *f1,
     EffectPair *reverbB = s_liveReverbAmt2[slot];
     EffectPair *dampA = s_liveDampAmt1[slot];
     EffectPair *dampB = s_liveDampAmt2[slot];
-    return { stage, reverbA, reverbB, dampA, dampB, slot, false, 0 };
+    return {
+        stage, reverbA, reverbB, dampA, dampB, slot,
+        false, 0, false, 0
+    };
 }
 
 void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
@@ -1359,8 +1363,10 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
                     chunk.reverbStaged ? effect_get(reverbA[k], chan) : 0;
                 reverb2[k][chan] =
                     chunk.reverbStaged ? effect_get(reverbB[k], chan) : 0;
-                damp1[k][chan] = effect_get(dampA[k], chan);
-                damp2[k][chan] = effect_get(dampB[k], chan);
+                damp1[k][chan] =
+                    chunk.dampStaged ? effect_get(dampA[k], chan) : 0;
+                damp2[k][chan] =
+                    chunk.dampStaged ? effect_get(dampB[k], chan) : 0;
             }
         }
         live_verify_chunk(value, reverb1, reverb2, damp1, damp2, len,
@@ -1371,18 +1377,26 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
     // writes it and the RSP only reads it, so one writeback per chunk is all
     // the coherency it needs, and cached stores are several times cheaper
     // than uncached ones for the 128 lane writes this loop just did.
+    //
+    // Do not invalidate these lines. The RSP never writes them, and slot reuse
+    // is fenced above, so their cached contents cannot become stale. Keeping
+    // the clean lines resident is important on the VR4300: both 3KB slots fit
+    // in its 8KB D-cache, while writeback+invalidate forced every subsequent
+    // staging store to refill a line we were about to overwrite.
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
     uint32_t const writebackStart = TICKS_READ();
 #endif
-    data_cache_hit_writeback_invalidate(stage, len * sizeof(LanePair));
+    data_cache_hit_writeback(stage, len * sizeof(LanePair));
     if (chunk.reverbMask & 1)
-        data_cache_hit_writeback_invalidate(
+        data_cache_hit_writeback(
             reverbA, len * sizeof(EffectPair));
     if (chunk.reverbMask & 2)
-        data_cache_hit_writeback_invalidate(
+        data_cache_hit_writeback(
             reverbB, len * sizeof(EffectPair));
-    data_cache_hit_writeback_invalidate(dampA, len * sizeof(EffectPair));
-    data_cache_hit_writeback_invalidate(dampB, len * sizeof(EffectPair));
+    if (chunk.dampMask & 1)
+        data_cache_hit_writeback(dampA, len * sizeof(EffectPair));
+    if (chunk.dampMask & 2)
+        data_cache_hit_writeback(dampB, len * sizeof(EffectPair));
 
     size_t const shortIndex =
         (s_liveReverbIndex + kReverbShortTap) % kReverbRingSize;
@@ -1391,8 +1405,12 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
     desc.stage = (uint32_t)PhysicalAddr(stage);
     desc.reverb1 = (uint32_t)PhysicalAddr(reverbA);
     desc.reverb2 = (uint32_t)PhysicalAddr(reverbB);
-    desc.damp1 = (uint32_t)PhysicalAddr(dampA);
-    desc.damp2 = (uint32_t)PhysicalAddr(dampB);
+    // A null damp plane tells the RSP to advance that biquad's state but keep
+    // the dry sample, avoiding the plane DMA and zero-weight lerp.
+    desc.damp1 =
+        (chunk.dampMask & 1) ? (uint32_t)PhysicalAddr(dampA) : 0;
+    desc.damp2 =
+        (chunk.dampMask & 2) ? (uint32_t)PhysicalAddr(dampB) : 0;
     desc.filter1 = (uint32_t)PhysicalAddr(s_liveDamp1);
     desc.filter2 = (uint32_t)PhysicalAddr(s_liveDamp2);
     desc.ringLong =
@@ -1404,6 +1422,9 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
         | ((uint32_t)distortB << 12) | ((uint32_t)distortA << 8)
         | (uint32_t)len;
     desc.reserved = 0;
+    // Descriptors are tiny and sit near rspq's own hot queue state in the
+    // direct-mapped cache. Invalidate them after writeback: retaining the two
+    // staging slots matters, retaining these three cache lines does not.
     data_cache_hit_writeback_invalidate(&desc, sizeof(desc));
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
     s_liveWritebackTicks += TICKS_SINCE(writebackStart);
@@ -1435,14 +1456,14 @@ void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
     if (len == 0) return;
     assertf(len <= kMixSamples, "n64_audio_rsp_mix_chunk: %zu > kernel block %zu", len, kMixSamples);
 
-    N64AudioRspChunk const chunk = n64_audio_rsp_begin_chunk(f1, f2);
+    N64AudioRspChunk chunk = n64_audio_rsp_begin_chunk(f1, f2);
     for (size_t k = 0; k < len; k++) {
         for (int chan = 0; chan < 4; chan++) {
             lane_set(chunk.value[k], chan, value[k][chan]);
             effect_set(chunk.reverb1[k], chan, 0);
             effect_set(chunk.reverb2[k], chan, 0);
-            effect_set(chunk.damp1[k], chan, damp1[k][chan]);
-            effect_set(chunk.damp2[k], chan, damp2[k][chan]);
+            n64_audio_rsp_stage_damp(
+                chunk, k, chan, damp1[k][chan], damp2[k][chan]);
         }
     }
     n64_audio_rsp_submit_chunk(chunk, len, distortA, distortB, out);

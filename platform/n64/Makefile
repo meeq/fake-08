@@ -185,6 +185,21 @@ N64_CFLAGS += -DFAKE08_PERF_SEED=$(PERF_SEED)
 N64_CXXFLAGS += -DFAKE08_PERF_SEED=$(PERF_SEED)
 endif
 
+# Export the controller-poll counter used by n64-ares deterministic replays.
+# Keep this out of shipping/performance builds unless they are explicitly
+# being replay-driven: fake-08 may poll more than once per PICO-8 frame.
+ifdef REPLAY
+N64_CFLAGS += -DFAKE08_N64_REPLAY_COUNTER -DFAKE08_N64_REPLAY_CONTRACT
+N64_CXXFLAGS += -DFAKE08_N64_REPLAY_COUNTER -DFAKE08_N64_REPLAY_CONTRACT
+endif
+
+# Also emit controller transitions in n64-ares replay-record format. A trace
+# build necessarily includes the counter that coordinates recording/playback.
+ifdef REPLAY_TRACE
+N64_CFLAGS += -DFAKE08_N64_REPLAY_COUNTER -DFAKE08_N64_REPLAY_TRACE
+N64_CXXFLAGS += -DFAKE08_N64_REPLAY_COUNTER -DFAKE08_N64_REPLAY_TRACE
+endif
+
 # `make LUAPOOL=0` puts Lua back on plain malloc (luaL_newstate). Only for
 # A/B'ing the pool against what it replaced -- the pool is what ships, because
 # without it a cart that grows a string in a loop exhausts an 8MB heap while

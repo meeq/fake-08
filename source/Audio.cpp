@@ -1059,6 +1059,90 @@ void Audio::rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_
     memo.phi_step = fixed16_div_int(memo.freq, rate_denom);
 }
 
+// Keep the effect machinery out of update_sfx_state_fixed's common path.
+// More than half of ld45's audible notes have no effect, yet this switch made
+// the active-note updater 1.5KB and put it in direct-mapped I-cache conflict
+// with the 2KB oscillator. The no-effect path needs only memoized copies and
+// one phase add; effect notes pay this call without bloating that hot body.
+static __attribute__((noinline))
+void apply_sfx_effect_fixed(const struct sfx& sfx_data,
+                            sfx_state_fixed& cur_sfx,
+                            const sfx_note_cache& memo,
+                            int note_id, fixed16_t offset,
+                            bool half_rate, int32_t rate_denom,
+                            z8::fixed_synth_param& new_synth)
+{
+    uint8_t const key = memo.key;
+    fixed16_t volume = memo.base_volume;
+    fixed16_t freq = memo.base_freq;
+    int const fx = memo.fx;
+
+    switch (fx)
+    {
+    case FX_NO_EFFECT:
+        break;
+    case FX_SLIDE:
+    {
+        fixed16_t t = fixed16_frac(offset);
+        // From the documentation: "Slide to the next note and volume",
+        // but it's actually _from_ the _prev_ note and volume.
+        freq = fixed16_lerp(key_to_freq_fixed(cur_sfx.prev_key), freq, t);
+        if (cur_sfx.prev_vol > 0)
+            volume = fixed16_lerp(cur_sfx.prev_vol, volume, t);
+        break;
+    }
+    case FX_VIBRATO:
+    {
+        // Triangle wave modulation at 7.5 Hz, depth = half a semitone.
+        fixed16_t inner = fixed16_div(
+            fixed16_mul(fixed16_from_float(7.5f), offset),
+            memo.offset_per_second);
+        fixed16_t t = fixed16_abs(
+            fixed16_frac(inner) - fixed16_from_float(0.5f))
+            - fixed16_from_float(0.25f);
+        freq = fixed16_lerp(
+            freq, fixed16_mul(freq, fixed16_from_float(1.059463094359f)), t);
+        break;
+    }
+    case FX_DROP:
+        freq = fixed16_mul(freq, FIXED16_ONE - fixed16_frac(offset));
+        break;
+    case FX_FADE_IN:
+        volume = fixed16_mul(volume, fixed16_frac(offset));
+        break;
+    case FX_FADE_OUT:
+        volume = fixed16_mul(volume, FIXED16_ONE - fixed16_frac(offset));
+        break;
+    case FX_ARP_FAST:
+    case FX_ARP_SLOW:
+    {
+        // PICO-8 iterates over groups of four notes. Speeds <= 8 halve the
+        // fast/slow arpeggio periods from 4/8 to 2/4.
+        int const m =
+            (memo.speed <= 8 ? 32 : 16) / (fx == FX_ARP_FAST ? 4 : 8);
+        fixed16_t const m75 = fixed16_from_float((float)m * 7.5f);
+        fixed16_t const val = fixed16_div(
+            fixed16_mul(m75, offset), memo.offset_per_second);
+        int const n = fixed16_to_int(val);
+        int const arp_note = (note_id & ~3) | (n & 3);
+        freq = key_to_freq_fixed(sfx_data.notes[arp_note].getKey());
+        break;
+    }
+    }
+
+    if (half_rate)
+        freq = fixed16_mul(freq, fixed16_from_float(0.5f));
+
+    new_synth.key = key;
+    new_synth.freq = freq;
+    new_synth.instrument = memo.instrument;
+    new_synth.custom = memo.custom;
+    new_synth.filters = memo.filters;
+    new_synth.volume = volume;
+    new_synth.is_music = memo.is_music;
+    new_synth.phi += fixed16_div_int(freq, rate_denom);
+}
+
 void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
                                     fixed16_t freq_factor, fixed16_t length, bool is_music,
                                     bool can_loop, bool half_rate, int32_t rate_denom)
@@ -1087,7 +1171,6 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
                            is_music, half_rate, rate_denom);
     }
 
-    fixed16_t const offset_per_second = memo.offset_per_second;
     fixed16_t next_offset = offset + memo.offset_per_frame;
     fixed16_t next_time = time + memo.offset_per_frame;
 
@@ -1100,8 +1183,6 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
     if (note_in_range)
     {
         int const next_note_id = fixed16_to_int(next_offset);
-        int const speed = memo.speed;
-
         uint8_t key = memo.key;
         fixed16_t volume = memo.base_volume;
 
@@ -1120,71 +1201,9 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
             new_synth.phi = new_synth.phi + memo.phi_step;
         }
         else if (volume > 0)
-        {
-            fixed16_t freq = memo.base_freq;
-            int const fx = memo.fx;
-
-            // Apply effect, if any
-            switch (fx)
-            {
-            case FX_NO_EFFECT:
-                break;
-            case FX_SLIDE:
-            {
-                fixed16_t t = fixed16_frac(offset);
-                // From the documentation: "Slide to the next note and volume",
-                // but it's actually _from_ the _prev_ note and volume.
-                freq = fixed16_lerp(key_to_freq_fixed(cur_sfx.prev_key), freq, t);
-                if (cur_sfx.prev_vol > 0)
-                    volume = fixed16_lerp(cur_sfx.prev_vol, volume, t);
-                break;
-            }
-            case FX_VIBRATO:
-            {
-                // Triangle wave modulation at 7.5 Hz, depth = half a semitone.
-                fixed16_t inner = fixed16_div(fixed16_mul(fixed16_from_float(7.5f), offset), offset_per_second);
-                fixed16_t t = fixed16_abs(fixed16_frac(inner) - fixed16_from_float(0.5f)) - fixed16_from_float(0.25f);
-                freq = fixed16_lerp(freq, fixed16_mul(freq, fixed16_from_float(1.059463094359f)), t);
-                break;
-            }
-            case FX_DROP:
-                freq = fixed16_mul(freq, FIXED16_ONE - fixed16_frac(offset));
-                break;
-            case FX_FADE_IN:
-                volume = fixed16_mul(volume, fixed16_frac(offset));
-                break;
-            case FX_FADE_OUT:
-                volume = fixed16_mul(volume, FIXED16_ONE - fixed16_frac(offset));
-                break;
-            case FX_ARP_FAST:
-            case FX_ARP_SLOW:
-            {
-                // From the documentation:
-                // "6 arpeggio fast  //  Iterate over groups of 4 notes at speed of 4
-                //  7 arpeggio slow  //  Iterate over groups of 4 notes at speed of 8"
-                // "If the SFX speed is <= 8, arpeggio speeds are halved to 2, 4"
-                int const m = (speed <= 8 ? 32 : 16) / (fx == FX_ARP_FAST ? 4 : 8);
-                fixed16_t m75 = fixed16_from_float((float)m * 7.5f);
-                fixed16_t val = fixed16_div(fixed16_mul(m75, offset), offset_per_second);
-                int const n = fixed16_to_int(val);
-                int const arp_note = (note_id & ~3) | (n & 3);
-                freq = key_to_freq_fixed(sfx_data.notes[arp_note].getKey());
-                break;
-            }
-            }
-
-            if (half_rate) freq = fixed16_mul(freq, fixed16_from_float(0.5f));
-
-            new_synth.key = key;
-            new_synth.freq = freq;
-            new_synth.instrument = memo.instrument;
-            new_synth.custom = memo.custom;
-            new_synth.filters = memo.filters;
-            new_synth.volume = volume;
-            new_synth.is_music = is_music;
-
-            new_synth.phi = new_synth.phi + fixed16_div_int(freq, rate_denom);
-        }
+            apply_sfx_effect_fixed(
+                sfx_data, cur_sfx, memo, note_id, offset,
+                half_rate, rate_denom, new_synth);
 
         if (next_note_id != note_id)
         {
@@ -2033,8 +2052,9 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             n64_audio_rsp_stage_reverb(
                 rsp_chunk, k, chan,
                 chan_reverb1_value, chan_reverb2_value);
-            n64_audio_rsp_stage_set(rsp_chunk.damp1, k, chan, chan_damp1_value);
-            n64_audio_rsp_stage_set(rsp_chunk.damp2, k, chan, chan_damp2_value);
+            n64_audio_rsp_stage_damp(
+                rsp_chunk, k, chan,
+                chan_damp1_value, chan_damp2_value);
 #else
             stage_value[k][chan] = value;
             stage_damp1[k][chan] = chan_damp1_value;
@@ -2495,13 +2515,14 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 // timing code moved waveform_fixed to a non-conflicting color and cut the
 // *uninstrumented* oscillator time by roughly two thirds; without an explicit
 // pad, merely turning the profiler off moved it back and made the fused build
-// slower than its baseline. 254 nops plus the compiler's jr/nop epilogue is
-// exactly 1024 bytes. It runs only once during RSP initialization; its purpose
-// is the link placement of the hot function that follows this object.
+// slower than its baseline. The effect-path split above added 256 bytes ahead
+// of the oscillator, so the pad is now 64 nops shorter to preserve the proven
+// 0x8005ce20 waveform address. It runs only once during RSP initialization;
+// its purpose is the link placement of the hot function that follows it.
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_pad() {
     __asm__ volatile(
-        ".rept 254\n"
+        ".rept 190\n"
         "nop\n"
         ".endr\n");
 }

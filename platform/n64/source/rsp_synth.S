@@ -70,6 +70,8 @@ SYNTH_LANE_BIT: .half 1, 2, 4, 8, 16, 32, 64, 128
 #define BIQUAD_BLOCK_SIZE   (BIQUAD_STATE_OFFSET + BIQUAD_STATE_SIZE)
 
     .bss
+    # Reverb uses this as a 16-sample tap window. It originally belonged to
+    # the retired passthrough command, but remains shared scratch storage.
     .align 3
 SYNTH_CHUNK_BUFFER: .ds.b SYNTH_CHUNK_SIZE
 
@@ -110,60 +112,14 @@ MIX_OUT_BUFFER: .ds.b (SYNTH_MIX_SAMPLES * 4)
 .endm
 
     #############################################################
-    # SynthCmd_Passthrough
+    # SynthCmd_Passthrough (retired)
     #
-    # Scaffolding no-op: DMAs `size` bytes from `src` to `dst` unchanged,
-    # streamed through a small DMEM staging buffer (SYNTH_CHUNK_BUFFER)
-    # since neither RDRAM-side buffer is DMEM-resident -- this mirrors
-    # libdragon's own rsp_mixer.S DMEM_SAMPLE_CACHE technique, which the
-    # real synth ucode will need too (see AudioRsp.cpp/Audio.cpp for the
-    # planned oscillator/reverb/filter work this scaffold stands in for).
-    # Proves the rspq registration/dispatch/DMA plumbing end-to-end before
-    # any of that real synth math moves here.
-    #
-    # ARGS:
-    #   a0: src RDRAM physical address (CPU-written scratch PCM buffer)
-    #   a1: dst RDRAM physical address (the real audio_write_begin() buffer)
-    #   a2: byte count
+    # Keep command zero as a harmless stub so every later command retains its
+    # established rspq ID. The old bring-up copy loop had no callers after the
+    # fused chain began writing the final audio buffer directly; removing it
+    # recovers the IMEM used by common-path specializations below.
     #############################################################
 SynthCmd_Passthrough:
-    move s5, a0
-    move s6, a1
-    # Round up to a multiple of 8: DMA addresses/lengths are 8-byte aligned
-    # at the hardware level, and both buffers have slack for it (the scratch
-    # buffer is oversized; audio.c's malloc_uncached pads its buffers by 8
-    # bytes for exactly this reason), so overreading/overwriting a few
-    # trailing bytes here is harmless.
-    addi s7, a2, 7
-    andi s7, 0xFFF8
-
-SynthPassthroughLoop:
-    blez s7, SynthPassthroughDone
-    nop
-
-    li t4, SYNTH_CHUNK_SIZE
-    sub t3, s7, t4
-    bgtz t3, SynthPassthroughChunkReady
-    nop
-    move t4, s7
-SynthPassthroughChunkReady:
-
-    move s0, s5
-    li s4, %lo(SYNTH_CHUNK_BUFFER)
-    jal DMAIn
-    addi t0, t4, -1
-
-    move s0, s6
-    li s4, %lo(SYNTH_CHUNK_BUFFER)
-    jal DMAOut
-    addi t0, t4, -1
-
-    add s5, s5, t4
-    add s6, s6, t4
-    j SynthPassthroughLoop
-    sub s7, s7, t4
-
-SynthPassthroughDone:
     j RSPQ_Loop
     nop
 
@@ -1275,8 +1231,9 @@ SynthChainReverbLoop:
     jr k1
     nop
 
-    # a0 coefficient/state block, a1 compact damp plane, a2 sample count.
-    # Samples are already resident in SYNTH_MIX_BUFFER and stay there.
+    # a0 coefficient/state block, a1 compact damp plane (or zero for a dry
+    # state-only pass), a2 sample count. Samples are already resident in
+    # SYNTH_MIX_BUFFER and stay there.
 SynthChainBiquad:
     move k1, ra
     move s5, a0
@@ -1286,11 +1243,17 @@ SynthChainBiquad:
     jal DMAIn
     li t0, BIQUAD_BLOCK_SIZE - 1
 
+    # A null plane still advances the biquad's delay line exactly, but skips
+    # the DMA and the zero-weight lerp. This is the common PICO-8 path: damp
+    # effects are rare, while preserving their dormant history is required for
+    # a later note that turns one on.
+    beqz a1, SynthChainBiquadNoDampDma
     sll t1, a2, 4
     move s0, a1
     li s4, %lo(BIQUAD_DAMP_BUFFER)
     jal DMAIn
     addi t0, t1, -1
+SynthChainBiquadNoDampDma:
 
     li t4, %lo(BIQUAD_BLOCK)
     lqv vc1h,  0x00,t4
@@ -1318,9 +1281,11 @@ SynthChainBiquad:
 
 SynthChainBiquadLoop:
     lqv vinh, 0x00,t5
+    beqz a1, SynthChainBiquadDampLoaded
     lqv vinl, 0x10,t5
     ldv vdh.e0, 0x00,t6
     ldv vdl.e0, 0x08,t6
+SynthChainBiquadDampLoaded:
 
     biquad_mul vsh, vsl, vinh, vinl, vc1h, vc1l
     biquad_mul vph, vpl, vlih, vlil, vc2h, vc2l
@@ -1343,6 +1308,7 @@ SynthChainBiquadLoop:
     vor vlloh, vzero, vloh
     vor vllol, vzero, vlol
     vor vloh,  vzero, vsh
+    beqz a1, SynthChainBiquadStoreDry
     vor vlol,  vzero, vsl
 
     vsubc vpl, vsl, vinl
@@ -1350,6 +1316,12 @@ SynthChainBiquadLoop:
     biquad_mul vph, vpl, vph, vpl, vdh, vdl
     vaddc vpl, vinl, vpl
     vadd  vph, vinh, vph
+    b SynthChainBiquadStore
+    nop
+SynthChainBiquadStoreDry:
+    vor vph, vzero, vinh
+    vor vpl, vzero, vinl
+SynthChainBiquadStore:
     sqv vph, 0x00,t5
     sqv vpl, 0x10,t5
 

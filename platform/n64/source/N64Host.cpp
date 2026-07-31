@@ -10,6 +10,26 @@
 
 #include "AudioRsp.h"
 
+#if defined(FAKE08_N64_REPLAY_COUNTER)
+extern "C" {
+volatile uint32_t g_n64_replay_poll = 0;
+#if defined(FAKE08_N64_REPLAY_CONTRACT)
+volatile uint32_t g_n64_replay_f = 0;
+volatile uint16_t g_n64_replay_raw = 0;
+volatile int8_t g_n64_replay_sx = 0;
+volatile int8_t g_n64_replay_sy = 0;
+// 0xffff holds a replay build before its first controller poll. This gives
+// n64-ares time to attach and arm an early input span without shifting the
+// recorded game timeline; the helper writes n last when it arms the span.
+volatile uint16_t g_n64_replay_n = 0xffff;
+volatile uint32_t g_n64_replay_seq = 0;
+__attribute__((noinline)) void n64_replay_sync() {
+    asm volatile("" ::: "memory");
+}
+#endif
+}
+#endif
+
 // Keep a standard 320x240 scanout even though PICO-8 is 128x128. On NTSC N64
 // hardware, 16-bit framebuffers narrower than 320 pixels cannot safely use
 // FILTERS_DISABLED (libdragon guards the VI hardware bug). The PICO-8 image is
@@ -35,11 +55,14 @@ static const int kPicoScreenY = (240 - kPicoScreenSize) / 2;
 // tools/mksprite/mksprite.c), so picoFb can't be handed to RDP as-is --
 // s_ci4Buffer holds a nibble-swapped copy, refreshed every frame.
 static const int kPicoCi4BufferSize = kPicoScreenSize * kPicoScreenSize / 2;
-alignas(8) static uint8_t s_ci4Buffer[kPicoCi4BufferSize];
+static const int kDisplayBuffers = 2;
+alignas(8) static uint8_t s_ci4Buffer[kDisplayBuffers][kPicoCi4BufferSize];
+static unsigned s_ci4Slot = 0;
 
 // The 16-entry TLUT (screenPaletteMap+palette resolved down to one RGBA16
 // color per nibble value) that gives the CI4 texture its colors.
 alignas(8) static uint16_t s_tlut[16];
+alignas(8) static uint16_t s_tlutUpload[kDisplayBuffers][16];
 static bool s_tlutValid = false;
 
 // PICO-8's synth always mixes at a fixed 22050Hz (see source/Audio.cpp) --
@@ -202,7 +225,8 @@ Host::Host(int windowWidth, int windowHeight) {
     dfs_init(DFS_DEFAULT_LOCATION);
     debugf("N64Host: dfs_init done\n");
 
-    display_init(kN64Resolution, DEPTH_16_BPP, 2, GAMMA_NONE, FILTERS_DISABLED);
+    display_init(kN64Resolution, DEPTH_16_BPP, kDisplayBuffers,
+                 GAMMA_NONE, FILTERS_DISABLED);
     debugf("N64Host: display_init done\n");
 
     rdpq_init();
@@ -327,11 +351,91 @@ void Host::waitForTargetFps() {
 }
 
 InputState_t Host::scanInput() {
+#if defined(FAKE08_N64_REPLAY_COUNTER)
+#if defined(FAKE08_N64_REPLAY_CONTRACT)
+    // A replay build deliberately parks before poll 1. The contract writer
+    // can attach after ares' readiness probes, arm the first span, and then
+    // release us without losing the early title-screen inputs.
+    while (g_n64_replay_n == 0xffff) {
+        // Do not tight-spin here: yielding to the timer keeps VI, audio, and
+        // emulator-side event processing alive while gdb is attaching.
+        wait_ms(1);
+    }
+#endif
+    // n64-ares stops at joypad_poll's entry. Increment immediately before the
+    // call so the value it observes and the value recorded after return name
+    // the same physical poll, even when one PICO-8 frame performs two scans.
+    ++g_n64_replay_poll;
+#endif
     joypad_poll();
 
     joypad_buttons_t held = joypad_get_buttons(JOYPAD_PORT_1);
     joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
     joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
+
+#if defined(FAKE08_N64_REPLAY_CONTRACT)
+    // The replay helper arms absolute input spans. Between spans input is
+    // forced neutral; at a span boundary the hook lets gdb arm the next one
+    // while the CPU is stopped before this poll is consumed.
+    static uint16_t previousReplayRaw = 0;
+    uint16_t replayN = g_n64_replay_n;
+    if (replayN != 0) {
+        uint32_t replayF = g_n64_replay_f;
+        if (g_n64_replay_poll >= replayF + replayN) {
+            uint32_t const oldF = replayF;
+            uint16_t const oldN = replayN;
+            ++g_n64_replay_seq;
+            n64_replay_sync();
+            replayF = g_n64_replay_f;
+            replayN = g_n64_replay_n;
+            // If the debugger disappeared while stopped in the hook, return
+            // control to the live pad instead of leaving a stale span armed.
+            if (replayF == oldF && replayN == oldN) {
+                g_n64_replay_n = replayN = 0;
+            }
+        }
+
+        if (replayN != 0) {
+            uint16_t replayRaw = 0;
+            if (g_n64_replay_poll >= replayF
+                && g_n64_replay_poll < replayF + replayN) {
+                replayRaw = g_n64_replay_raw;
+                inputs.stick_x = g_n64_replay_sx;
+                inputs.stick_y = g_n64_replay_sy;
+            } else {
+                inputs.stick_x = 0;
+                inputs.stick_y = 0;
+            }
+            held.raw = replayRaw;
+            pressed.raw = replayRaw & (uint16_t)~previousReplayRaw;
+            previousReplayRaw = replayRaw;
+        }
+    } else {
+        previousReplayRaw = 0;
+    }
+#endif
+
+#if defined(FAKE08_N64_REPLAY_TRACE)
+    // n64-ares consumes transition-only traces in this exact format. The
+    // fixed performance seed and poll ordinal make the resulting script a
+    // deterministic input timeline rather than a wall-clock recording.
+    static bool traceInitialized = false;
+    static uint16_t previousRaw = 0;
+    static int8_t previousStickX = 0;
+    static int8_t previousStickY = 0;
+    uint16_t const raw = held.raw;
+    if (!traceInitialized || raw != previousRaw
+        || inputs.stick_x != previousStickX
+        || inputs.stick_y != previousStickY) {
+        debugf("[input] f=%lu raw=0x%04x sx=%d sy=%d\n",
+               (unsigned long)g_n64_replay_poll, (unsigned)raw,
+               (int)inputs.stick_x, (int)inputs.stick_y);
+        traceInitialized = true;
+        previousRaw = raw;
+        previousStickX = inputs.stick_x;
+        previousStickY = inputs.stick_y;
+    }
+#endif
 
     // The stick only sets level (held) state, so btnp() -- which menus
     // navigate with -- never fired for it. Track threshold crossings and
@@ -388,6 +492,16 @@ InputState_t Host::scanInput() {
 void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMode) {
     (void)drawMode; // TODO(task 10): honor pause-menu shrink/rotate draw modes.
 
+    // Acquire the display surface before reusing its paired texture staging
+    // slot. rdpq_detach_show is asynchronous: with one CI4 buffer the CPU
+    // could start nibble-swapping frame N+1 while RDP was still DMA-reading
+    // frame N, producing horizontal motion tears. Two slots mirror the two
+    // display buffers; display_get's wait proves the slot from N-2 is no
+    // longer in flight before we overwrite it.
+    surface_t* disp = display_get();
+    unsigned const slot = s_ci4Slot;
+    s_ci4Slot = (s_ci4Slot + 1) % kDisplayBuffers;
+
     // Collapse screenPaletteMap+palette down to one RGBA16 color per nibble
     // value (16 entries total) -- the per-pixel version of this lookup that
     // used to run 128*128 times now only runs 16 times per frame.
@@ -401,6 +515,7 @@ void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMod
         !s_tlutValid || std::memcmp(s_tlut, nextTlut, sizeof(s_tlut)) != 0;
     if (tlutChanged) {
         std::memcpy(s_tlut, nextTlut, sizeof(s_tlut));
+        std::memcpy(s_tlutUpload[slot], nextTlut, sizeof(nextTlut));
         s_tlutValid = true;
     }
 
@@ -416,16 +531,15 @@ void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMod
     static_assert(kPicoCi4BufferSize % 8 == 0,
                   "nibble swap runs a doubleword at a time");
     const uint64_t* src = reinterpret_cast<const uint64_t*>(picoFb);
-    uint64_t* dst = reinterpret_cast<uint64_t*>(s_ci4Buffer);
+    uint64_t* dst = reinterpret_cast<uint64_t*>(s_ci4Buffer[slot]);
     for (int i = 0; i < kPicoCi4BufferSize / 8; i++) {
         const uint64_t w = src[i];
         dst[i] = ((w & 0x0f0f0f0f0f0f0f0full) << 4)
                | ((w >> 4) & 0x0f0f0f0f0f0f0f0full);
     }
 
-    surface_t ci4Surf = surface_make_linear(s_ci4Buffer, FMT_CI4, kPicoScreenSize, kPicoScreenSize);
-
-    surface_t* disp = display_get();
+    surface_t ci4Surf = surface_make_linear(
+        s_ci4Buffer[slot], FMT_CI4, kPicoScreenSize, kPicoScreenSize);
     rdpq_attach(disp, NULL);
 
     rdpq_clear(RGBA32(0, 0, 0, 255));
@@ -433,7 +547,7 @@ void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMod
     rdpq_mode_tlut(TLUT_RGBA16);
     rdpq_mode_filter(FILTER_POINT);
     if (tlutChanged)
-        rdpq_tex_upload_tlut(s_tlut, 0, 16);
+        rdpq_tex_upload_tlut(s_tlutUpload[slot], 0, 16);
 
     rdpq_tex_blit(&ci4Surf, kPicoScreenX, kPicoScreenY, NULL);
 

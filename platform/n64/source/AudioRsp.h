@@ -55,6 +55,8 @@ struct N64AudioRspChunk {
     size_t slot;
     bool reverbStaged;
     uint8_t reverbMask;
+    bool dampStaged;
+    uint8_t dampMask;
 };
 
 inline void n64_audio_rsp_stage_set(N64AudioRspLanePair *stage,
@@ -88,6 +90,25 @@ inline void n64_audio_rsp_stage_reverb(N64AudioRspChunk &chunk,
     n64_audio_rsp_stage_set(chunk.reverb2, sample, channel, reverb2);
     if (reverb1 > 0) chunk.reverbMask |= 1;
     if (reverb2 > 0) chunk.reverbMask |= 2;
+}
+
+inline void n64_audio_rsp_stage_damp(N64AudioRspChunk &chunk,
+                                     size_t sample, int channel,
+                                     fixed16_t damp1,
+                                     fixed16_t damp2) {
+    // As with reverb, the overwhelmingly common all-zero chunk should not
+    // allocate or flush either plane. Unlike reverb, the RSP still advances
+    // both biquad delay lines; a null plane selects its exact dry-state path.
+    if (!chunk.dampStaged) {
+        if (damp1 <= 0 && damp2 <= 0) return;
+        std::memset(chunk.damp1, 0, 32 * sizeof(*chunk.damp1));
+        std::memset(chunk.damp2, 0, 32 * sizeof(*chunk.damp2));
+        chunk.dampStaged = true;
+    }
+    n64_audio_rsp_stage_set(chunk.damp1, sample, channel, damp1);
+    n64_audio_rsp_stage_set(chunk.damp2, sample, channel, damp2);
+    if (damp1 > 0) chunk.dampMask |= 1;
+    if (damp2 > 0) chunk.dampMask |= 2;
 }
 
 // Reverb owns a 732-sample circular ring in RDRAM. Limiting a chunk at both
