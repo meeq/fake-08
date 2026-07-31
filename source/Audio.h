@@ -245,7 +245,8 @@ class Audio {
     void rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_in_range,
                             fixed16_t freq_factor, fixed16_t length, bool is_music,
                             bool half_rate, int32_t rate_denom);
-    fixed16_t get_synth_sample_fixed(z8::fixed_synth_param& params);
+    fixed16_t get_synth_sample_fixed(z8::fixed_synth_param& params,
+                                     fixed16_t master_gain);
     void launch_sfx_fixed(int16_t sfx, int16_t chan, fixed16_t offset, fixed16_t length, bool is_music);
 
     public:

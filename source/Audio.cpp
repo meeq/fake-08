@@ -661,6 +661,7 @@ void Audio::launch_sfx_fixed(int16_t sfx, int16_t chan, fixed16_t offset, fixed1
     _audioStateFixed._sfxChannels[chan].main_sfx.sfx = sfx;
     _audioStateFixed._sfxChannels[chan].main_sfx.offset = std::max<fixed16_t>(0, offset);
     _audioStateFixed._sfxChannels[chan].main_sfx.time = 0;
+    _audioStateFixed._sfxChannels[chan].main_sfx.note_cache.valid = false;
     _audioStateFixed._sfxChannels[chan].length = std::max<fixed16_t>(0, length);
     _audioStateFixed._sfxChannels[chan].can_loop = true;
     _audioStateFixed._sfxChannels[chan].is_music = is_music;
@@ -805,6 +806,27 @@ namespace {
             initialized = true;
         }
         return table[raw_volume & 7];
+    }
+
+    // The note memo's identity is wider than its note index because custom
+    // instruments can change their frequency factor every sample and the
+    // hardware half-rate bits can change between fills. Keep that validation
+    // explicit, but let callers place it at the rate those inputs can change:
+    // once per fill for main SFX, once per sample for a custom instrument.
+    inline void validate_note_cache_identity(
+        sfx_state_fixed &sfx, fixed16_t freq_factor, fixed16_t length,
+        bool is_music, bool half_rate, int32_t rate_denom)
+    {
+        sfx_note_cache &memo = sfx.note_cache;
+        if (memo.valid
+            && (memo.sfx != sfx.sfx
+                || memo.freq_factor != freq_factor
+                || memo.length != length
+                || memo.rate_denom != rate_denom
+                || memo.half_rate != half_rate
+                || memo.is_music != is_music)) {
+            memo.valid = false;
+        }
     }
 }
 
@@ -1168,14 +1190,11 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
     bool const note_in_range = offset < fixed16_from_int(32);
 
     sfx_note_cache &memo = cur_sfx.note_cache;
-    // !g_audioMemo forces the rebuild every sample, which is what this
-    // function used to do unconditionally. That is the "off" arm of the A/B in
-    // FillAudioBufferFixed, not a correctness switch -- output is identical
-    // either way, only the work differs.
-    if (!g_audioMemo || !memo.valid || memo.note_id != note_id || memo.sfx != cur_sfx.sfx
-        || memo.freq_factor != freq_factor || memo.length != length
-        || memo.rate_denom != rate_denom || memo.half_rate != half_rate
-        || memo.is_music != is_music)
+    // Callers validate the fill- or sample-rate identity fields before entry.
+    // The note index is the only remaining key that changes in every normal
+    // active stream, so this hot function only checks that one. !g_audioMemo
+    // remains the paired A/B arm that deliberately rebuilds every sample.
+    if (!g_audioMemo || !memo.valid || memo.note_id != note_id)
     {
         rebuild_note_cache(cur_sfx, note_id, note_in_range, freq_factor, length,
                            is_music, half_rate, rate_denom);
@@ -1272,7 +1291,8 @@ float Audio::get_synth_sample(z8::synth_param& params)
     return std::clamp(waveform * volume, -1.0f, 1.0f);
 }
 
-fixed16_t Audio::get_synth_sample_fixed(z8::fixed_synth_param& params)
+fixed16_t Audio::get_synth_sample_fixed(z8::fixed_synth_param& params,
+                                        fixed16_t master_gain)
 {
     // Play note
     fixed16_t waveform = z8::synth::waveform_fixed(params);
@@ -1298,17 +1318,12 @@ fixed16_t Audio::get_synth_sample_fixed(z8::fixed_synth_param& params)
         waveform += fixed16_mul(z8::synth::waveform_fixed(second_wave), fixed16_from_float(0.5f));
     }
 
-    fixed16_t volume = params.volume;
-
-    // Apply master music volume from fade in/out
-    if (params.is_music)
-    {
-        volume = fixed16_mul(volume, fixed16_mul(_audioStateFixed._musicChannel.fade_volume, _audioStateFixed._musicChannel.volume_music));
-    }
-    else
-    {
-        volume = fixed16_mul(volume, _audioStateFixed._musicChannel.volume_sfx);
-    }
+    // The caller shares this gain across every music channel in the sample.
+    // Only channel 0 can advance the music fade, and it does so before any
+    // oscillator runs, so computing it there removes a multiply and several
+    // Audio-object loads from each music-channel sample without changing the
+    // fixed-point operation order.
+    fixed16_t const volume = fixed16_mul(params.volume, master_gain);
 
     return fixed16_clamp(fixed16_mul(waveform, volume), -FIXED16_ONE, FIXED16_ONE);
 }
@@ -1660,6 +1675,15 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         cc.force_reverb2  = (_memory->hwState.reverb    & (1 << chan)) != 0;
         cc.force_damp1    = (_memory->hwState.lowpass   & (1 << (chan + 4))) != 0;
         cc.force_damp2    = (_memory->hwState.lowpass   & (1 << chan)) != 0;
+
+        // Main-SFX identity cannot change during this synchronous fill except
+        // through launch_sfx_fixed, which invalidates explicitly. Pay these
+        // six comparisons four times per fill rather than once per active
+        // channel-sample.
+        sfxChannel_fixed &channel = _audioStateFixed._sfxChannels[chan];
+        validate_note_cache_identity(
+            channel.main_sfx, FIXED16_ONE, channel.length,
+            channel.is_music, cc.half_rate, cc.rate_denom);
     }
 
     // The music clock belongs to channel 0, and neither its sample rate nor
@@ -1675,6 +1699,13 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             : fixed16_div_int(
                 _audioStateFixed._musicChannel.fade_volume_step,
                 chanConst[0].rate_denom);
+    fixed16_t const sfx_master_gain =
+        _audioStateFixed._musicChannel.volume_sfx;
+    fixed16_t const static_music_master_gain = fixed16_mul(
+        _audioStateFixed._musicChannel.fade_volume,
+        _audioStateFixed._musicChannel.volume_music);
+    bool const music_gain_changes =
+        _audioStateFixed._musicChannel.fade_volume_step != 0;
 
     // The four filter enables are a pure function of the playing sfx's
     // `filters` byte, and that byte only changes when the note does -- but they
@@ -1728,6 +1759,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
 #endif
 
         bool is_pause = _memory->drawState.soundPauseState == 1;
+        fixed16_t music_master_gain = static_music_master_gain;
 
         for (int chan = 0; chan < 4; ++chan) {
             AUDIO_STAGE_BEGIN();
@@ -1778,6 +1810,11 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                     music.count = next_count;
                     set_music_pattern_fixed(next_pattern);
                 }
+            }
+            if (chan == 0 && music_gain_changes) {
+                music_master_gain = fixed16_mul(
+                    _audioStateFixed._musicChannel.fade_volume,
+                    _audioStateFixed._musicChannel.volume_music);
             }
 
             // if no sfx is playing and there is a music sfx stored
@@ -1903,6 +1940,9 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                         fixed16_t const freq_base = key_to_freq_fixed(24); // C2
                         fixed16_t freq_factor = fixed16_div(new_synth.freq, freq_base);
                         fixed16_t main_sfx_volume = new_synth.volume;
+                        validate_note_cache_identity(
+                            channel_state.custom_sfx, freq_factor, 0,
+                            false, half_rate, rate_denom);
                         update_sfx_state_fixed(channel_state.custom_sfx, new_synth, freq_factor, 0, false, true, half_rate, rate_denom);
                         new_synth.volume = fixed16_mul(new_synth.volume, main_sfx_volume);
                     }
@@ -1915,7 +1955,10 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                         new_synth.noise_phi_delta = INT32_MIN;
                         new_synth.noise_gain_key = 0xff;
                     }
-                    value = get_synth_sample_fixed(new_synth);
+                    value = get_synth_sample_fixed(
+                        new_synth,
+                        new_synth.is_music
+                            ? music_master_gain : sfx_master_gain);
                     AUDIO_STAGE_MARK(synth);
                 }
             }
@@ -1970,7 +2013,10 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 channel_state.fade_synth.phi = channel_state.fade_synth.phi +
                     fixed16_div_int(channel_state.fade_synth.freq, rate_denom);
                 AUDIO_STAGE_MARK(st_fade);
-                fixed16_t value_fade = get_synth_sample_fixed(channel_state.fade_synth);
+                fixed16_t value_fade = get_synth_sample_fixed(
+                    channel_state.fade_synth,
+                    channel_state.fade_synth.is_music
+                        ? music_master_gain : sfx_master_gain);
                 AUDIO_STAGE_MARK(synth);
 
                 value = fixed16_lerp(value, value_fade, channel_state.fade);
@@ -2559,7 +2605,7 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_pad() {
     __asm__ volatile(
-        ".rept 206\n"
+        ".rept 222\n"
         "nop\n"
         ".endr\n");
 }
