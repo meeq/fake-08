@@ -771,6 +771,12 @@ namespace {
     bool g_audioFastDiv = false;
 #endif
 
+#if defined(FAKE08_AUDIO_STATEFAST_PROBE)
+    bool g_audioStateFast = false;
+#else
+    constexpr bool g_audioStateFast = true;
+#endif
+
     inline fixed16_t audio_div_positive(fixed16_t value, uint32_t denom)
     {
 #if defined(FAKE08_AUDIO_FASTDIV_PROBE)
@@ -1662,6 +1668,11 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // Paired fills share guest state, code placement, and replay material.
     g_audioFastDiv = !g_audioFastDiv;
 #endif
+#if defined(FAKE08_AUDIO_STATEFAST_PROBE)
+    // The fast and fallback arms are sample-identical, so alternate them in
+    // one ROM to hold code placement and replay material constant.
+    g_audioStateFast = !g_audioStateFast;
+#endif
 #if defined(__N64__)
     uint32_t const fillStart = TICKS_READ();
 #if defined(FAKE08_AUDIO_ARESPROF)
@@ -1970,112 +1981,138 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 chan_damp2_value   = cc.force_damp2 ? FIXED16_ONE : 0;
                 AUDIO_STAGE_MARK(st_fx);
             } else {
-            z8::fixed_synth_param new_synth;
-            new_synth.phi = last_synth.phi;
-            new_synth.last_advance = last_synth.last_advance;
-            new_synth.last_sample = last_synth.last_sample;
-            new_synth.noise_phi_delta = last_synth.noise_phi_delta;
-            new_synth.noise_scale = last_synth.noise_scale;
-            new_synth.noise_gain_key = last_synth.noise_gain_key;
-            new_synth.noise_gain_term = last_synth.noise_gain_term;
-
-            bool synth_params_steady = false;
-            if (!is_pause)
+            bool state_fast = false;
+            if (!is_pause && g_audioStateFast)
             {
-                fixed16_t main_sfx_base_offset = channel_state.main_sfx.offset;
-                bool half_rate = cc.half_rate;
                 AUDIO_PROBE_MARK(st_pre);
-                // update main sfx
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
                 bool const mainWasActive = channel_state.main_sfx.sfx >= 0;
 #endif
-                synth_params_steady = update_sfx_state_fixed(
+                state_fast = advance_steady_sfx_fixed(
+                    channel_state.main_sfx, last_synth,
+                    channel_state.can_loop);
+                AUDIO_MAIN_MARK(mainWasActive);
+            }
+
+            if (state_fast)
+            {
+                AUDIO_STAGE_MARK(st_custom);
+                value = get_synth_sample_fixed(
+                    last_synth,
+                    last_synth.is_music
+                        ? music_master_gain : sfx_master_gain);
+                AUDIO_STAGE_MARK(synth);
+                AUDIO_PROBE_MARK(px_harsh);
+            }
+            else
+            {
+                z8::fixed_synth_param new_synth;
+                new_synth.phi = last_synth.phi;
+                new_synth.last_advance = last_synth.last_advance;
+                new_synth.last_sample = last_synth.last_sample;
+                new_synth.noise_phi_delta = last_synth.noise_phi_delta;
+                new_synth.noise_scale = last_synth.noise_scale;
+                new_synth.noise_gain_key = last_synth.noise_gain_key;
+                new_synth.noise_gain_term = last_synth.noise_gain_term;
+
+                bool synth_params_steady = false;
+                if (!is_pause)
+                {
+                    fixed16_t main_sfx_base_offset = channel_state.main_sfx.offset;
+                    bool half_rate = cc.half_rate;
+                    AUDIO_PROBE_MARK(st_pre);
+                    // update main sfx
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+                    bool const mainWasActive = channel_state.main_sfx.sfx >= 0;
+#endif
+                    synth_params_steady = update_sfx_state_fixed(
                     channel_state.main_sfx, new_synth, FIXED16_ONE,
                     channel_state.length, channel_state.is_music,
                     channel_state.can_loop, half_rate, rate_denom);
-                AUDIO_MAIN_MARK(mainWasActive);
+                    AUDIO_MAIN_MARK(mainWasActive);
 
-                bool restart_custom = new_synth.instrument != channel_state.last_main_instrument ||
-                                      new_synth.key != channel_state.last_main_key;
-                channel_state.last_main_instrument = new_synth.instrument;
-                channel_state.last_main_key = new_synth.key;
+                    bool restart_custom = new_synth.instrument != channel_state.last_main_instrument ||
+                                          new_synth.key != channel_state.last_main_key;
+                    channel_state.last_main_instrument = new_synth.instrument;
+                    channel_state.last_main_key = new_synth.key;
 
-                if (new_synth.volume > 0)
-                {
-                    if (new_synth.custom)
+                    if (new_synth.volume > 0)
                     {
-                        // also need to restart if main_sfx loops (new offset is before base offset)
-                        if (channel_state.main_sfx.offset < main_sfx_base_offset) restart_custom = true;
-                        // also need to restart if custom_sfx.sfx == -1 (it has ended) and main_sfx.offset is changing integer
-                        if (channel_state.custom_sfx.sfx == -1 &&
-                            fixed16_to_int(main_sfx_base_offset) != fixed16_to_int(channel_state.main_sfx.offset))
-                            restart_custom = true;
-
-                        if (restart_custom)
+                        if (new_synth.custom)
                         {
-                            channel_state.custom_sfx.sfx = new_synth.instrument;
-                            channel_state.custom_sfx.offset = 0;
-                            channel_state.custom_sfx.time = 0;
-                        }
-                        new_synth.phi = last_synth.phi;
-                        fixed16_t const freq_base = key_to_freq_fixed(24); // C2
-                        fixed16_t freq_factor = fixed16_div(new_synth.freq, freq_base);
-                        fixed16_t main_sfx_volume = new_synth.volume;
-                        validate_note_cache_identity(
-                            channel_state.custom_sfx, freq_factor, 0,
-                            false, half_rate, rate_denom);
-                        update_sfx_state_fixed(channel_state.custom_sfx, new_synth, freq_factor, 0, false, true, half_rate, rate_denom);
-                        new_synth.volume = fixed16_mul(new_synth.volume, main_sfx_volume);
-                    }
-                    AUDIO_STAGE_MARK(st_custom);
-                    if (new_synth.instrument == z8::synth::INST_NOISE
-                        && new_synth.volume != last_synth.volume) {
-                        // PICO-8's noise pole and normalization move with note
-                        // volume. Invalidate the derived terms only at a
-                        // transition; steady notes keep the optimized hot path.
-                        new_synth.noise_phi_delta = INT32_MIN;
-                        new_synth.noise_gain_key = 0xff;
-                    }
-                    value = get_synth_sample_fixed(
-                        new_synth,
-                        new_synth.is_music
-                            ? music_master_gain : sfx_master_gain);
-                    AUDIO_STAGE_MARK(synth);
-                }
-            }
+                            // also need to restart if main_sfx loops (new offset is before base offset)
+                            if (channel_state.main_sfx.offset < main_sfx_base_offset) restart_custom = true;
+                            // also need to restart if custom_sfx.sfx == -1 (it has ended) and main_sfx.offset is changing integer
+                            if (channel_state.custom_sfx.sfx == -1 &&
+                                fixed16_to_int(main_sfx_base_offset) != fixed16_to_int(channel_state.main_sfx.offset))
+                                restart_custom = true;
 
-            // detect harsh changes of states, and do a small fade
-            bool volume_changed = false;
-            bool instrument_changed = false;
-            bool frequency_changed = false;
-            if (!synth_params_steady) {
-                volume_changed =
-                    fixed16_abs(new_synth.volume - last_synth.volume)
-                        > fixed16_from_float(0.1f);
-                instrument_changed =
-                    new_synth.instrument != last_synth.instrument;
-                if (!volume_changed && !instrument_changed
-                    && new_synth.freq != last_synth.freq) {
-                    fixed16_t const freq_threshold = fixed16_mul(
-                        std::min(new_synth.freq, last_synth.freq),
-                        fixed16_from_float(0.01f));
-                    frequency_changed =
-                        fixed16_abs(new_synth.freq - last_synth.freq)
-                            > freq_threshold;
+                            if (restart_custom)
+                            {
+                                channel_state.custom_sfx.sfx = new_synth.instrument;
+                                channel_state.custom_sfx.offset = 0;
+                                channel_state.custom_sfx.time = 0;
+                            }
+                            new_synth.phi = last_synth.phi;
+                            fixed16_t const freq_base = key_to_freq_fixed(24); // C2
+                            fixed16_t freq_factor = fixed16_div(new_synth.freq, freq_base);
+                            fixed16_t main_sfx_volume = new_synth.volume;
+                            validate_note_cache_identity(
+                                channel_state.custom_sfx, freq_factor, 0,
+                                false, half_rate, rate_denom);
+                            update_sfx_state_fixed(channel_state.custom_sfx, new_synth, freq_factor, 0, false, true, half_rate, rate_denom);
+                            new_synth.volume = fixed16_mul(new_synth.volume, main_sfx_volume);
+                        }
+                        AUDIO_STAGE_MARK(st_custom);
+                        if (new_synth.instrument == z8::synth::INST_NOISE
+                            && new_synth.volume != last_synth.volume) {
+                            // PICO-8's noise pole and normalization move with note
+                            // volume. Invalidate the derived terms only at a
+                            // transition; steady notes keep the optimized hot path.
+                            new_synth.noise_phi_delta = INT32_MIN;
+                            new_synth.noise_gain_key = 0xff;
+                        }
+                        value = get_synth_sample_fixed(
+                            new_synth,
+                            new_synth.is_music
+                                ? music_master_gain : sfx_master_gain);
+                        AUDIO_STAGE_MARK(synth);
+                    }
                 }
-            }
-            if (volume_changed || frequency_changed || instrument_changed)
-            {
-                if (channel_state.fade <= 0) // avoid continuous fades, it messes with noise algo
+
+                // detect harsh changes of states, and do a small fade
+                bool volume_changed = false;
+                bool instrument_changed = false;
+                bool frequency_changed = false;
+                if (!synth_params_steady) {
+                    volume_changed =
+                        fixed16_abs(new_synth.volume - last_synth.volume)
+                            > fixed16_from_float(0.1f);
+                    instrument_changed =
+                        new_synth.instrument != last_synth.instrument;
+                    if (!volume_changed && !instrument_changed
+                        && new_synth.freq != last_synth.freq) {
+                        fixed16_t const freq_threshold = fixed16_mul(
+                            std::min(new_synth.freq, last_synth.freq),
+                            fixed16_from_float(0.01f));
+                        frequency_changed =
+                            fixed16_abs(new_synth.freq - last_synth.freq)
+                                > freq_threshold;
+                    }
+                }
+                if (volume_changed || frequency_changed || instrument_changed)
                 {
-                    channel_state.fade_synth = last_synth;
+                    if (channel_state.fade <= 0) // avoid continuous fades, it messes with noise algo
+                    {
+                        channel_state.fade_synth = last_synth;
+                    }
+                    channel_state.fade = FIXED16_ONE;
+                    // reset phi between notes so we don't get very big values that would lose precision
+                    new_synth.phi = fixed16_frac(new_synth.phi);
                 }
-                channel_state.fade = FIXED16_ONE;
-                // reset phi between notes so we don't get very big values that would lose precision
-                new_synth.phi = fixed16_frac(new_synth.phi);
+                last_synth = new_synth;
+                AUDIO_PROBE_MARK(px_harsh);
             }
-            last_synth = new_synth;
-            AUDIO_PROBE_MARK(px_harsh);
 
             FilterDecode &fm = filterMemo[chan];
             if (fm.key != (int)last_synth.filters) {
@@ -2454,6 +2491,20 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     }
 #endif
 
+#if defined(FAKE08_AUDIO_STATEFAST_PROBE)
+    {
+        static uint32_t fastOn = 0, fastOff = 0, pairs = 0;
+        uint32_t const elapsed = TICKS_SINCE(fillStart);
+        if (g_audioStateFast) fastOn += elapsed; else fastOff += elapsed;
+        if (++pairs >= 256) {
+            debugf("audio statefast A/B: on=%dus off=%dus per fill (%lu fills each)\n",
+                TIMER_MICROS(fastOn / (pairs / 2)),
+                TIMER_MICROS(fastOff / (pairs / 2)), pairs / 2);
+            fastOn = fastOff = pairs = 0;
+        }
+    }
+#endif
+
     if (++s_audioStageProfile.calls >= 128) {
         AudioStageProfile const &p = s_audioStageProfile;
         // Per channel-sample, since that is the unit of work an RSP kernel
@@ -2503,6 +2554,57 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         s_audioStageProfile = AudioStageProfile{};
     }
 #endif
+}
+
+// The common active-note case needs only three state writes. The note memo
+// already contains the invariant oscillator parameters, and last_synth still
+// contains those same parameters plus the waveform's evolving history. Keep
+// this deliberately small and out of FillAudioBufferFixed: the VR4300's
+// direct-mapped I$ punishes growing the already-large fill loop, while calling
+// the general updater here repeats a full synth-param construction/copy for
+// hundreds of samples between note boundaries.
+//
+// This is a member rather than a file-local helper because GCC groups local
+// functions ahead of the public Audio methods. That shifted the established
+// updater and synth-helper I$ colors by this 0xe0-byte body. Member ordering
+// leaves both intact; the linker contract locks this helper and the following
+// fill loop at their replay-validated colors.
+//
+// Every condition that can change observable state falls back to the general
+// updater: note/end/loop boundaries, effects, custom instruments, silence,
+// and an invalidated memo. That makes this path bit-identical, not an audio
+// approximation.
+__attribute__((noinline))
+bool Audio::advance_steady_sfx_fixed(sfx_state_fixed& cur_sfx,
+                                     z8::fixed_synth_param& synth,
+                                     bool can_loop)
+{
+    if (cur_sfx.sfx < 0)
+        return false;
+
+    sfx_note_cache const& memo = cur_sfx.note_cache;
+    fixed16_t const offset = cur_sfx.offset;
+    int const note_id = fixed16_to_int(offset);
+    if (!memo.valid || memo.note_id != note_id
+        || memo.fx != FX_NO_EFFECT || memo.custom
+        || memo.base_volume <= 0)
+        return false;
+
+    fixed16_t const next_offset = offset + memo.offset_per_frame;
+    fixed16_t const next_time = cur_sfx.time + memo.offset_per_frame;
+
+    // The general path records prev_key/prev_vol at a note boundary, wraps
+    // loops, and stops the SFX at its end. Let it own each of those rare
+    // samples rather than duplicating their state machine here.
+    if (fixed16_to_int(next_offset) != note_id
+        || (can_loop && memo.loop_range > 0 && next_offset >= memo.loop_end)
+        || (memo.has_end && next_time >= memo.end_time))
+        return false;
+
+    cur_sfx.offset = next_offset;
+    cur_sfx.time = next_time;
+    synth.phi += memo.phi_step;
+    return true;
 }
 
 
@@ -2751,7 +2853,7 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_pad() {
 #ifndef FAKE08_AUDIO_ICACHE_PAD
-#define FAKE08_AUDIO_ICACHE_PAD 10720
+#define FAKE08_AUDIO_ICACHE_PAD 10144
 #endif
 #define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
 #define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)

@@ -10,7 +10,9 @@ ASSERT((n64_audio_fastdiv_layout_pad & 0x3fff) == 0x07e0,
        "audio fast-div spacer moved; re-profile, do not normalize");
 ASSERT((_ZN5Audio22update_sfx_state_fixedER15sfx_state_fixedRN2z817fixed_synth_paramEllbbbl & 0x3fff) == 0x0840,
        "audio state update I-cache color changed; re-profile, do not normalize");
-ASSERT((_ZN5Audio20FillAudioBufferFixedEPvjj & 0x3fff) == 0x0e20,
+ASSERT((_ZN5Audio24advance_steady_sfx_fixedER15sfx_state_fixedRN2z817fixed_synth_paramEb & 0x3fff) == 0x0e20,
+       "audio steady-state helper I-cache color changed; re-profile, do not normalize");
+ASSERT((_ZN5Audio20FillAudioBufferFixedEPvjj & 0x3fff) == 0x0f00,
        "audio fill I-cache color changed; re-profile, do not normalize");
 ASSERT((_ZN5Audio22get_synth_sample_fixedERN2z817fixed_synth_paramEl & 0x3fff) == 0x0b00,
        "audio synth helper I-cache color changed; re-profile, do not normalize");

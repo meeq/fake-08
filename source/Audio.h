@@ -242,6 +242,9 @@ class Audio {
     bool update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
                                 fixed16_t freq_factor, fixed16_t length, bool is_music,
                                 bool can_loop, bool half_rate, int32_t rate_denom);
+    bool advance_steady_sfx_fixed(sfx_state_fixed& cur_sfx,
+                                  z8::fixed_synth_param& synth,
+                                  bool can_loop);
     void rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_in_range,
                             fixed16_t freq_factor, fixed16_t length, bool is_music,
                             bool half_rate, int32_t rate_denom);

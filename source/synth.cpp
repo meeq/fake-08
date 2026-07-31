@@ -451,12 +451,13 @@ fixed16_t synth::waveform_fixed(fixed_synth_param &params)
 // have a constant combined size, so changing the front pad moves synth.o in
 // the I$ without also moving later text/data through the D$. 17204 is
 // deliberate: together with the steady-note section growth, the fast-div
-// spacer, and Fill's smaller fade path, the complete window is still exactly
-// one 16 KiB cache period larger than the historical 888-byte-only layout.
+// spacer, Fill's smaller fade path, and the compact state helper, the complete
+// window is still exactly one 16 KiB cache period larger than the historical
+// 888-byte-only layout.
 // Thus the swept waveform and every downstream text/data section retain their
 // measured cache colors.
 #ifndef FAKE08_AUDIO_ICACHE_PAD
-#define FAKE08_AUDIO_ICACHE_PAD 10720
+#define FAKE08_AUDIO_ICACHE_PAD 10144
 #endif
 #define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
 #define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)

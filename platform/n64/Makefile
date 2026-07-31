@@ -154,9 +154,9 @@ endif
 # A complementary reservation at the end of synth.o keeps all later text and
 # data at a fixed cache phase, making this an I$ experiment rather than an
 # accidental I$ + D$ recoloring. The shipping default is the replay-swept
-# 10720-byte front reservation, adjusted to retain that swept waveform phase
-# after the fast-div layout spacer; pass another multiple of 32 to re-sweep
-# the VR4300's 16 KiB direct-mapped I$.
+# 10144-byte front reservation, adjusted to retain that swept waveform phase
+# after the fast-div spacer and compact state helper; pass another multiple of
+# 32 to re-sweep the VR4300's 16 KiB direct-mapped I$.
 # Every sweep arm must use a distinct BUILD_DIR because n64.mk does not track
 # command-line flag changes as object prerequisites.
 ifdef AUDIO_ICACHE_PAD
@@ -174,7 +174,7 @@ endif
 # Lock the measured shipping phase. Observer builds change Audio.o, explicit
 # AUDIO_ICACHE_PAD builds are sweep arms, and AUDIO_PROBE removes the window;
 # all three must remain free to link at deliberately different addresses.
-ifeq ($(strip $(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)),)
+ifeq ($(strip $(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)),)
 LDFLAGS += -T$(CURDIR)/audio_icache_layout.ld
 endif
 
@@ -206,6 +206,14 @@ else
 # Keep the non-executed spacer that compensates the shipping fast-div code
 # shrink. `used` reaches the assembler, while -u makes it a GC root at link.
 LDFLAGS += -u n64_audio_fastdiv_layout_pad
+endif
+
+# Paired timing for the compact ordinary-note state advance. Both arms are
+# sample-identical; alternating fills isolates the instruction reduction from
+# the VR4300's unusually layout-sensitive direct-mapped I-cache.
+ifdef AUDIO_STATEFAST_PROBE
+N64_CFLAGS += -DFAKE08_AUDIO_STATEFAST_PROBE
+N64_CXXFLAGS += -DFAKE08_AUDIO_STATEFAST_PROBE
 endif
 
 # `make HEAPLOG=1` reports where the C heap stands every 128 frames. The
