@@ -154,8 +154,9 @@ endif
 # A complementary reservation at the end of synth.o keeps all later text and
 # data at a fixed cache phase, making this an I$ experiment rather than an
 # accidental I$ + D$ recoloring. The shipping default is the replay-swept
-# 10752-byte front reservation; pass another multiple of 32 to re-sweep the
-# VR4300's 16 KiB direct-mapped I$.
+# 10720-byte front reservation, adjusted to retain that swept waveform phase
+# after the fast-div layout spacer; pass another multiple of 32 to re-sweep
+# the VR4300's 16 KiB direct-mapped I$.
 # Every sweep arm must use a distinct BUILD_DIR because n64.mk does not track
 # command-line flag changes as object prerequisites.
 ifdef AUDIO_ICACHE_PAD
@@ -173,7 +174,7 @@ endif
 # Lock the measured shipping phase. Observer builds change Audio.o, explicit
 # AUDIO_ICACHE_PAD builds are sweep arms, and AUDIO_PROBE removes the window;
 # all three must remain free to link at deliberately different addresses.
-ifeq ($(strip $(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)),)
+ifeq ($(strip $(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)),)
 LDFLAGS += -T$(CURDIR)/audio_icache_layout.ld
 endif
 
@@ -185,6 +186,26 @@ endif
 ifdef AUDIO_MEMO_PROBE
 N64_CFLAGS += -DFAKE08_AUDIO_MEMOPROBE
 N64_CXXFLAGS += -DFAKE08_AUDIO_MEMOPROBE
+endif
+
+# Paired, layout-identical timing of the steady-note harsh-change proof. The
+# two arms alternate inside one ROM so the VR4300 cache phase and replayed
+# material are shared; only the redundant comparisons differ.
+ifdef AUDIO_STEADY_PROBE
+N64_CFLAGS += -DFAKE08_AUDIO_STEADY_PROBE
+N64_CXXFLAGS += -DFAKE08_AUDIO_STEADY_PROBE
+endif
+
+# Paired timing of the VR4300 32-bit positive divide and fade-decay hoist.
+# Both arms produce identical samples; the slow arm retains the old signed
+# 64-bit divide and per-sample fade decrement for an in-ROM cost comparison.
+ifdef AUDIO_FASTDIV_PROBE
+N64_CFLAGS += -DFAKE08_AUDIO_FASTDIV_PROBE
+N64_CXXFLAGS += -DFAKE08_AUDIO_FASTDIV_PROBE
+else
+# Keep the non-executed spacer that compensates the shipping fast-div code
+# shrink. `used` reaches the assembler, while -u makes it a GC root at link.
+LDFLAGS += -u n64_audio_fastdiv_layout_pad
 endif
 
 # `make HEAPLOG=1` reports where the C heap stands every 128 frames. The

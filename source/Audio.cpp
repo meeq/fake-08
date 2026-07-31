@@ -761,6 +761,25 @@ namespace {
     constexpr bool g_audioMemo = true;
 #endif
 
+#if defined(FAKE08_AUDIO_STEADY_PROBE)
+    bool g_audioSteady = false;
+#else
+    constexpr bool g_audioSteady = true;
+#endif
+
+#if defined(FAKE08_AUDIO_FASTDIV_PROBE)
+    bool g_audioFastDiv = false;
+#endif
+
+    inline fixed16_t audio_div_positive(fixed16_t value, uint32_t denom)
+    {
+#if defined(FAKE08_AUDIO_FASTDIV_PROBE)
+        if (!g_audioFastDiv)
+            return fixed16_div_int(value, (int32_t)denom);
+#endif
+        return fixed16_div_int_positive(value, denom);
+    }
+
     sfx_rate sfx_rate_for(int speed, int32_t rate_denom)
     {
         if (!g_audioMemo)
@@ -1175,14 +1194,29 @@ void apply_sfx_effect_fixed(const struct sfx& sfx_data,
     new_synth.filters = memo.filters;
     new_synth.volume = volume;
     new_synth.is_music = memo.is_music;
-    new_synth.phi += fixed16_div_int(freq, rate_denom);
+    // Frequencies are strictly non-negative and fit in int32 throughout the
+    // PICO-8 note/detune domain, so avoid a 64-bit VR4300 ddiv here. Effect
+    // notes take this path every sample; normal notes use memo.phi_step.
+    new_synth.phi += audio_div_positive(freq, (uint32_t)rate_denom);
 }
 
-void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
+#if defined(__N64__) && !defined(FAKE08_AUDIO_FASTDIV_PROBE)
+// The positive divide shrinks apply_sfx_effect_fixed by exactly 0x60 bytes.
+// Restore that space outside every execution path so the established relative
+// I-cache placement of the following audio state/update code does not become a
+// compiler-layout lottery. The linker contract below catches toolchain drift.
+extern "C" __attribute__((used, noinline, aligned(1)))
+void n64_audio_fastdiv_layout_pad()
+{
+    __asm__ volatile(".space 0x58\n");
+}
+#endif
+
+bool Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
                                     fixed16_t freq_factor, fixed16_t length, bool is_music,
                                     bool can_loop, bool half_rate, int32_t rate_denom)
 {
-    if (cur_sfx.sfx == -1) return;
+    if (cur_sfx.sfx == -1) return false;
 
     assert(cur_sfx.sfx >= 0 && cur_sfx.sfx < 64);
     struct sfx const& sfx_data = _memory->sfx[cur_sfx.sfx];
@@ -1197,7 +1231,9 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
     // The note index is the only remaining key that changes in every normal
     // active stream, so this hot function only checks that one. !g_audioMemo
     // remains the paired A/B arm that deliberately rebuilds every sample.
-    if (!g_audioMemo || !memo.valid || memo.note_id != note_id)
+    bool const memo_hit =
+        g_audioMemo && memo.valid && memo.note_id == note_id;
+    if (!memo_hit)
     {
         rebuild_note_cache(cur_sfx, note_id, note_in_range, freq_factor, length,
                            is_music, half_rate, rate_denom);
@@ -1251,6 +1287,16 @@ void Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
     {
         cur_sfx.sfx = -1;
     }
+
+    // A cache hit on a normal, audible note proves that the parameters used
+    // by harsh-change detection are identical to the previous sample. The
+    // note-transition sample misses the memo (the cached note_id is still the
+    // old one), as do poked SFX data and fill-identity changes. Effects and
+    // custom instruments deliberately stay on the conservative path because
+    // their frequency/volume can evolve within a note.
+    return g_audioSteady && memo_hit
+        && memo.fx == FX_NO_EFFECT && !memo.custom
+        && memo.base_volume > 0;
 }
 
 float Audio::get_synth_sample(z8::synth_param& params)
@@ -1607,6 +1653,15 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // never output.
     g_audioMemo = (s_audioStageProfile.calls & 1) == 0;
 #endif
+#if defined(FAKE08_AUDIO_STEADY_PROBE)
+    // Alternate fills in one binary. The audio result is identical, so each
+    // arm sees the same deterministic replay without perturbing guest state.
+    g_audioSteady = !g_audioSteady;
+#endif
+#if defined(FAKE08_AUDIO_FASTDIV_PROBE)
+    // Paired fills share guest state, code placement, and replay material.
+    g_audioFastDiv = !g_audioFastDiv;
+#endif
 #if defined(__N64__)
     uint32_t const fillStart = TICKS_READ();
 #if defined(FAKE08_AUDIO_ARESPROF)
@@ -1683,6 +1738,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // a callback host would invalidate every hoist below.
     struct ChannelFillConst {
         int32_t rate_denom;
+        fixed16_t fade_decay;
         bool half_rate;
         bool force_reverb1, force_reverb2, force_damp1, force_damp2;
     };
@@ -1690,6 +1746,8 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     for (int chan = 0; chan < 4; ++chan) {
         ChannelFillConst &cc = chanConst[chan];
         cc.rate_denom     = (_memory->hwState.half_rate & (1 << chan)) ? 44100 : 22050;
+        cc.fade_decay     = fixed16_div_int_positive(
+            fixed16_from_int(130), (uint32_t)cc.rate_denom);
         cc.half_rate      = (_memory->hwState.half_rate & (1 << (chan + 4))) != 0;
         cc.force_reverb1  = (_memory->hwState.reverb    & (1 << (chan + 4))) != 0;
         cc.force_reverb2  = (_memory->hwState.reverb    & (1 << chan)) != 0;
@@ -1921,6 +1979,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             new_synth.noise_gain_key = last_synth.noise_gain_key;
             new_synth.noise_gain_term = last_synth.noise_gain_term;
 
+            bool synth_params_steady = false;
             if (!is_pause)
             {
                 fixed16_t main_sfx_base_offset = channel_state.main_sfx.offset;
@@ -1930,8 +1989,10 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
                 bool const mainWasActive = channel_state.main_sfx.sfx >= 0;
 #endif
-                update_sfx_state_fixed(channel_state.main_sfx, new_synth, FIXED16_ONE, channel_state.length,
-                                channel_state.is_music, channel_state.can_loop, half_rate, rate_denom);
+                synth_params_steady = update_sfx_state_fixed(
+                    channel_state.main_sfx, new_synth, FIXED16_ONE,
+                    channel_state.length, channel_state.is_music,
+                    channel_state.can_loop, half_rate, rate_denom);
                 AUDIO_MAIN_MARK(mainWasActive);
 
                 bool restart_custom = new_synth.instrument != channel_state.last_main_instrument ||
@@ -1984,20 +2045,24 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             }
 
             // detect harsh changes of states, and do a small fade
-            bool const volume_changed =
-                fixed16_abs(new_synth.volume - last_synth.volume)
-                    > fixed16_from_float(0.1f);
-            bool const instrument_changed =
-                new_synth.instrument != last_synth.instrument;
+            bool volume_changed = false;
+            bool instrument_changed = false;
             bool frequency_changed = false;
-            if (!volume_changed && !instrument_changed
-                && new_synth.freq != last_synth.freq) {
-                fixed16_t const freq_threshold = fixed16_mul(
-                    std::min(new_synth.freq, last_synth.freq),
-                    fixed16_from_float(0.01f));
-                frequency_changed =
-                    fixed16_abs(new_synth.freq - last_synth.freq)
-                        > freq_threshold;
+            if (!synth_params_steady) {
+                volume_changed =
+                    fixed16_abs(new_synth.volume - last_synth.volume)
+                        > fixed16_from_float(0.1f);
+                instrument_changed =
+                    new_synth.instrument != last_synth.instrument;
+                if (!volume_changed && !instrument_changed
+                    && new_synth.freq != last_synth.freq) {
+                    fixed16_t const freq_threshold = fixed16_mul(
+                        std::min(new_synth.freq, last_synth.freq),
+                        fixed16_from_float(0.01f));
+                    frequency_changed =
+                        fixed16_abs(new_synth.freq - last_synth.freq)
+                            > freq_threshold;
+                }
             }
             if (volume_changed || frequency_changed || instrument_changed)
             {
@@ -2031,7 +2096,8 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             if (channel_state.fade > 0)
             {
                 channel_state.fade_synth.phi = channel_state.fade_synth.phi +
-                    fixed16_div_int(channel_state.fade_synth.freq, rate_denom);
+                    audio_div_positive(
+                        channel_state.fade_synth.freq, (uint32_t)rate_denom);
                 AUDIO_STAGE_MARK(st_fade);
                 fixed16_t value_fade = get_synth_sample_fixed(
                     channel_state.fade_synth,
@@ -2049,7 +2115,13 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 chan_damp1_value = fixed16_lerp(chan_damp1_value, fade_dampen == 1 ? FIXED16_ONE : 0, channel_state.fade);
                 chan_damp2_value = fixed16_lerp(chan_damp2_value, fade_dampen == 2 ? FIXED16_ONE : 0, channel_state.fade);
 
-                channel_state.fade -= fixed16_div_int(fixed16_from_int(130), rate_denom);
+#if defined(FAKE08_AUDIO_FASTDIV_PROBE)
+                channel_state.fade -= g_audioFastDiv
+                    ? cc.fade_decay
+                    : fixed16_div_int(fixed16_from_int(130), rate_denom);
+#else
+                channel_state.fade -= cc.fade_decay;
+#endif
             }
 
 #if defined(FAKE08_AUDIO_STRESS)
@@ -2354,6 +2426,34 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     }
 #endif
 
+#if defined(FAKE08_AUDIO_STEADY_PROBE)
+    {
+        static uint32_t steadyOn = 0, steadyOff = 0, pairs = 0;
+        uint32_t const elapsed = TICKS_SINCE(fillStart);
+        if (g_audioSteady) steadyOn += elapsed; else steadyOff += elapsed;
+        if (++pairs >= 256) {
+            debugf("audio steady A/B: on=%dus off=%dus per fill (%lu fills each)\n",
+                TIMER_MICROS(steadyOn / (pairs / 2)),
+                TIMER_MICROS(steadyOff / (pairs / 2)), pairs / 2);
+            steadyOn = steadyOff = pairs = 0;
+        }
+    }
+#endif
+
+#if defined(FAKE08_AUDIO_FASTDIV_PROBE)
+    {
+        static uint32_t fastOn = 0, fastOff = 0, pairs = 0;
+        uint32_t const elapsed = TICKS_SINCE(fillStart);
+        if (g_audioFastDiv) fastOn += elapsed; else fastOff += elapsed;
+        if (++pairs >= 256) {
+            debugf("audio fastdiv A/B: on=%dus off=%dus per fill (%lu fills each)\n",
+                TIMER_MICROS(fastOn / (pairs / 2)),
+                TIMER_MICROS(fastOff / (pairs / 2)), pairs / 2);
+            fastOn = fastOff = pairs = 0;
+        }
+    }
+#endif
+
     if (++s_audioStageProfile.calls >= 128) {
         AudioStageProfile const &p = s_audioStageProfile;
         // Per channel-sample, since that is the unit of work an RSP kernel
@@ -2640,16 +2740,18 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 // Cache-color the code linked after Audio.o. The VR4300 has a 16KB
 // direct-mapped I-cache, and this fill calls synth::waveform_fixed from a loop
 // whose own body is several kilobytes. A fixed-window ares sweep of the saved
-// ld45 replay selected 10752 bytes: versus the old 888-byte phase it reduced
-// modeled fill cycles by 18.7% and I$ misses by 85.3%. The complementary tail
-// in synth.cpp keeps later text and data at a constant cache phase while this
+// ld45 replay selected the waveform phase originally reached with 10752 bytes:
+// versus the old 888-byte phase it reduced modeled fill cycles by 18.7% and I$
+// misses by 85.3%. The shipping reservation is now 10720 bytes to retain that
+// same phase after the fast-div layout spacer. The complementary tail in
+// synth.cpp keeps later text and data at a constant cache phase while this
 // front reservation moves the oscillator. It runs only once during RSP
 // initialization; its purpose is the link placement of the hot function that
 // follows it.
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_pad() {
 #ifndef FAKE08_AUDIO_ICACHE_PAD
-#define FAKE08_AUDIO_ICACHE_PAD 10752
+#define FAKE08_AUDIO_ICACHE_PAD 10720
 #endif
 #define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
 #define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)

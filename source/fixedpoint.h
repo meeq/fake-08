@@ -95,6 +95,16 @@ inline fixed16_t fixed16_div_int(fixed16_t a, int32_t n) {
     return (fixed16_t)(num >= 0 ? (num + half_n) / n : -((-num + half_n) / n));
 }
 
+// Same rounded result for a known non-negative numerator, without promoting
+// it to int64_t. This matters on the VR4300: the generic helper emits `ddiv`,
+// while the oscillator-frequency domain fits comfortably in signed 32 bits
+// and can use the substantially cheaper 32-bit `divu`. Callers must also know
+// that a + n/2 fits in uint32_t; the audio frequency/fade domains leave ample
+// headroom.
+inline fixed16_t fixed16_div_int_positive(fixed16_t a, uint32_t n) {
+    return (fixed16_t)(((uint32_t)a + n / 2u) / n);
+}
+
 // Fractional part of a non-negative Q16.16 value -- the fixed-point
 // equivalent of fmod(v, 1.0) for v >= 0, which is the only case this
 // codebase's synth math ever needs (phase/offset accumulators only ever

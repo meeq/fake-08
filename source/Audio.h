@@ -239,7 +239,7 @@ class Audio {
     // than a pre-computed Q16.16 reciprocal, which can't represent 1/22050
     // with enough precision (see fixed16_div_int in fixedpoint.h).
     void set_music_pattern_fixed(int pattern);
-    void update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
+    bool update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_param& new_synth,
                                 fixed16_t freq_factor, fixed16_t length, bool is_music,
                                 bool can_loop, bool half_rate, int32_t rate_denom);
     void rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_in_range,
