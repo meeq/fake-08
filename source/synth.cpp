@@ -465,7 +465,9 @@ extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_tail() {
     __asm__ volatile(
         ".space (17204 - "
-        FAKE08_AUDIO_PAD_STRING(FAKE08_AUDIO_ICACHE_PAD) ")\n");
+        FAKE08_AUDIO_PAD_STRING(FAKE08_AUDIO_ICACHE_PAD) ")\n"
+        ".global n64_audio_icache_color_tail_end\n"
+        "n64_audio_icache_color_tail_end:\n");
 }
 #undef FAKE08_AUDIO_PAD_STRING
 #undef FAKE08_AUDIO_PAD_STRING_INNER

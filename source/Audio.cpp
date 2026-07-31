@@ -2844,7 +2844,7 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 // whose own body is several kilobytes. A fixed-window ares sweep of the saved
 // ld45 replay selected the waveform phase originally reached with 10752 bytes:
 // versus the old 888-byte phase it reduced modeled fill cycles by 18.7% and I$
-// misses by 85.3%. The shipping reservation is now 10720 bytes to retain that
+// misses by 85.3%. The shipping reservation is now 10144 bytes to retain that
 // same phase after the fast-div layout spacer. The complementary tail in
 // synth.cpp keeps later text and data at a constant cache phase while this
 // front reservation moves the oscillator. It runs only once during RSP
