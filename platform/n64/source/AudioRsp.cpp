@@ -867,19 +867,28 @@ namespace {
     // slots: bundled cart 26.96ms -> 22.73ms and 33.7 -> 42.9 fps; lootslime
     // 192.1ms -> 183.2ms and 5.1 -> 5.5 fps.
     //
+    // The value plane now carries only the four live lanes too. One slot is
+    // 5 * 512 = 2560 bytes, so three slots occupy 7680 bytes rather than the
+    // old 3 * 3072 = 9216 that overflowed the 8KB D-cache. This recovers the
+    // third in-flight chunk without restoring the cache thrash that made the
+    // old three-slot result lose whole-frame time.
+    //
     // If this buffer ever grows, re-measure -- the right size is whatever keeps
     // the working set under the D-cache, not whatever avoids a wrap. And
     // measure it on the frame, not on the fill: this constant trades against
     // every other cache user in the program, not just against itself.
-    constexpr size_t kLiveStageChunks = 2;
-    alignas(16) LanePair s_liveStage[kLiveStageChunks][kMixSamples];
+    constexpr size_t kLiveStageChunks = 3;
+    alignas(16) EffectPair s_liveStage[kLiveStageChunks][kMixSamples];
     // Four compact effect planes ride the same ring. Each has only the four
-    // live channel lanes, so value + rev1 + rev2 + damp1 + damp2 is still
-    // exactly 3KB per slot -- the old three full-width planes' footprint.
+    // live channel lanes; together with the value plane they consume 2.5KB
+    // per slot.
     alignas(16) EffectPair s_liveReverbAmt1[kLiveStageChunks][kMixSamples];
     alignas(16) EffectPair s_liveReverbAmt2[kLiveStageChunks][kMixSamples];
     alignas(16) EffectPair s_liveDampAmt1[kLiveStageChunks][kMixSamples];
     alignas(16) EffectPair s_liveDampAmt2[kLiveStageChunks][kMixSamples];
+    static_assert(kLiveStageChunks * kMixSamples * sizeof(EffectPair) * 5
+                      <= 8 * 1024,
+                  "live audio staging ring must fit the VR4300 D-cache");
 
     // One RDRAM descriptor is the fused command's entire queue payload. RSPQ
     // only presents four scalar arguments directly; keeping the remaining
@@ -1181,7 +1190,7 @@ namespace {
             N64AudioRspChunk chunk = n64_audio_rsp_begin_chunk(f1, f2);
             for (size_t i = 0; i < kMixSamples; i++) {
                 for (int chan = 0; chan < 4; chan++) {
-                    lane_set(chunk.value[i], chan, values[c][i][chan]);
+                    effect_set(chunk.value[i], chan, values[c][i][chan]);
                     n64_audio_rsp_stage_reverb(
                         chunk, i, chan,
                         reverbs[c][i][chan][0], reverbs[c][i][chan][1]);
@@ -1324,7 +1333,7 @@ N64AudioRspChunk n64_audio_rsp_begin_chunk(z8::filter *const *f1,
         s_liveStageNext = 0;
     }
     size_t const slot = s_liveStageNext++;
-    LanePair *stage = s_liveStage[slot];
+    EffectPair *stage = s_liveStage[slot];
     EffectPair *reverbA = s_liveReverbAmt1[slot];
     EffectPair *reverbB = s_liveReverbAmt2[slot];
     EffectPair *dampA = s_liveDampAmt1[slot];
@@ -1344,7 +1353,7 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
     assertf(len <= n64_audio_rsp_chunk_limit(),
             "n64_audio_rsp_submit_chunk: %zu crosses reverb ring boundary", len);
 
-    LanePair *stage = chunk.value;
+    EffectPair *stage = chunk.value;
     EffectPair *reverbA = chunk.reverb1;
     EffectPair *reverbB = chunk.reverb2;
     EffectPair *dampA = chunk.damp1;
@@ -1358,7 +1367,7 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
         fixed16_t damp2[kMixSamples][4];
         for (size_t k = 0; k < len; ++k) {
             for (int chan = 0; chan < 4; ++chan) {
-                value[k][chan] = lane_get(stage[k], chan);
+                value[k][chan] = effect_get(stage[k], chan);
                 reverb1[k][chan] =
                     chunk.reverbStaged ? effect_get(reverbA[k], chan) : 0;
                 reverb2[k][chan] =
@@ -1386,17 +1395,23 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
     uint32_t const writebackStart = TICKS_READ();
 #endif
-    data_cache_hit_writeback(stage, len * sizeof(LanePair));
+    data_cache_hit_writeback(stage, len * sizeof(EffectPair));
+    // The compact value planes are the always-hot 1.5KB ring and stay cached.
+    // Effect planes are rare, but retaining all four across three slots would
+    // consume another 6KB and leave essentially none of the 8KB D-cache for
+    // the state machine. Write them back and evict them after a wet chunk;
+    // refilling on the next effect is cheaper than poisoning every later dry
+    // sample and the Lua step.
     if (chunk.reverbMask & 1)
-        data_cache_hit_writeback(
+        data_cache_hit_writeback_invalidate(
             reverbA, len * sizeof(EffectPair));
     if (chunk.reverbMask & 2)
-        data_cache_hit_writeback(
+        data_cache_hit_writeback_invalidate(
             reverbB, len * sizeof(EffectPair));
     if (chunk.dampMask & 1)
-        data_cache_hit_writeback(dampA, len * sizeof(EffectPair));
+        data_cache_hit_writeback_invalidate(dampA, len * sizeof(EffectPair));
     if (chunk.dampMask & 2)
-        data_cache_hit_writeback(dampB, len * sizeof(EffectPair));
+        data_cache_hit_writeback_invalidate(dampB, len * sizeof(EffectPair));
 
     size_t const shortIndex =
         (s_liveReverbIndex + kReverbShortTap) % kReverbRingSize;
@@ -1459,7 +1474,7 @@ void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
     N64AudioRspChunk chunk = n64_audio_rsp_begin_chunk(f1, f2);
     for (size_t k = 0; k < len; k++) {
         for (int chan = 0; chan < 4; chan++) {
-            lane_set(chunk.value[k], chan, value[k][chan]);
+            effect_set(chunk.value[k], chan, value[k][chan]);
             effect_set(chunk.reverb1[k], chan, 0);
             effect_set(chunk.reverb2[k], chan, 0);
             n64_audio_rsp_stage_damp(

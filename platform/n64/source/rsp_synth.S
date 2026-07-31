@@ -1091,10 +1091,32 @@ SynthCmd_FusedChain:
     andi s6, s7, 0xFF                   # sample count
     srl fp, s7, 16                      # reverb-pass mask
 
-    sll t1, s6, 5
-    li s4, %lo(SYNTH_MIX_BUFFER)
+    # The CPU stages only the four live channel lanes: 16 bytes/sample rather
+    # than the vector unit's 32-byte eight-lane shape. DMA that compact plane
+    # into the lower half of BIQUAD_DAMP_BUFFER (the descriptor begins exactly
+    # at +512), then expand in DMEM. This halves the VR4300's stores, writeback,
+    # and staging-ring footprint while leaving the serial filter/mix kernels in
+    # their native lane-per-channel shape.
+    sll t1, s6, 4
+    li s4, %lo(BIQUAD_DAMP_BUFFER)
     jal DMAIn
     addi t0, t1, -1
+
+    li t5, %lo(BIQUAD_DAMP_BUFFER)
+    li t6, %lo(SYNTH_MIX_BUFFER)
+    move t8, s6
+    vxor vinh, vinh, vinh
+    vxor vinl, vinl, vinl
+SynthChainExpandValues:
+    ldv vinh.e0, 0x00,t5
+    ldv vinl.e0, 0x08,t5
+    sqv vinh, 0x00,t6
+    sqv vinl, 0x10,t6
+    addi t5, t5, 16
+    addi t6, t6, 32
+    addi t8, t8, -1
+    bgtz t8, SynthChainExpandValues
+    nop
 
     # Short reverb tap.
     andi t3, fp, 1

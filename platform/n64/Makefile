@@ -174,7 +174,7 @@ endif
 # Lock the measured shipping phase. Observer builds change Audio.o, explicit
 # AUDIO_ICACHE_PAD builds are sweep arms, and AUDIO_PROBE removes the window;
 # all three must remain free to link at deliberately different addresses.
-ifeq ($(strip $(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)),)
+ifeq ($(strip $(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
 LDFLAGS += -T$(CURDIR)/audio_icache_layout.ld
 endif
 
