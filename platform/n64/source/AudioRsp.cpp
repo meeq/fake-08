@@ -1,6 +1,8 @@
 #include "AudioRsp.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 
 #include <libdragon.h>
 
@@ -10,6 +12,10 @@
 #include "../../../source/synth.h"
 
 DEFINE_RSP_UCODE(rsp_synth);
+
+#if !defined(FAKE08_AUDIO_DETAIL_PROBE)
+extern "C" void n64_audio_icache_color_pad();
+#endif
 
 namespace {
     uint32_t s_synthOverlayId = 0;
@@ -202,6 +208,7 @@ namespace {
     // that carries Q16.16 uses this shape, because it is what the vector unit
     // consumes without a transpose.
     using LanePair = N64AudioRspLanePair;
+    using EffectPair = N64AudioRspEffectPair;
     static_assert(sizeof(LanePair) == 32, "must match the RSP's 8-lane hi/lo pair");
 
     inline void lane_set(LanePair &p, int lane, fixed16_t v) {
@@ -209,6 +216,13 @@ namespace {
         p.lo[lane] = (uint16_t)(v & 0xFFFF);
     }
     inline fixed16_t lane_get(LanePair const &p, int lane) {
+        return ((int32_t)p.hi[lane] << 16) | (uint32_t)p.lo[lane];
+    }
+    inline void effect_set(EffectPair &p, int lane, fixed16_t v) {
+        p.hi[lane] = (int16_t)(v >> 16);
+        p.lo[lane] = (uint16_t)(v & 0xFFFF);
+    }
+    inline fixed16_t effect_get(EffectPair const &p, int lane) {
         return ((int32_t)p.hi[lane] << 16) | (uint32_t)p.lo[lane];
     }
 
@@ -859,10 +873,46 @@ namespace {
     // every other cache user in the program, not just against itself.
     constexpr size_t kLiveStageChunks = 2;
     alignas(16) LanePair s_liveStage[kLiveStageChunks][kMixSamples];
-    // The per-sample dampen amounts ride the same ring, and for the same
-    // reason: the RSP is still reading chunk N's while the CPU writes N+1's.
-    alignas(16) LanePair s_liveDampAmt1[kLiveStageChunks][kMixSamples];
-    alignas(16) LanePair s_liveDampAmt2[kLiveStageChunks][kMixSamples];
+    // Four compact effect planes ride the same ring. Each has only the four
+    // live channel lanes, so value + rev1 + rev2 + damp1 + damp2 is still
+    // exactly 3KB per slot -- the old three full-width planes' footprint.
+    alignas(16) EffectPair s_liveReverbAmt1[kLiveStageChunks][kMixSamples];
+    alignas(16) EffectPair s_liveReverbAmt2[kLiveStageChunks][kMixSamples];
+    alignas(16) EffectPair s_liveDampAmt1[kLiveStageChunks][kMixSamples];
+    alignas(16) EffectPair s_liveDampAmt2[kLiveStageChunks][kMixSamples];
+
+    // One RDRAM descriptor is the fused command's entire queue payload. RSPQ
+    // only presents four scalar arguments directly; keeping the remaining
+    // pointers here turns three commands into one without copying any sample
+    // data. Keep this layout in lockstep with CHAIN_DESC_* in rsp_synth.S.
+    struct ChainDescriptor {
+        uint32_t out;
+        uint32_t stage;
+        uint32_t reverb1;
+        uint32_t reverb2;
+        uint32_t damp1;
+        uint32_t damp2;
+        uint32_t filter1;
+        uint32_t filter2;
+        uint32_t ringLong;
+        uint32_t ringShort;
+        uint32_t packed;
+        uint32_t reserved;
+    };
+    static_assert(sizeof(ChainDescriptor) == 48,
+                  "must match the RSP fused-chain descriptor");
+    alignas(16) ChainDescriptor s_liveDescriptor[kLiveStageChunks];
+
+    // Reverb is serial across samples but parallel across channels, exactly
+    // the RSP's preferred shape. One interleaved LanePair per ring position
+    // lets each tap arrive as a contiguous DMA. The RSP is the sole live
+    // reader/writer; the CPU touches this uncached view only when resetting.
+    constexpr size_t kReverbRingSize = sfxChannel_fixed::kReverbRingSize;
+    constexpr size_t kReverbShortTap = sfxChannel_fixed::kReverbShortTap;
+    alignas(16) LanePair s_liveReverbRingStorage[kReverbRingSize];
+    LanePair *s_liveReverbRing = nullptr;
+    size_t s_liveReverbIndex = 0;
+    bool s_rspInitialized = false;
     size_t s_liveStageNext = 0;
 
     // Where the authoritative dampen filter state currently is: in the RSP
@@ -870,6 +920,17 @@ namespace {
     bool s_liveStateInBlocks = false;
 
     uint32_t s_liveChunksRsp = 0, s_liveSyncTicks = 0, s_liveFills = 0;
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+    // CPU-side handoff costs. These are deliberately absent from shipping
+    // builds: the extra COP0 reads would perturb the small regions they are
+    // trying to measure. AUDIO_PROBE prints each bucket per fill below.
+    uint32_t s_livePackTicks = 0;
+    uint32_t s_liveWritebackTicks = 0;
+    uint32_t s_liveQueueTicks = 0;
+    uint32_t s_liveWrapSyncTicks = 0;
+    uint32_t s_liveFinalSyncTicks = 0;
+    uint32_t s_liveUnpackTicks = 0;
+#endif
 
     void live_pack(BiquadBlock *blk, z8::filter *const *f) {
         for (int chan = 0; chan < 4; chan++) {
@@ -906,9 +967,17 @@ namespace {
         if (!s_liveStateInBlocks) return;
         uint32_t const t0 = TICKS_READ();
         rspq_highpri_sync();
-        s_liveSyncTicks += TICKS_SINCE(t0);
+        uint32_t const syncTicks = TICKS_SINCE(t0);
+        s_liveSyncTicks += syncTicks;
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        s_liveFinalSyncTicks += syncTicks;
+        uint32_t const unpackStart = TICKS_READ();
+#endif
         live_unpack(s_liveDamp1, f1);
         live_unpack(s_liveDamp2, f2);
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        s_liveUnpackTicks += TICKS_SINCE(unpackStart);
+#endif
         s_liveStateInBlocks = false;
     }
 
@@ -951,6 +1020,10 @@ namespace {
 #endif
 
     z8::filter s_verifyF1[4], s_verifyF2[4];
+#if defined(FAKE08_AUDIO_RSP_VERIFY)
+    fixed16_t s_verifyReverb[4][kReverbRingSize] = {};
+    size_t s_verifyReverbIndex = 0;
+#endif
     bool s_verifyValid = false;
     uint32_t s_verifyChunks = 0, s_verifyMismatches = 0, s_verifyFills = 0;
     uint32_t const *s_verifyOutBase = nullptr;
@@ -958,7 +1031,10 @@ namespace {
     alignas(8) uint32_t s_verifyExpected[kMaxAudioFrames];
 
     // Models one chunk -- taken or declined -- into s_verifyExpected.
-    void live_verify_chunk(const fixed16_t (*value)[4], const fixed16_t (*damp1)[4],
+    void live_verify_chunk(const fixed16_t (*value)[4],
+                           const fixed16_t (*reverb1)[4],
+                           const fixed16_t (*reverb2)[4],
+                           const fixed16_t (*damp1)[4],
                            const fixed16_t (*damp2)[4], size_t len,
                            uint8_t distortA, uint8_t distortB,
                            uint32_t const *out) {
@@ -972,6 +1048,24 @@ namespace {
             int32_t channel_mix = 0;
             for (int chan = 0; chan < 4; chan++) {
                 fixed16_t v = value[k][chan];
+#if defined(FAKE08_AUDIO_RSP_VERIFY)
+                size_t shortTap = s_verifyReverbIndex + kReverbShortTap;
+                if (shortTap >= kReverbRingSize) shortTap -= kReverbRingSize;
+                if (reverb1[k][chan] > 0)
+                    v += fixed16_mul(
+                        reverb1[k][chan],
+                        fixed16_mul(s_verifyReverb[chan][shortTap],
+                                    fixed16_from_float(0.5f)));
+                if (reverb2[k][chan] > 0)
+                    v += fixed16_mul(
+                        reverb2[k][chan],
+                        fixed16_mul(s_verifyReverb[chan][s_verifyReverbIndex],
+                                    fixed16_from_float(0.5f)));
+                s_verifyReverb[chan][s_verifyReverbIndex] = v;
+#else
+                (void)reverb1;
+                (void)reverb2;
+#endif
                 v = fixed16_lerp(v, s_verifyF1[chan].run_fixed(v), damp1[k][chan]);
                 v = fixed16_lerp(v, s_verifyF2[chan].run_fixed(v), damp2[k][chan]);
                 fixed16_t vc = fixed16_clamp(v, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
@@ -987,6 +1081,10 @@ namespace {
             }
             int32_t s = channel_mix < -32767 ? -32767 : (channel_mix > 32767 ? 32767 : channel_mix);
             expected_out[k] = ((uint32_t)(uint16_t)s << 16) | (uint16_t)s;
+#if defined(FAKE08_AUDIO_RSP_VERIFY)
+            if (++s_verifyReverbIndex == kReverbRingSize)
+                s_verifyReverbIndex = 0;
+#endif
         }
     }
 
@@ -1033,6 +1131,7 @@ namespace {
         for (int chan = 0; chan < 4; chan++) { f1[chan] = &d1[chan]; f2[chan] = &d2[chan]; }
 
         static fixed16_t values[kChunks][kMixSamples][4];
+        static fixed16_t reverbs[kChunks][kMixSamples][4][2];
         static fixed16_t damps[kChunks][kMixSamples][4][2];
         uint32_t rng = 0xC0DE99;
         for (int c = 0; c < kChunks; c++)
@@ -1042,6 +1141,13 @@ namespace {
                     // Full scale, so a state error cannot hide under a rounding
                     // step the way it does on the bundled cart.
                     values[c][i][chan] = (fixed16_t)((int32_t)(rng % 131072u) - 65536);
+                    reverbs[c][i][chan][0] =
+                        (fixed16_t)((i * 3 + chan * 7 + c) & 31)
+                        * (FIXED16_ONE / 32);
+                    reverbs[c][i][chan][1] =
+                        FIXED16_ONE
+                        - (fixed16_t)((i + chan * 5 + c * 3) & 31)
+                          * (FIXED16_ONE / 32);
                     // Ramping, and different per channel, so the per-sample
                     // dampen path is live throughout.
                     damps[c][i][chan][0] = FIXED16_ONE - (fixed16_t)(i * (FIXED16_ONE / 64));
@@ -1051,20 +1157,41 @@ namespace {
 
         // Drive the real entry point, so this tests the shipping code path and
         // not a copy of it.
+        n64_audio_rsp_reset();
+        static fixed16_t cpuReverb[4][kReverbRingSize];
+        for (size_t pos = 0; pos < kReverbRingSize; ++pos) {
+            for (int chan = 0; chan < 4; ++chan) {
+                fixed16_t const seed =
+                    (fixed16_t)((int)((pos * 97 + chan * 811) & 0xFFFF) - 32768);
+                cpuReverb[chan][pos] = seed;
+                lane_set(s_liveReverbRing[pos], chan, seed);
+#if defined(FAKE08_AUDIO_RSP_VERIFY)
+                s_verifyReverb[chan][pos] = seed;
+#endif
+            }
+        }
+#if defined(FAKE08_AUDIO_RSP_VERIFY)
+        s_verifyReverbIndex = 0;
+#endif
         live_pack(s_liveDamp1, f1);
         live_pack(s_liveDamp2, f2);
         s_liveStateInBlocks = true;
         s_liveStageNext = 0;
-        static fixed16_t v[kMixSamples][4], a[kMixSamples][4], b[kMixSamples][4];
         for (int c = 0; c < kChunks; c++) {
-            for (size_t i = 0; i < kMixSamples; i++)
+            N64AudioRspChunk chunk = n64_audio_rsp_begin_chunk(f1, f2);
+            for (size_t i = 0; i < kMixSamples; i++) {
                 for (int chan = 0; chan < 4; chan++) {
-                    v[i][chan] = values[c][i][chan];
-                    a[i][chan] = damps[c][i][chan][0];
-                    b[i][chan] = damps[c][i][chan][1];
+                    lane_set(chunk.value[i], chan, values[c][i][chan]);
+                    n64_audio_rsp_stage_reverb(
+                        chunk, i, chan,
+                        reverbs[c][i][chan][0], reverbs[c][i][chan][1]);
+                    effect_set(chunk.damp1[i], chan, damps[c][i][chan][0]);
+                    effect_set(chunk.damp2[i], chan, damps[c][i][chan][1]);
                 }
-            n64_audio_rsp_mix_chunk(v, a, b, kMixSamples, 0, 0,
-                                    &s_continuityOut[c * kMixSamples], f1, f2);
+            }
+            n64_audio_rsp_submit_chunk(
+                chunk, kMixSamples, 0, 0,
+                &s_continuityOut[c * kMixSamples]);
         }
         rspq_highpri_sync();
         live_unpack(s_liveDamp1, f1);
@@ -1079,11 +1206,24 @@ namespace {
             c2[chan].init(z8::filter::type::lpf, 1600.0f + 200.0f * chan, 1.0f, 0.0f);
         }
         int failures = 0, maxDiff = 0;
+        size_t reverbIndex = 0;
         for (int c = 0; c < kChunks; c++) {
             for (size_t i = 0; i < kMixSamples; i++) {
                 int32_t mix = 0;
                 for (int chan = 0; chan < 4; chan++) {
                     fixed16_t x = values[c][i][chan];
+                    size_t shortTap = reverbIndex + kReverbShortTap;
+                    if (shortTap >= kReverbRingSize)
+                        shortTap -= kReverbRingSize;
+                    x += fixed16_mul(
+                        reverbs[c][i][chan][0],
+                        fixed16_mul(cpuReverb[chan][shortTap],
+                                    fixed16_from_float(0.5f)));
+                    x += fixed16_mul(
+                        reverbs[c][i][chan][1],
+                        fixed16_mul(cpuReverb[chan][reverbIndex],
+                                    fixed16_from_float(0.5f)));
+                    cpuReverb[chan][reverbIndex] = x;
                     x = fixed16_lerp(x, c1[chan].run_fixed(x), damps[c][i][chan][0]);
                     x = fixed16_lerp(x, c2[chan].run_fixed(x), damps[c][i][chan][1]);
                     fixed16_t xc = fixed16_clamp(x, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
@@ -1092,6 +1232,7 @@ namespace {
                 int32_t sm = mix < -32767 ? -32767 : (mix > 32767 ? 32767 : mix);
                 uint32_t expected = ((uint32_t)(uint16_t)sm << 16) | (uint16_t)sm;
                 uint32_t actual = s_continuityOut[c * kMixSamples + i];
+                if (++reverbIndex == kReverbRingSize) reverbIndex = 0;
                 if (expected == actual) continue;
                 failures++;
                 int d = (int)((int16_t)(expected & 0xFFFF) - (int16_t)(actual & 0xFFFF));
@@ -1099,9 +1240,28 @@ namespace {
                 if (d > maxDiff) maxDiff = d;
             }
         }
-        debugf("RSP chunk-continuity: %u/%u frames match CPU oracle across %d chunks (max diff %d)\n",
+        debugf("RSP fused reverb/filter/mix: %u/%u frames match CPU oracle across %d chunks (max diff %d)\n",
             (unsigned)(kChunks * kMixSamples - failures), (unsigned)(kChunks * kMixSamples),
             kChunks, maxDiff);
+
+        // Exercise the common no-reverb branch explicitly. The arithmetic
+        // oracle above deliberately keeps both taps active; without this
+        // dispatch, a bad branch around them only appears on the cart's first
+        // live chunk and looks like an unrelated emulator exit.
+        static fixed16_t zeroV[kMixSamples][4];
+        static fixed16_t zeroDamp1[kMixSamples][4];
+        static fixed16_t zeroDamp2[kMixSamples][4];
+        for (size_t i = 0; i < kMixSamples; ++i)
+            for (int chan = 0; chan < 4; ++chan) {
+                zeroV[i][chan] = values[0][i][chan];
+                zeroDamp1[i][chan] = damps[0][i][chan][0];
+                zeroDamp2[i][chan] = damps[0][i][chan][1];
+            }
+        n64_audio_rsp_mix_chunk(
+            zeroV, zeroDamp1, zeroDamp2, kMixSamples, 0, 0,
+            s_continuityOut, f1, f2);
+        rspq_highpri_sync();
+        debugf("RSP fused zero-reverb branch: dispatch completed\n");
 
         // This drove the real entry point, so it also drove the live verifier:
         // it left 128 modelled frames and a seed taken from this test's
@@ -1114,6 +1274,14 @@ namespace {
         s_verifyOutBase = nullptr;
     }
 
+}
+
+size_t n64_audio_rsp_chunk_limit() {
+    size_t const shortIndex =
+        (s_liveReverbIndex + kReverbShortTap) % kReverbRingSize;
+    size_t const longRemain = kReverbRingSize - s_liveReverbIndex;
+    size_t const shortRemain = kReverbRingSize - shortIndex;
+    return std::min(kMixSamples, std::min(longRemain, shortRemain));
 }
 
 N64AudioRspChunk n64_audio_rsp_begin_chunk(z8::filter *const *f1,
@@ -1130,8 +1298,14 @@ N64AudioRspChunk n64_audio_rsp_begin_chunk(z8::filter *const *f1,
     }
 
     if (!s_liveStateInBlocks) {
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        uint32_t const packStart = TICKS_READ();
+#endif
         live_pack(s_liveDamp1, f1);
         live_pack(s_liveDamp2, f2);
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        s_livePackTicks += TICKS_SINCE(packStart);
+#endif
         s_liveStateInBlocks = true;
     }
 
@@ -1141,14 +1315,20 @@ N64AudioRspChunk n64_audio_rsp_begin_chunk(z8::filter *const *f1,
         // the VR4300's 8KB D-cache, so a normal 448-frame fill wraps often.
         uint32_t const t0 = TICKS_READ();
         rspq_highpri_sync();
-        s_liveSyncTicks += TICKS_SINCE(t0);
+        uint32_t const syncTicks = TICKS_SINCE(t0);
+        s_liveSyncTicks += syncTicks;
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        s_liveWrapSyncTicks += syncTicks;
+#endif
         s_liveStageNext = 0;
     }
     size_t const slot = s_liveStageNext++;
     LanePair *stage = s_liveStage[slot];
-    LanePair *dampA = s_liveDampAmt1[slot];
-    LanePair *dampB = s_liveDampAmt2[slot];
-    return { stage, dampA, dampB };
+    EffectPair *reverbA = s_liveReverbAmt1[slot];
+    EffectPair *reverbB = s_liveReverbAmt2[slot];
+    EffectPair *dampA = s_liveDampAmt1[slot];
+    EffectPair *dampB = s_liveDampAmt2[slot];
+    return { stage, reverbA, reverbB, dampA, dampB, slot, false, 0 };
 }
 
 void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
@@ -1157,23 +1337,33 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
     if (len == 0) return;
     assertf(len <= kMixSamples, "n64_audio_rsp_submit_chunk: %zu > kernel block %zu",
             len, kMixSamples);
+    assertf(len <= n64_audio_rsp_chunk_limit(),
+            "n64_audio_rsp_submit_chunk: %zu crosses reverb ring boundary", len);
 
     LanePair *stage = chunk.value;
-    LanePair *dampA = chunk.damp1;
-    LanePair *dampB = chunk.damp2;
+    EffectPair *reverbA = chunk.reverb1;
+    EffectPair *reverbB = chunk.reverb2;
+    EffectPair *dampA = chunk.damp1;
+    EffectPair *dampB = chunk.damp2;
 
     if (kVerifyLiveChunks) {
         fixed16_t value[kMixSamples][4];
+        fixed16_t reverb1[kMixSamples][4];
+        fixed16_t reverb2[kMixSamples][4];
         fixed16_t damp1[kMixSamples][4];
         fixed16_t damp2[kMixSamples][4];
         for (size_t k = 0; k < len; ++k) {
             for (int chan = 0; chan < 4; ++chan) {
                 value[k][chan] = lane_get(stage[k], chan);
-                damp1[k][chan] = lane_get(dampA[k], chan);
-                damp2[k][chan] = lane_get(dampB[k], chan);
+                reverb1[k][chan] =
+                    chunk.reverbStaged ? effect_get(reverbA[k], chan) : 0;
+                reverb2[k][chan] =
+                    chunk.reverbStaged ? effect_get(reverbB[k], chan) : 0;
+                damp1[k][chan] = effect_get(dampA[k], chan);
+                damp2[k][chan] = effect_get(dampB[k], chan);
             }
         }
-        live_verify_chunk(value, damp1, damp2, len,
+        live_verify_chunk(value, reverb1, reverb2, damp1, damp2, len,
                           distortA, distortB, (uint32_t const *)out);
     }
 
@@ -1181,25 +1371,59 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
     // writes it and the RSP only reads it, so one writeback per chunk is all
     // the coherency it needs, and cached stores are several times cheaper
     // than uncached ones for the 128 lane writes this loop just did.
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+    uint32_t const writebackStart = TICKS_READ();
+#endif
     data_cache_hit_writeback_invalidate(stage, len * sizeof(LanePair));
-    data_cache_hit_writeback_invalidate(dampA, len * sizeof(LanePair));
-    data_cache_hit_writeback_invalidate(dampB, len * sizeof(LanePair));
+    if (chunk.reverbMask & 1)
+        data_cache_hit_writeback_invalidate(
+            reverbA, len * sizeof(EffectPair));
+    if (chunk.reverbMask & 2)
+        data_cache_hit_writeback_invalidate(
+            reverbB, len * sizeof(EffectPair));
+    data_cache_hit_writeback_invalidate(dampA, len * sizeof(EffectPair));
+    data_cache_hit_writeback_invalidate(dampB, len * sizeof(EffectPair));
+
+    size_t const shortIndex =
+        (s_liveReverbIndex + kReverbShortTap) % kReverbRingSize;
+    ChainDescriptor &desc = s_liveDescriptor[chunk.slot];
+    desc.out = (uint32_t)PhysicalAddr(out);
+    desc.stage = (uint32_t)PhysicalAddr(stage);
+    desc.reverb1 = (uint32_t)PhysicalAddr(reverbA);
+    desc.reverb2 = (uint32_t)PhysicalAddr(reverbB);
+    desc.damp1 = (uint32_t)PhysicalAddr(dampA);
+    desc.damp2 = (uint32_t)PhysicalAddr(dampB);
+    desc.filter1 = (uint32_t)PhysicalAddr(s_liveDamp1);
+    desc.filter2 = (uint32_t)PhysicalAddr(s_liveDamp2);
+    desc.ringLong =
+        (uint32_t)PhysicalAddr(&s_liveReverbRing[s_liveReverbIndex]);
+    desc.ringShort =
+        (uint32_t)PhysicalAddr(&s_liveReverbRing[shortIndex]);
+    desc.packed =
+        ((uint32_t)chunk.reverbMask << 16)
+        | ((uint32_t)distortB << 12) | ((uint32_t)distortA << 8)
+        | (uint32_t)len;
+    desc.reserved = 0;
+    data_cache_hit_writeback_invalidate(&desc, sizeof(desc));
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+    s_liveWritebackTicks += TICKS_SINCE(writebackStart);
+    uint32_t const queueStart = TICKS_READ();
+#endif
 
     // Queued, not waited on: the CPU returns to the next chunk's front half
     // while the RSP works. rspq_highpri_begin explicitly supports stacking
     // sequences like this (it skips the epilog to enqueue more than one), and
     // rspq_highpri_end flushes, so the RSP starts on this chunk immediately.
     rspq_highpri_begin();
-    rspq_write(s_synthOverlayId, 3, PhysicalAddr(s_liveDamp1), PhysicalAddr(stage),
-        (uint32_t)len, PhysicalAddr(dampA));
-    rspq_write(s_synthOverlayId, 3, PhysicalAddr(s_liveDamp2), PhysicalAddr(stage),
-        (uint32_t)len, PhysicalAddr(dampB));
-    rspq_write(s_synthOverlayId, 4, PhysicalAddr(out), PhysicalAddr(stage),
-        ((uint32_t)distortB << 12) | ((uint32_t)distortA << 8) | (uint32_t)len);
+    rspq_write(s_synthOverlayId, 5, PhysicalAddr(&desc));
     rspq_highpri_end();
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+    s_liveQueueTicks += TICKS_SINCE(queueStart);
+#endif
 
     s_liveChunksRsp++;
-
+    s_liveReverbIndex += len;
+    if (s_liveReverbIndex == kReverbRingSize) s_liveReverbIndex = 0;
 }
 
 void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
@@ -1215,8 +1439,10 @@ void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
     for (size_t k = 0; k < len; k++) {
         for (int chan = 0; chan < 4; chan++) {
             lane_set(chunk.value[k], chan, value[k][chan]);
-            lane_set(chunk.damp1[k], chan, damp1[k][chan]);
-            lane_set(chunk.damp2[k], chan, damp2[k][chan]);
+            effect_set(chunk.reverb1[k], chan, 0);
+            effect_set(chunk.reverb2[k], chan, 0);
+            effect_set(chunk.damp1[k], chan, damp1[k][chan]);
+            effect_set(chunk.damp2[k], chan, damp2[k][chan]);
         }
     }
     n64_audio_rsp_submit_chunk(chunk, len, distortA, distortB, out);
@@ -1237,8 +1463,38 @@ void n64_audio_rsp_fill_end(z8::filter *const *f1, z8::filter *const *f2) {
         // happening and the chunking needs revisiting.
         debugf("RSP audio: %lu chunks, all on RSP, %dus/fill waiting on RSP\n",
             s_liveChunksRsp, TIMER_MICROS(s_liveSyncTicks / s_liveFills));
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        debugf("RSP handoff: pack=%dus flush=%dus queue=%dus wrap_wait=%dus final_wait=%dus unpack=%dus per fill\n",
+            TIMER_MICROS(s_livePackTicks / s_liveFills),
+            TIMER_MICROS(s_liveWritebackTicks / s_liveFills),
+            TIMER_MICROS(s_liveQueueTicks / s_liveFills),
+            TIMER_MICROS(s_liveWrapSyncTicks / s_liveFills),
+            TIMER_MICROS(s_liveFinalSyncTicks / s_liveFills),
+            TIMER_MICROS(s_liveUnpackTicks / s_liveFills));
+        s_livePackTicks = s_liveWritebackTicks = s_liveQueueTicks = 0;
+        s_liveWrapSyncTicks = s_liveFinalSyncTicks = s_liveUnpackTicks = 0;
+#endif
         s_liveChunksRsp = s_liveSyncTicks = s_liveFills = 0;
     }
+}
+
+void n64_audio_rsp_reset() {
+    // resetAudioState can run while a previous cart's final buffer is still
+    // queued. Drain it before clearing memory the command may still touch.
+    if (s_rspInitialized) rspq_highpri_sync();
+    s_liveStateInBlocks = false;
+    s_liveStageNext = 0;
+    s_liveReverbIndex = 0;
+    if (s_liveReverbRing)
+        std::memset(s_liveReverbRing, 0,
+                    kReverbRingSize * sizeof(*s_liveReverbRing));
+#if defined(FAKE08_AUDIO_RSP_VERIFY)
+    std::memset(s_verifyReverb, 0, sizeof(s_verifyReverb));
+    s_verifyReverbIndex = 0;
+#endif
+    s_verifyValid = false;
+    s_verifyCount = 0;
+    s_verifyOutBase = nullptr;
 }
 
 void n64_audio_rsp_init() {
@@ -1247,6 +1503,11 @@ void n64_audio_rsp_init() {
     // self-contained rather than relying on that as an implicit side effect.
     rspq_init();
     s_synthOverlayId = rspq_overlay_register(&rsp_synth);
+#if !defined(FAKE08_AUDIO_DETAIL_PROBE)
+    // Retains and executes the one-time I-cache color pad documented at its
+    // definition in Audio.cpp. Never put this in the per-fill path.
+    n64_audio_icache_color_pad();
+#endif
 
     // See the declaration for why these are uncached views of static storage
     // rather than malloc_uncached. Evict the cached alias first: anything the
@@ -1258,6 +1519,12 @@ void n64_audio_rsp_init() {
     s_liveDamp2 = (BiquadBlock *)UncachedAddr(&s_liveDamp2Storage);
     *s_liveDamp1 = BiquadBlock{};
     *s_liveDamp2 = BiquadBlock{};
+    data_cache_hit_writeback_invalidate(
+        s_liveReverbRingStorage, sizeof(s_liveReverbRingStorage));
+    s_liveReverbRing =
+        (LanePair *)UncachedAddr(s_liveReverbRingStorage);
+    s_rspInitialized = true;
+    n64_audio_rsp_reset();
 
 #if defined(FAKE08_AUDIO_RSP_VERIFY)
     data_cache_hit_writeback_invalidate(s_continuityStorage, sizeof(s_continuityStorage));
@@ -1273,6 +1540,10 @@ void n64_audio_rsp_init() {
     n64_audio_rsp_benchmark_biquad();
     n64_audio_rsp_benchmark();
 #endif
+    // Oracle tests drive the real live entry point and therefore advance
+    // reverb/filter ownership. The cart must begin from the same zero state
+    // regardless of whether verification was compiled in.
+    n64_audio_rsp_reset();
 }
 
 void n64_audio_rsp_fill_buffer(Audio *audio, void *audioBuffer, size_t offset, size_t size) {

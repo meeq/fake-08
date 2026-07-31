@@ -11,6 +11,7 @@ RSPQ_BeginOverlayHeader
     RSPQ_DefineCommand SynthCmd_WaveformBlock, 16
     RSPQ_DefineCommand SynthCmd_BiquadBlock, 16
     RSPQ_DefineCommand SynthCmd_MixBlock, 12
+    RSPQ_DefineCommand SynthCmd_FusedChain, 4
 RSPQ_EndOverlayHeader
 
 RSPQ_EmptySavedState
@@ -88,6 +89,11 @@ BIQUAD_BLOCK: .ds.b BIQUAD_BLOCK_SIZE
     # everything above still leaves headroom.
     .align 4
 BIQUAD_DAMP_BUFFER: .ds.b (SYNTH_BIQUAD_SAMPLES * 2 * 2 * 8)
+
+    # The fused command uses compact four-lane effect planes, at most 512
+    # bytes. Its 48-byte descriptor lives in the otherwise-unused upper half
+    # of this existing 1KB buffer, so fusion consumes no additional DMEM.
+#define CHAIN_DESC_BUFFER (BIQUAD_DAMP_BUFFER + 512)
 
     .align 4
 MIX_OUT_BUFFER: .ds.b (SYNTH_MIX_SAMPLES * 4)
@@ -1104,6 +1110,273 @@ SynthBiquadLoop:
     nop
 
     #############################################################
+    # SynthCmd_FusedChain
+    #
+    # Runs reverb-short -> reverb-long -> damp1 -> damp2 -> mix as one
+    # command. The CPU supplies a 48-byte descriptor because rspq's direct
+    # argument window is only four words:
+    #   +00 out       +04 samples    +08 rev1      +12 rev2
+    #   +16 damp1     +20 damp2      +24 filter1   +28 filter2
+    #   +32 ring-long +36 ring-short +40 packed    +44 reserved
+    #
+    # `packed` is MixBlock's existing distortB:distortA:len word. The CPU
+    # splits chunks at both circular-buffer wrap points, so each tap is one
+    # contiguous RDRAM span.
+    #############################################################
+SynthCmd_FusedChain:
+    move s0, a0
+    li s4, %lo(CHAIN_DESC_BUFFER)
+    jal DMAIn
+    li t0, 48 - 1
+
+    li t4, %lo(CHAIN_DESC_BUFFER)
+    lw s0, 4(t4)                        # staged dry samples
+    lw s7, 40(t4)
+    andi s6, s7, 0xFF                   # sample count
+    srl fp, s7, 16                      # reverb-pass mask
+
+    sll t1, s6, 5
+    li s4, %lo(SYNTH_MIX_BUFFER)
+    jal DMAIn
+    addi t0, t1, -1
+
+    # Short reverb tap.
+    andi t3, fp, 1
+    beqz t3, SynthChainSkipRev1
+    nop
+    li t4, %lo(CHAIN_DESC_BUFFER)
+    lw a0, 8(t4)
+    lw a1, 36(t4)
+    jal SynthChainReverbPass
+    move a2, s6
+SynthChainSkipRev1:
+
+    # Long reverb tap. Reload len: the helper owns the scalar scratch regs.
+    andi t3, fp, 2
+    beqz t3, SynthChainSkipRev2
+    nop
+    li t4, %lo(CHAIN_DESC_BUFFER)
+    lw a0, 12(t4)
+    lw a1, 32(t4)
+    lw a2, 40(t4)
+    jal SynthChainReverbPass
+    andi a2, a2, 0xFF
+SynthChainSkipRev2:
+
+    # The reverb ring stores the value entering the dampen filters.
+    li t4, %lo(CHAIN_DESC_BUFFER)
+    lw s0, 32(t4)
+    lw t1, 40(t4)
+    andi t1, t1, 0xFF
+    sll t1, t1, 5
+    li s4, %lo(SYNTH_MIX_BUFFER)
+    jal DMAOut
+    addi t0, t1, -1
+
+    li t4, %lo(CHAIN_DESC_BUFFER)
+    lw a0, 24(t4)
+    lw a1, 16(t4)
+    lw a2, 40(t4)
+    jal SynthChainBiquad
+    andi a2, a2, 0xFF
+
+    li t4, %lo(CHAIN_DESC_BUFFER)
+    lw a0, 28(t4)
+    lw a1, 20(t4)
+    lw a2, 40(t4)
+    jal SynthChainBiquad
+    andi a2, a2, 0xFF
+
+    # Reuse MixBlock from the point after its sample DMA.
+    li t4, %lo(CHAIN_DESC_BUFFER)
+    lw a0, 0(t4)
+    lw a2, 40(t4)
+    j SynthMixLoaded
+    andi s7, a2, 0xFF
+
+#define vrev_valh  $v01
+#define vrev_vall  $v02
+#define vrev_taph  $v03
+#define vrev_tapl  $v04
+#define vrev_amth  $v05
+#define vrev_amtl  $v06
+#define vrev_halfh $v07
+#define vrev_halfl $v08
+#define vrev_prodh $v09
+#define vrev_prodl $v10
+
+    # a0 compact effect plane, a1 interleaved ring tap, a2 sample count.
+    # Processes at most 16 tap samples per DMA so the 512-byte scratch buffer
+    # suffices. The compact plane stays resident in BIQUAD_DAMP_BUFFER.
+SynthChainReverbPass:
+    move k1, ra
+
+    sll t1, a2, 4                     # 16 bytes/effect sample
+    move s0, a0
+    li s4, %lo(BIQUAD_DAMP_BUFFER)
+    jal DMAIn
+    addi t0, t1, -1
+
+    vbroadcast vrev_halfl, 32768, t3  # Q16.16 0.5 low half
+    move s3, zero                     # processed
+    move s2, a2                       # remaining
+
+SynthChainReverbChunk:
+    li s1, 16
+    sub t3, s2, s1
+    bgez t3, SynthChainReverbChunkSizeReady
+    nop
+    move s1, s2
+SynthChainReverbChunkSizeReady:
+    sll t3, s3, 5
+    add s0, a1, t3
+    li s4, %lo(SYNTH_CHUNK_BUFFER)
+    sll t1, s1, 5
+    jal DMAIn
+    addi t0, t1, -1
+
+    sll t3, s3, 5
+    li t5, %lo(SYNTH_MIX_BUFFER)
+    add t5, t5, t3
+    li t6, %lo(SYNTH_CHUNK_BUFFER)
+    sll t3, s3, 4
+    li t7, %lo(BIQUAD_DAMP_BUFFER)
+    add t7, t7, t3
+    move t8, s1
+
+SynthChainReverbLoop:
+    lqv vrev_valh, 0x00,t5
+    lqv vrev_vall, 0x10,t5
+    lqv vrev_taph, 0x00,t6
+    lqv vrev_tapl, 0x10,t6
+    ldv vrev_amth.e0, 0x00,t7
+    ldv vrev_amtl.e0, 0x08,t7
+
+    # value += amount * fixed16_mul(tap, 0.5), with each product
+    # truncated separately exactly like fixedpoint.h.
+    biquad_mul vrev_prodh, vrev_prodl, vrev_taph, vrev_tapl, vzero, vrev_halfl
+    biquad_mul vrev_prodh, vrev_prodl, vrev_prodh, vrev_prodl, vrev_amth, vrev_amtl
+    vaddc vrev_vall, vrev_vall, vrev_prodl
+    vadd  vrev_valh, vrev_valh, vrev_prodh
+    sqv vrev_valh, 0x00,t5
+    sqv vrev_vall, 0x10,t5
+
+    addi t5, t5, 32
+    addi t6, t6, 32
+    addi t7, t7, 16
+    addi t8, t8, -1
+    bgtz t8, SynthChainReverbLoop
+    nop
+
+    add s3, s3, s1
+    sub s2, s2, s1
+    bgtz s2, SynthChainReverbChunk
+    nop
+    jr k1
+    nop
+
+    # a0 coefficient/state block, a1 compact damp plane, a2 sample count.
+    # Samples are already resident in SYNTH_MIX_BUFFER and stay there.
+SynthChainBiquad:
+    move k1, ra
+    move s5, a0
+
+    move s0, s5
+    li s4, %lo(BIQUAD_BLOCK)
+    jal DMAIn
+    li t0, BIQUAD_BLOCK_SIZE - 1
+
+    sll t1, a2, 4
+    move s0, a1
+    li s4, %lo(BIQUAD_DAMP_BUFFER)
+    jal DMAIn
+    addi t0, t1, -1
+
+    li t4, %lo(BIQUAD_BLOCK)
+    lqv vc1h,  0x00,t4
+    lqv vc1l,  0x10,t4
+    lqv vc2h,  0x20,t4
+    lqv vc2l,  0x30,t4
+    lqv vc3h,  0x40,t4
+    lqv vc3l,  0x50,t4
+    lqv vc4h,  0x60,t4
+    lqv vc4l,  0x70,t4
+    lqv vc5h,  0x80,t4
+    lqv vc5l,  0x90,t4
+    lqv vlih,  0xA0,t4
+    lqv vlil,  0xB0,t4
+    lqv vllih, 0xC0,t4
+    lqv vllil, 0xD0,t4
+    lqv vloh,  0xE0,t4
+    lqv vlol,  0xF0,t4
+    lqv vlloh, 0x100,t4
+    lqv vllol, 0x110,t4
+
+    li t5, %lo(SYNTH_MIX_BUFFER)
+    li t6, %lo(BIQUAD_DAMP_BUFFER)
+    move t8, a2
+
+SynthChainBiquadLoop:
+    lqv vinh, 0x00,t5
+    lqv vinl, 0x10,t5
+    ldv vdh.e0, 0x00,t6
+    ldv vdl.e0, 0x08,t6
+
+    biquad_mul vsh, vsl, vinh, vinl, vc1h, vc1l
+    biquad_mul vph, vpl, vlih, vlil, vc2h, vc2l
+    vaddc vsl, vsl, vpl
+    vadd  vsh, vsh, vph
+    biquad_mul vph, vpl, vllih, vllil, vc3h, vc3l
+    vaddc vsl, vsl, vpl
+    vadd  vsh, vsh, vph
+    biquad_mul vph, vpl, vloh, vlol, vc4h, vc4l
+    vsubc vsl, vsl, vpl
+    vsub  vsh, vsh, vph
+    biquad_mul vph, vpl, vlloh, vllol, vc5h, vc5l
+    vsubc vsl, vsl, vpl
+    vsub  vsh, vsh, vph
+
+    vor vllih, vzero, vlih
+    vor vllil, vzero, vlil
+    vor vlih,  vzero, vinh
+    vor vlil,  vzero, vinl
+    vor vlloh, vzero, vloh
+    vor vllol, vzero, vlol
+    vor vloh,  vzero, vsh
+    vor vlol,  vzero, vsl
+
+    vsubc vpl, vsl, vinl
+    vsub  vph, vsh, vinh
+    biquad_mul vph, vpl, vph, vpl, vdh, vdl
+    vaddc vpl, vinl, vpl
+    vadd  vph, vinh, vph
+    sqv vph, 0x00,t5
+    sqv vpl, 0x10,t5
+
+    addi t5, t5, 32
+    addi t6, t6, 16
+    addi t8, t8, -1
+    bgtz t8, SynthChainBiquadLoop
+    nop
+
+    li t4, %lo(BIQUAD_BLOCK)
+    sqv vlih,  0xA0,t4
+    sqv vlil,  0xB0,t4
+    sqv vllih, 0xC0,t4
+    sqv vllil, 0xD0,t4
+    sqv vloh,  0xE0,t4
+    sqv vlol,  0xF0,t4
+    sqv vlloh, 0x100,t4
+    sqv vllol, 0x110,t4
+
+    addi s0, s5, BIQUAD_STATE_OFFSET
+    li s4, %lo(BIQUAD_BLOCK + BIQUAD_STATE_OFFSET)
+    jal DMAOut
+    li t0, BIQUAD_STATE_SIZE - 1
+    jr k1
+    nop
+
+    #############################################################
     # SynthCmd_MixBlock
     #
     # The tail of the audio chain: takes four channels of Q16.16 post-filter
@@ -1127,9 +1400,9 @@ SynthBiquadLoop:
     # a negative value with a non-zero fraction the two differ by one, so the
     # sign and the fraction are tested separately and the correction added back.
     #
-    # NOT handled: the hardware distort passes (hwState.distort). A caller with
-    # distort enabled on any channel must use the CPU path -- this would return
-    # a wrong result rather than an approximate one.
+    # Per-channel hardware distortion (hwState.distort) is applied after the
+    # fixed-point conversion, matching the CPU chain. The fused command enters
+    # this same kernel after its reverb and filter passes.
     #
     # ARGS:
     #   a0: dst RDRAM addr -- SYNTH_MIX_SAMPLES stereo uint32 frames
@@ -1195,6 +1468,7 @@ SynthCmd_MixBlock:
     # moved onto the biquad's sample-major form.
     li t0, (SYNTH_MIX_SAMPLES * 32) - 1
 
+SynthMixLoaded:
     vbroadcast vposl, 64880, t3         # fixed16_from_float(0.99f)
     vor   vposh, vzero, vzero
     vbroadcast vnegl, 0x0290, t3        # low half of -64880

@@ -1,4 +1,4 @@
-BUILD_DIR = build
+BUILD_DIR ?= build
 SOURCE_DIR = ../..
 
 # z8lua is PICO-8's Lua fork (fix32 fixed-point number type instead of
@@ -129,14 +129,24 @@ N64_CXXFLAGS += -DFAKE08_AUDIO_STRESS
 endif
 
 # `make AUDIO_PROBE=1` adds the diagnostic marks that explain the audio stage
-# numbers rather than produce them: the instrument's own floor, and a repeat of
-# the state machine over a scratch copy so its cost can be read with the caches
-# already hot. See FAKE08_AUDIO_WARMPROBE in Audio.cpp. It re-partitions the
-# channel loop and adds calls, so a probe build's stage totals only compare
-# against themselves.
+# numbers rather than produce them: the instrument's own floor, a repeat of
+# the first active channel's state machine with its caches already hot, and
+# the CPU-side costs of packing, flushing and dispatching RSP chunks. It
+# re-partitions the channel loop and adds calls, so a probe build's stage
+# totals only compare against themselves.
 ifdef AUDIO_PROBE
-N64_CFLAGS += -DFAKE08_AUDIO_WARMPROBE
-N64_CXXFLAGS += -DFAKE08_AUDIO_WARMPROBE
+N64_CFLAGS += -DFAKE08_AUDIO_DETAIL_PROBE
+N64_CXXFLAGS += -DFAKE08_AUDIO_DETAIL_PROBE
+endif
+
+# `make AUDIO_MEMO_PROBE=1` is the paired on/off experiment that originally
+# justified the note/rate memo. It intentionally makes every other fill slow.
+# Keep it separate from AUDIO_PROBE: mixing that artificial workload into a
+# stage profile produces timings for neither the shipping path nor the old
+# path.
+ifdef AUDIO_MEMO_PROBE
+N64_CFLAGS += -DFAKE08_AUDIO_MEMOPROBE
+N64_CXXFLAGS += -DFAKE08_AUDIO_MEMOPROBE
 endif
 
 # `make HEAPLOG=1` reports where the C heap stands every 128 frames. The

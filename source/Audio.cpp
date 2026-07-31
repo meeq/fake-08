@@ -44,9 +44,11 @@ namespace {
         uint32_t st_custom;  // custom-instrument restart + its second update
         uint32_t st_fade;    // harsh-change detection and the fade ramp
         uint32_t st_fx;      // reverb/dampen decode and the hw fx registers
-        // Diagnostics, only filled under FAKE08_AUDIO_WARMPROBE.
+        // Diagnostics, only filled under FAKE08_AUDIO_DETAIL_PROBE.
         uint32_t warm;       // repeat calls of the state machine, caches hot
         uint32_t warmCalls;
+        uint32_t mainActive; // in-situ st_main ticks for active calls only
+        uint32_t mainActiveCalls;
         // st_fx is the largest single block on both reference carts and, like
         // `state` before it, "the fx block" is not an actionable answer. These
         // split it the same way: one field per structural piece.
@@ -57,6 +59,10 @@ namespace {
         uint32_t synth;   // get_synth_sample_fixed (oscillator + detune + volume)
         uint32_t reverb;  // the two per-channel delay-line ring buffers
         uint32_t filter;  // filter::run_fixed (the two dampen biquads)
+        uint32_t stage;   // transpose into the CPU->RSP handoff buffers
+        uint32_t reverbOn;// sampled channel-samples with either reverb tap on
+        uint32_t dampOn;  // sampled channel-samples with either dampen pass on
+        uint32_t fadeOn;  // sampled channel-samples with an active fade
         uint32_t units;   // channel-samples actually profiled
         uint32_t calls;
     };
@@ -100,10 +106,23 @@ namespace {
 // Extra marks that exist only to explain the numbers above, not to ship. They
 // re-partition the channel loop, so a probe build's stage totals are not
 // comparable line-for-line with a normal one's -- read it against itself.
-#if defined(FAKE08_AUDIO_WARMPROBE)
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
 #define AUDIO_PROBE_MARK(field) AUDIO_STAGE_MARK(field)
+#define AUDIO_MAIN_MARK(active) do { \
+        if (s_audioStageSampling) { \
+            uint32_t __stage_now = TICKS_READ(); \
+            uint32_t const __stage_delta = __stage_now - __stage_prev; \
+            s_audioStageProfile.st_main += __stage_delta; \
+            if (active) { \
+                s_audioStageProfile.mainActive += __stage_delta; \
+                s_audioStageProfile.mainActiveCalls++; \
+            } \
+            __stage_prev = __stage_now; \
+        } \
+    } while (0)
 #else
 #define AUDIO_PROBE_MARK(field) ((void)0)
+#define AUDIO_MAIN_MARK(active) AUDIO_STAGE_MARK(st_main)
 #endif
 
 //playback implementation based on zepto8's
@@ -220,6 +239,11 @@ void Audio::resetAudioState() {
         // damp1/damp2 are shared with _audioState._sfxChannels[i] (see
         // Audio.h) and were already reset above.
     }
+#if defined(__N64__)
+    // The fused RSP command owns its interleaved reverb ring; the portable
+    // per-channel rings above remain the host oracle only.
+    n64_audio_rsp_reset();
+#endif
 }
 
 audioState_t* Audio::getAudioState() {
@@ -714,7 +738,7 @@ namespace {
         fixed16_t per_frame;
     };
 
-    // The A/B that proved this memo is behind AUDIO_PROBE now, not on by
+    // The A/B that proved this memo is behind AUDIO_MEMO_PROBE now, not on by
     // default. It used to toggle on every N64 build, which meant every shipped
     // ROM spent half its fills rebuilding the note cache on every
     // channel-sample on purpose -- 32-note scan and all. Per 448-frame fill,
@@ -725,7 +749,7 @@ namespace {
     // profiler above ever printed, since half the samples came from the slow
     // arm. Constant here so the off arms below fold away entirely rather than
     // sit in the loop's instruction footprint.
-#if defined(FAKE08_AUDIO_WARMPROBE)
+#if defined(FAKE08_AUDIO_MEMOPROBE)
     bool g_audioMemo = true;
 #else
     constexpr bool g_audioMemo = true;
@@ -1523,7 +1547,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         return;
     }
 
-#if defined(FAKE08_AUDIO_WARMPROBE)
+#if defined(FAKE08_AUDIO_MEMOPROBE)
     // Paired A/B of the rate memo: flip it on and off on alternate fills and
     // time both halves in the same binary. Comparing two separately-compiled
     // builds turned out to be worthless here -- an *untouched* float engine
@@ -1540,19 +1564,15 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     uint32_t const fillStart = TICKS_READ();
 #endif
 
-    // The fill runs in chunks: the front half (state machine, oscillator,
-    // reverb) for kAudioChunk samples, then the back half (the two dampen
-    // biquads, the clamp/scale/distort, and the 4-channel mix) for those same
-    // samples. Splitting there is exact rather than approximate: the reverb
-    // ring stores the value *entering* the dampen filters, so nothing
-    // downstream of them feeds back into the state machine, and each half
-    // still walks the samples in the original order. The output is therefore
-    // unchanged -- test/audiotests.cpp still diffs it against FillAudioBuffer.
+    // The fill runs in chunks: the CPU produces oscillator samples and five
+    // compact planes, then one RSP command runs reverb -> damp1 -> damp2 ->
+    // clamp/scale/distort -> mix. The split is exact: nothing in that effect
+    // tail feeds back into the state machine or oscillator.
     //
     // The point of the split is that the back half is now a self-contained
     // block of work with no CPU-side dependencies, which is what lets the N64
     // hand it to the RSP and run ahead on the next chunk's front half while
-    // the RSP works (see n64_audio_rsp_mix_chunk). kAudioChunk is 32 because
+    // the RSP works. kAudioChunk is 32 because
     // that is the RSP kernel's block size -- SYNTH_MIX_SAMPLES in rsp_synth.S,
     // one DMEM buffer's worth of 8-lane hi/lo pairs.
     constexpr size_t kAudioChunk = 32;
@@ -1646,15 +1666,23 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // full ~280 cycles per channel-sample for it.
     bool settled[4] = {false, false, false, false};
 
-    for (size_t base = 0; base < size; base += kAudioChunk){
-    size_t const chunk_len = std::min(kAudioChunk, size - base);
+    for (size_t base = 0; base < size; ){
+    size_t chunk_len = std::min(kAudioChunk, size - base);
 #if defined(__N64__)
-    N64AudioRspChunk const rsp_chunk =
+    chunk_len = std::min(chunk_len, n64_audio_rsp_chunk_limit());
+    N64AudioRspChunk rsp_chunk =
         n64_audio_rsp_begin_chunk(damp_f1, damp_f2);
 #endif
 
     for (size_t k = 0; k < chunk_len; ++k){
         AUDIO_STAGE_SAMPLE(base + k);
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        // One warm-cache observation per sampled output sample. Choosing the
+        // first active channel makes the probe useful for carts that do not
+        // happen to use channel 3, without letting its own cache footprint
+        // contaminate another measured channel in the same sample.
+        bool warmProbeTaken = false;
+#endif
 
         bool is_pause = _memory->drawState.soundPauseState == 1;
 
@@ -1786,9 +1814,12 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 bool half_rate = cc.half_rate;
                 AUDIO_PROBE_MARK(st_pre);
                 // update main sfx
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+                bool const mainWasActive = channel_state.main_sfx.sfx >= 0;
+#endif
                 update_sfx_state_fixed(channel_state.main_sfx, new_synth, FIXED16_ONE, channel_state.length,
                                 channel_state.is_music, channel_state.can_loop, half_rate, rate_denom);
-                AUDIO_STAGE_MARK(st_main);
+                AUDIO_MAIN_MARK(mainWasActive);
 
                 bool restart_custom = new_synth.instrument != channel_state.last_main_instrument ||
                                       new_synth.key != channel_state.last_main_key;
@@ -1938,6 +1969,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             settled[chan] = channel_idle;
             }
 
+#if !defined(__N64__)
             bool const ring_is_clear =
                 channel_state.reverb_silence
                     >= sfxChannel_fixed::kReverbRingSize;
@@ -1980,9 +2012,37 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                     channel_state.reverb_silence = 0;
                 }
             }
+#endif
             AUDIO_STAGE_MARK(reverb);
 
-#if defined(FAKE08_AUDIO_WARMPROBE)
+#if defined(__N64__)
+            if (s_audioStageSampling) {
+                s_audioStageProfile.reverbOn +=
+                    chan_reverb1_value > 0 || chan_reverb2_value > 0;
+                s_audioStageProfile.dampOn +=
+                    chan_damp1_value > 0 || chan_damp2_value > 0;
+                s_audioStageProfile.fadeOn += channel_state.fade > 0;
+            }
+#endif
+
+            // End of the front half. Everything past this point is a pure
+            // sink -- see the chunking comment above -- so it is staged and
+            // run in a second pass over the chunk.
+#if defined(__N64__)
+            n64_audio_rsp_stage_set(rsp_chunk.value, k, chan, value);
+            n64_audio_rsp_stage_reverb(
+                rsp_chunk, k, chan,
+                chan_reverb1_value, chan_reverb2_value);
+            n64_audio_rsp_stage_set(rsp_chunk.damp1, k, chan, chan_damp1_value);
+            n64_audio_rsp_stage_set(rsp_chunk.damp2, k, chan, chan_damp2_value);
+#else
+            stage_value[k][chan] = value;
+            stage_damp1[k][chan] = chan_damp1_value;
+            stage_damp2[k][chan] = chan_damp2_value;
+#endif
+            AUDIO_STAGE_MARK(stage);
+
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
             // What st_main is actually made of. In situ it is one call made
             // with whatever the rest of the channel loop left in the caches;
             // here the same call runs eight more times over a scratch copy, so
@@ -1991,10 +2051,11 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             // the two it is decides whether the fix is fewer instructions or a
             // smaller working set.
             //
-            // Only on the last channel: the probe's own footprint would
-            // otherwise land in the next channel's measured stages, and the
-            // sample after this one is 63 away.
-            if (s_audioStageSampling && chan == 3 && channel_state.main_sfx.sfx >= 0) {
+            // The probe is after the final stage mark, so its deliberately
+            // intrusive work is not charged to staging or to the next channel.
+            if (s_audioStageSampling && !warmProbeTaken
+                && channel_state.main_sfx.sfx >= 0) {
+                warmProbeTaken = true;
                 static sfx_state_fixed probe_sfx;
                 static z8::fixed_synth_param probe_synth;
                 probe_sfx = channel_state.main_sfx;
@@ -2021,19 +2082,6 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                     s_audioStageProfile.warmCalls += 8;
                 }
             }
-#endif
-
-            // End of the front half. Everything past this point is a pure
-            // sink -- see the chunking comment above -- so it is staged and
-            // run in a second pass over the chunk.
-#if defined(__N64__)
-            n64_audio_rsp_stage_set(rsp_chunk.value, k, chan, value);
-            n64_audio_rsp_stage_set(rsp_chunk.damp1, k, chan, chan_damp1_value);
-            n64_audio_rsp_stage_set(rsp_chunk.damp2, k, chan, chan_damp2_value);
-#else
-            stage_value[k][chan] = value;
-            stage_damp1[k][chan] = chan_damp1_value;
-            stage_damp2[k][chan] = chan_damp2_value;
 #endif
         }
     }
@@ -2115,6 +2163,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     }
 #endif
 
+    base += chunk_len;
     } // chunk
 
 #if defined(__N64__)
@@ -2140,7 +2189,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         }
     }
 
-#if defined(FAKE08_AUDIO_WARMPROBE)
+#if defined(FAKE08_AUDIO_MEMOPROBE)
     {
         static uint32_t memoOn = 0, memoOff = 0, pairs = 0;
         uint32_t const elapsed = TICKS_SINCE(fillStart);
@@ -2168,30 +2217,41 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         uint32_t const state = p.state + p.st_music + p.st_pre + p.st_main + p.st_custom
                              + p.st_fade + p.st_fx
                              + p.px_harsh + p.px_decode + p.px_hwfx;
-        uint32_t const total = state + p.synth + p.reverb + p.filter;
+        uint32_t const total = state + p.synth + p.reverb + p.filter + p.stage;
+        auto const cycles_per = [units](uint32_t ticks) {
+            return (uint32_t)((uint64_t)ticks * 2u / units);
+        };
         debugf("audio stages (cycles/chan-sample): state=%lu synth=%lu reverb=%lu filter=%lu total=%lu\n",
-            state / units, p.synth / units, p.reverb / units, p.filter / units, total / units);
+            cycles_per(state), cycles_per(p.synth), cycles_per(p.reverb),
+            cycles_per(p.filter), cycles_per(total));
+        debugf("audio handoff/occupancy: stage=%lu cycles/chan-sample reverb=%lu%% damp=%lu%% fade=%lu%%\n",
+            cycles_per(p.stage),
+            (unsigned long)((uint64_t)p.reverbOn * 100u / units),
+            (unsigned long)((uint64_t)p.dampOn * 100u / units),
+            (unsigned long)((uint64_t)p.fadeOn * 100u / units));
         debugf("audio state split (cycles/chan-sample): music=%lu main=%lu custom=%lu fade=%lu fx=%lu mix=%lu\n",
-            p.st_music / units, p.st_main / units, p.st_custom / units,
-            p.st_fade / units, p.st_fx / units, p.state / units);
-#if defined(FAKE08_AUDIO_WARMPROBE)
-        // TICKS_READ is COP0 count, which advances once per two CPU cycles, so
-        // these are doubled to read as cycles -- unlike the lines above, whose
-        // "cycles" label has always meant ticks.
+            cycles_per(p.st_music), cycles_per(p.st_main),
+            cycles_per(p.st_custom), cycles_per(p.st_fade),
+            cycles_per(p.st_fx), cycles_per(p.state));
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
         debugf("audio probe (cpu cycles): pre=%lu main_insitu=%lu main_warm=%lu (%lu calls)\n",
-            2 * p.st_pre / units, 2 * p.st_main / units,
-            p.warmCalls ? 2 * p.warm / p.warmCalls : 0,
+            cycles_per(p.st_pre),
+            p.mainActiveCalls
+                ? (uint32_t)((uint64_t)p.mainActive * 2u / p.mainActiveCalls)
+                : 0,
+            p.warmCalls ? (uint32_t)((uint64_t)p.warm * 2u / p.warmCalls) : 0,
             (unsigned long)p.warmCalls);
         debugf("audio fx split (cycles/chan-sample): harsh=%lu decode=%lu hwfx=%lu rest=%lu\n",
-            2 * p.px_harsh / units, 2 * p.px_decode / units,
-            2 * p.px_hwfx / units, 2 * p.st_fx / units);
+            cycles_per(p.px_harsh), cycles_per(p.px_decode),
+            cycles_per(p.px_hwfx), cycles_per(p.st_fx));
 #endif
-        // Divide the total down first: these are whole-buffer cycle sums, so
-        // multiplying one by 100 overflows 32 bits well before the percentage
-        // is taken.
-        uint32_t const pct = total / 100;
-        debugf("audio stages (%% of fill): state=%lu%% synth=%lu%% reverb=%lu%% filter=%lu%%\n",
-            state / pct, p.synth / pct, p.reverb / pct, p.filter / pct);
+        uint32_t const denom = total ? total : 1;
+        debugf("audio stages (%% of measured): state=%lu%% synth=%lu%% reverb=%lu%% filter=%lu%% stage=%lu%%\n",
+            (unsigned long)((uint64_t)state * 100u / denom),
+            (unsigned long)((uint64_t)p.synth * 100u / denom),
+            (unsigned long)((uint64_t)p.reverb * 100u / denom),
+            (unsigned long)((uint64_t)p.filter * 100u / denom),
+            (unsigned long)((uint64_t)p.stage * 100u / denom));
         s_audioStageProfile = AudioStageProfile{};
     }
 #endif
@@ -2427,3 +2487,22 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
         buffer[i] = (int16_t)std::clamp(channel_mix, -32767.9f, 32767.9f);
     }
 }
+
+#if defined(__N64__) && !defined(FAKE08_AUDIO_DETAIL_PROBE)
+// Cache-color the code linked after Audio.o. The VR4300 has a 16KB
+// direct-mapped I-cache, and this fill calls synth::waveform_fixed from a loop
+// whose own body is several kilobytes. The diagnostic build's extra 1KB of
+// timing code moved waveform_fixed to a non-conflicting color and cut the
+// *uninstrumented* oscillator time by roughly two thirds; without an explicit
+// pad, merely turning the profiler off moved it back and made the fused build
+// slower than its baseline. 254 nops plus the compiler's jr/nop epilogue is
+// exactly 1024 bytes. It runs only once during RSP initialization; its purpose
+// is the link placement of the hot function that follows this object.
+extern "C" __attribute__((noinline, used))
+void n64_audio_icache_color_pad() {
+    __asm__ volatile(
+        ".rept 254\n"
+        "nop\n"
+        ".endr\n");
+}
+#endif
