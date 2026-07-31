@@ -66,6 +66,10 @@ namespace {
         uint32_t reverbOn;// sampled channel-samples with either reverb tap on
         uint32_t dampOn;  // sampled channel-samples with either dampen pass on
         uint32_t fadeOn;  // sampled channel-samples with an active fade
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        uint32_t synthInstrument[8]; // primary oscillator calls by instrument
+        uint32_t synthDetune[8];     // second oscillator calls by instrument
+#endif
         uint32_t units;   // channel-samples actually profiled
         uint32_t calls;
     };
@@ -1349,6 +1353,10 @@ float Audio::get_synth_sample(z8::synth_param& params)
 fixed16_t Audio::get_synth_sample_fixed(z8::fixed_synth_param& params,
                                         fixed16_t master_gain)
 {
+#if defined(__N64__) && defined(FAKE08_AUDIO_DETAIL_PROBE)
+    if (s_audioStageSampling && params.instrument < 8)
+        s_audioStageProfile.synthInstrument[params.instrument]++;
+#endif
     // Play note
     fixed16_t waveform = z8::synth::waveform_fixed(params);
 
@@ -1370,6 +1378,10 @@ fixed16_t Audio::get_synth_sample_fixed(z8::fixed_synth_param& params,
         second_wave.phi = fixed16_mul(second_wave.phi, factor);
         if (detune == 2 && params.instrument == z8::synth::INST_ORGAN)
             second_wave.instrument = z8::synth::INST_TRIANGLE; // organ second wave seems to be simpler
+#if defined(__N64__) && defined(FAKE08_AUDIO_DETAIL_PROBE)
+        if (s_audioStageSampling && second_wave.instrument < 8)
+            s_audioStageProfile.synthDetune[second_wave.instrument]++;
+#endif
         waveform += fixed16_mul(z8::synth::waveform_fixed(second_wave), fixed16_from_float(0.5f));
     }
 
@@ -2543,6 +2555,24 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         debugf("audio fx split (cycles/chan-sample): harsh=%lu decode=%lu hwfx=%lu rest=%lu\n",
             cycles_per(p.px_harsh), cycles_per(p.px_decode),
             cycles_per(p.px_hwfx), cycles_per(p.st_fx));
+        debugf("audio synth census (primary tri/tilt/saw/square/pulse/organ/noise/phaser): %lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu\n",
+            (unsigned long)p.synthInstrument[0],
+            (unsigned long)p.synthInstrument[1],
+            (unsigned long)p.synthInstrument[2],
+            (unsigned long)p.synthInstrument[3],
+            (unsigned long)p.synthInstrument[4],
+            (unsigned long)p.synthInstrument[5],
+            (unsigned long)p.synthInstrument[6],
+            (unsigned long)p.synthInstrument[7]);
+        debugf("audio synth census (detune tri/tilt/saw/square/pulse/organ/noise/phaser): %lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu\n",
+            (unsigned long)p.synthDetune[0],
+            (unsigned long)p.synthDetune[1],
+            (unsigned long)p.synthDetune[2],
+            (unsigned long)p.synthDetune[3],
+            (unsigned long)p.synthDetune[4],
+            (unsigned long)p.synthDetune[5],
+            (unsigned long)p.synthDetune[6],
+            (unsigned long)p.synthDetune[7]);
 #endif
         uint32_t const denom = total ? total : 1;
         debugf("audio stages (%% of measured): state=%lu%% synth=%lu%% reverb=%lu%% filter=%lu%% stage=%lu%%\n",
@@ -2844,8 +2874,9 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 // whose own body is several kilobytes. A fixed-window ares sweep of the saved
 // ld45 replay selected the waveform phase originally reached with 10752 bytes:
 // versus the old 888-byte phase it reduced modeled fill cycles by 18.7% and I$
-// misses by 85.3%. The shipping reservation is now 10144 bytes to retain that
-// same phase after the fast-div layout spacer. The complementary tail in
+// misses by 85.3%. The shipping reservation is now 9696 bytes to retain that
+// same phase after the fast-div spacer, compact state helper, and cold phaser
+// split. The complementary tail in
 // synth.cpp keeps later text and data at a constant cache phase while this
 // front reservation moves the oscillator. It runs only once during RSP
 // initialization; its purpose is the link placement of the hot function that
@@ -2853,7 +2884,7 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_pad() {
 #ifndef FAKE08_AUDIO_ICACHE_PAD
-#define FAKE08_AUDIO_ICACHE_PAD 10144
+#define FAKE08_AUDIO_ICACHE_PAD 9696
 #endif
 #define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
 #define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)

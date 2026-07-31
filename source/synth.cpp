@@ -303,6 +303,16 @@ static fixed16_t tilted_saw_fixed(fixed16_t t, tilted_saw_shape const &shape)
 static constexpr fixed16_t recip_of_nine = fixed16_recip(fixed16_from_int(9));
 static constexpr fixed16_t recip_of_six = fixed16_recip(fixed16_from_int(6));
 
+// Phaser is the only fixed waveform that can call another function: the
+// first use initializes its 64-entry key-ratio table. Keeping that path in
+// waveform_fixed makes GCC give *every* oscillator call a 120-byte frame and
+// spill ten callee-save registers, even though the other seven instruments
+// are leaves. It also expands their shared I$ footprint on the VR4300.
+//
+// The compiler emits this called helper just ahead of waveform_fixed; the N64
+// front reservation accounts for it so the hot entry retains its measured
+// cache color. ld45's replay census sees no phaser calls, but this remains the
+// exact portable implementation for carts that use it.
 fixed16_t synth::waveform_fixed(fixed_synth_param &params)
 {
     fixed16_t advance = params.phi;
@@ -420,27 +430,43 @@ fixed16_t synth::waveform_fixed(fixed_synth_param &params)
             return ret;
         }
         case INST_PHASER:
-        {   // sum of two triangle waves with a slightly different frequency
-            ret = fixed16_from_int(2) - fixed16_abs(fixed16_mul(fixed16_from_int(8), t) - fixed16_from_int(4));
-
-            fixed16_t t2 = fixed16_frac(fixed16_mul(advance, phaser_ratio_fixed(params.key)));
-            ret += FIXED16_ONE - fixed16_abs(fixed16_mul(fixed16_from_int(4), t2) - fixed16_from_int(2));
-
-            if (buzz)
-            {
-                // original triangle has freq 1, 3, 5, 7, 9 ...
-                // add waves at 2, 6, 10, 14
-                fixed16_t t3 = fixed16_frac(fixed16_mul(advance, fixed16_from_int(2)) + half);
-                ret += fixed16_from_float(0.25f) - fixed16_abs(t3 - half);
-                // add waves at 4, 12, 20, 28
-                fixed16_t t4 = fixed16_frac(fixed16_mul(advance, fixed16_from_int(4)));
-                ret += fixed16_from_float(0.125f) - fixed16_abs(fixed16_mul(half, t4) - fixed16_from_float(0.25f));
-            }
-            return fixed16_mul(ret, recip_of_six);
-        }
+            return waveform_phaser_fixed(params, advance, t, buzz);
     }
 
     return 0;
+}
+
+__attribute__((noinline))
+fixed16_t synth::waveform_phaser_fixed(fixed_synth_param &params,
+                                       fixed16_t advance, fixed16_t t,
+                                       bool buzz)
+{
+    // Sum of two triangle waves with a slightly different frequency.
+    fixed16_t ret = fixed16_from_int(2)
+        - fixed16_abs(fixed16_mul(fixed16_from_int(8), t)
+                      - fixed16_from_int(4));
+
+    fixed16_t const t2 = fixed16_frac(
+        fixed16_mul(advance, phaser_ratio_fixed(params.key)));
+    ret += FIXED16_ONE
+        - fixed16_abs(fixed16_mul(fixed16_from_int(4), t2)
+                      - fixed16_from_int(2));
+
+    if (buzz)
+    {
+        fixed16_t const half = fixed16_from_float(0.5f);
+        // Original triangle has freq 1, 3, 5, 7, 9 ...; add waves at
+        // 2, 6, 10, 14 and at 4, 12, 20, 28.
+        fixed16_t const t3 = fixed16_frac(
+            fixed16_mul(advance, fixed16_from_int(2)) + half);
+        ret += fixed16_from_float(0.25f) - fixed16_abs(t3 - half);
+        fixed16_t const t4 = fixed16_frac(
+            fixed16_mul(advance, fixed16_from_int(4)));
+        ret += fixed16_from_float(0.125f)
+            - fixed16_abs(fixed16_mul(half, t4)
+                          - fixed16_from_float(0.25f));
+    }
+    return fixed16_mul(ret, recip_of_six);
 }
 
 } // namespace z8
@@ -449,22 +475,22 @@ fixed16_t synth::waveform_fixed(fixed_synth_param &params)
 // Complete the cache-color sweep window opened by
 // n64_audio_icache_color_pad() at the end of Audio.o.  The two reservations
 // have a constant combined size, so changing the front pad moves synth.o in
-// the I$ without also moving later text/data through the D$. 17204 is
-// deliberate: together with the steady-note section growth, the fast-div
-// spacer, Fill's smaller fade path, and the compact state helper, the complete
-// window is still exactly one 16 KiB cache period larger than the historical
-// 888-byte-only layout.
+// the I$ without also moving later text/data through the D$. 17396 is
+// deliberate: it absorbs the cold-phaser split's net text shrink in addition
+// to the steady-note section growth, fast-div spacer, smaller fade path, and
+// compact state helper. The complete window is still exactly one 16 KiB cache
+// period larger than the historical 888-byte-only layout.
 // Thus the swept waveform and every downstream text/data section retain their
 // measured cache colors.
 #ifndef FAKE08_AUDIO_ICACHE_PAD
-#define FAKE08_AUDIO_ICACHE_PAD 10144
+#define FAKE08_AUDIO_ICACHE_PAD 9696
 #endif
 #define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
 #define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_tail() {
     __asm__ volatile(
-        ".space (17204 - "
+        ".space (17396 - "
         FAKE08_AUDIO_PAD_STRING(FAKE08_AUDIO_ICACHE_PAD) ")\n"
         ".global n64_audio_icache_color_tail_end\n"
         "n64_audio_icache_color_tail_end:\n");

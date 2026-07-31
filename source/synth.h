@@ -85,6 +85,11 @@ public:
     // every later fixture's samples and the expected values become an artifact
     // of the test order.
     static void seed_noise_fixed(uint32_t seed);
+
+private:
+    static fixed16_t waveform_phaser_fixed(fixed_synth_param &params,
+                                           fixed16_t advance, fixed16_t t,
+                                           bool buzz);
 };
 
 } // namespace z8

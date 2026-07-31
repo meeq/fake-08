@@ -154,9 +154,9 @@ endif
 # A complementary reservation at the end of synth.o keeps all later text and
 # data at a fixed cache phase, making this an I$ experiment rather than an
 # accidental I$ + D$ recoloring. The shipping default is the replay-swept
-# 10144-byte front reservation, adjusted to retain that swept waveform phase
-# after the fast-div spacer and compact state helper; pass another multiple of
-# 32 to re-sweep the VR4300's 16 KiB direct-mapped I$.
+# 9696-byte front reservation, adjusted to retain that swept waveform phase
+# after the fast-div spacer, compact state helper, and cold phaser split; pass
+# another multiple of 32 to re-sweep the VR4300's 16 KiB direct-mapped I$.
 # Every sweep arm must use a distinct BUILD_DIR because n64.mk does not track
 # command-line flag changes as object prerequisites.
 ifdef AUDIO_ICACHE_PAD
