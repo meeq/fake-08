@@ -154,8 +154,8 @@ endif
 # A complementary reservation at the end of synth.o keeps all later text and
 # data at a fixed cache phase, making this an I$ experiment rather than an
 # accidental I$ + D$ recoloring. The shipping default is the replay-swept
-# 9696-byte front reservation, adjusted to retain that swept waveform phase
-# after the fast-div spacer, compact state helper, and cold phaser split; pass
+# 9760-byte front reservation, adjusted to retain that swept waveform phase
+# after the arpeggio spacer, compact state helper, and cold phaser split; pass
 # another multiple of 32 to re-sweep the VR4300's 16 KiB direct-mapped I$.
 # Every sweep arm must use a distinct BUILD_DIR because n64.mk does not track
 # command-line flag changes as object prerequisites.
@@ -204,9 +204,10 @@ ifdef AUDIO_FASTDIV_PROBE
 N64_CFLAGS += -DFAKE08_AUDIO_FASTDIV_PROBE
 N64_CXXFLAGS += -DFAKE08_AUDIO_FASTDIV_PROBE
 else
-# Keep the non-executed spacer that compensates the shipping fast-div code
-# shrink. `used` reaches the assembler, while -u makes it a GC root at link.
-LDFLAGS += -u n64_audio_fastdiv_layout_pad
+# Root the dead spacer that preserves the replay-swept hot audio layout after
+# the arpeggio common-path shrink. `used` reaches the assembler; -u survives
+# section GC without adding an executed reference.
+LDFLAGS += -u n64_audio_arp_layout_pad
 endif
 
 # Paired timing for the compact ordinary-note state advance. Both arms are

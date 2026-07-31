@@ -6,10 +6,10 @@
  * into a conflict, so fail the link instead of shipping an unprofiled phase.
  * Explicit sweep and observer builds bypass this contract in the Makefile.
  */
-ASSERT((n64_audio_fastdiv_layout_pad & 0x3fff) == 0x07e0,
-       "audio fast-div spacer moved; re-profile, do not normalize");
 ASSERT((_ZN5Audio22update_sfx_state_fixedER15sfx_state_fixedRN2z817fixed_synth_paramEllbbbl & 0x3fff) == 0x0840,
        "audio state update I-cache color changed; re-profile, do not normalize");
+ASSERT((n64_audio_arp_layout_pad & 0x3fff) == 0x07a0,
+       "audio arp spacer moved; re-profile, do not normalize");
 ASSERT((_ZN5Audio24advance_steady_sfx_fixedER15sfx_state_fixedRN2z817fixed_synth_paramEb & 0x3fff) == 0x0e20,
        "audio steady-state helper I-cache color changed; re-profile, do not normalize");
 ASSERT((_ZN5Audio20FillAudioBufferFixedEPvjj & 0x3fff) == 0x0f00,
@@ -22,5 +22,9 @@ ASSERT((_ZN2z85synth14waveform_fixedERNS_17fixed_synth_paramE & 0x3fff) == 0x34c
        "audio waveform I-cache color changed; re-profile, do not normalize");
 ASSERT((n64_audio_icache_color_tail & 0x3fff) == 0x3a80,
        "audio fixed-window tail moved; re-profile, do not normalize");
-ASSERT((n64_audio_icache_color_tail_end & 0x3fff) == 0x1894,
-       "audio fixed-window size changed; downstream code/data moved");
+ASSERT((n64_audio_icache_color_tail_end & 0x3fff) == 0x17b4,
+       "audio fixed-window reservation changed; downstream code/data moved");
+ASSERT((init_arp_cache & 0x3fff) == 0x17c0,
+       "audio arp initializer moved; downstream code/data moved");
+ASSERT((_Z10panic_hookP9lua_State & 0x3fff) == 0x18a0,
+       "post-audio text moved; code/data layout is no longer matched");

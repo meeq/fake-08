@@ -148,8 +148,9 @@ struct sfx_note_cache {
     int speed = 1;
 
     // Derived from the note itself. base_freq is before the effect and before
-    // the half-rate halving; freq/phi_step are the finished values, valid only
-    // when fx is FX_NO_EFFECT.
+    // the half-rate halving; freq/phi_step are the finished values when fx is
+    // FX_NO_EFFECT. Arpeggios reuse those three otherwise-dead fields for
+    // their rate multiplier, selected frequency, and next offset threshold.
     int fx = 0;
     uint8_t key = 0;
     uint8_t instrument = 0;

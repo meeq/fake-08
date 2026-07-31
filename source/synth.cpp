@@ -10,7 +10,7 @@
 //  See http://www.wtfpl.net/ for more details.
 //
 
-#include "synth.h"
+#include "Audio.h"
 
 #include <cmath>     // std::fabs, std::fmod, std::exp2
 #include <cstdlib>   // rand
@@ -475,22 +475,28 @@ fixed16_t synth::waveform_phaser_fixed(fixed_synth_param &params,
 // Complete the cache-color sweep window opened by
 // n64_audio_icache_color_pad() at the end of Audio.o.  The two reservations
 // have a constant combined size, so changing the front pad moves synth.o in
-// the I$ without also moving later text/data through the D$. 17396 is
+// the I$ without also moving later text/data through the D$. 17236 is
 // deliberate: it absorbs the cold-phaser split's net text shrink in addition
-// to the steady-note section growth, fast-div spacer, smaller fade path, and
-// compact state helper. The complete window is still exactly one 16 KiB cache
-// period larger than the historical 888-byte-only layout.
+// to the steady-note section growth, arpeggio spacer, smaller fade path, and
+// compact state helper; the cold initializer below occupies the remainder.
+// The complete window is still exactly one 16 KiB cache period larger than the
+// historical 888-byte-only layout.
 // Thus the swept waveform and every downstream text/data section retain their
 // measured cache colors.
 #ifndef FAKE08_AUDIO_ICACHE_PAD
-#define FAKE08_AUDIO_ICACHE_PAD 9696
+#define FAKE08_AUDIO_ICACHE_PAD 9760
 #endif
 #define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
 #define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_tail() {
     __asm__ volatile(
-        ".space (17396 - "
+        // The cold arpeggio initializer below occupies the 0xe0-byte slot
+        // removed here (including link alignment), so later text/data do not
+        // move. The 0xa0 constant adjustment combines with the default pad's
+        // +0x40 compensation for Audio.o's smaller fill body and section
+        // alignment to reserve the helper's full 0xe0-byte link slot.
+        ".space (17236 - "
         FAKE08_AUDIO_PAD_STRING(FAKE08_AUDIO_ICACHE_PAD) ")\n"
         ".global n64_audio_icache_color_tail_end\n"
         "n64_audio_icache_color_tail_end:\n");
@@ -498,3 +504,47 @@ void n64_audio_icache_color_tail() {
 #undef FAKE08_AUDIO_PAD_STRING
 #undef FAKE08_AUDIO_PAD_STRING_INNER
 #endif
+
+// Rare arpeggio-note initialization is deliberately kept out of Audio.cpp's
+// hot state/update cluster. The selected phase changes at no more than 60 Hz;
+// the per-sample path can reuse these three otherwise-dead memo fields until
+// the next integer threshold.
+#if defined(__N64__)
+extern "C" fixed16_t n64_audio_key_to_freq_fixed(int key);
+#define ARP_INIT_ATTR __attribute__((noinline, optimize("Os"), aligned(1)))
+#else
+#define ARP_INIT_ATTR __attribute__((noinline))
+#endif
+
+extern "C" ARP_INIT_ATTR
+void init_arp_cache(const struct sfx& sfx_data,
+                    sfx_note_cache& memo,
+                    int note_id, fixed16_t offset)
+{
+    // The four possible m*7.5 values are integral. Spell them directly so
+    // N64 needs neither a float conversion nor a new .sdata constant.
+    int const m75_int = memo.speed <= 8
+        ? (memo.fx == FX_ARP_FAST ? 60 : 30)
+        : (memo.fx == FX_ARP_FAST ? 30 : 15);
+    // m75 is an integer, so fixed16_mul(m75<<16, offset) is exactly this
+    // ordinary product. The note rebuild keeps offset within PICO-8's 32-note
+    // domain, making the product comfortably fit in signed 32 bits.
+    fixed16_t const numerator = m75_int * offset;
+    int const n = numerator / memo.offset_per_second;
+    int const arp_note = (note_id & ~3) | (n & 3);
+    memo.base_freq = m75_int;
+#if defined(__N64__)
+    memo.freq =
+        n64_audio_key_to_freq_fixed(sfx_data.notes[arp_note].getKey());
+#else
+    memo.freq = fixed16_from_float(
+        440.f * std::exp2(((float)sfx_data.notes[arp_note].getKey() - 33.f)
+                         / 12.f));
+#endif
+    // Smallest offset for which m75_int*offset reaches the next quotient.
+    // This ceil-div is paid only at a phase transition, not per sample.
+    int const next_numerator = (n + 1) * memo.offset_per_second;
+    memo.phi_step = (next_numerator + m75_int - 1) / m75_int;
+}
+
+#undef ARP_INIT_ATTR

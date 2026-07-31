@@ -701,6 +701,14 @@ static fixed16_t key_to_freq_fixed(int key)
     return lut[key];
 }
 
+#if defined(__N64__)
+// Give the cold synth-side arpeggio initializer a zero-byte alias for the
+// existing private lookup. Keeping the implementation private preserves the
+// compiler's established hot Audio.o code generation and cache colors.
+__asm__(".global n64_audio_key_to_freq_fixed\n"
+        "n64_audio_key_to_freq_fixed = _ZL17key_to_freq_fixedi\n");
+#endif
+
 int16_t Audio::getCurrentSfxId(int channel){
     return _audioState._sfxChannels[channel].main_sfx.sfx;
 }
@@ -1026,6 +1034,14 @@ void Audio::update_sfx_state(sfx_state& cur_sfx, z8::synth_param& new_synth,
 // Rebuilds the note memo (see sfx_note_cache in Audio.h). Everything here was
 // previously redone for every channel of every sample; it only actually
 // changes when the note index does.
+//
+// The arpeggio cache's phase-transition work lives beside the cold waveform
+// code in synth.cpp. On N64 the helper consumes part of the existing I-cache
+// tail reservation, keeping every subsequent code/data address fixed.
+extern "C" void init_arp_cache(const struct sfx& sfx_data,
+                               sfx_note_cache& memo,
+                               int note_id, fixed16_t offset);
+
 void Audio::rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_in_range,
                                fixed16_t freq_factor, fixed16_t length, bool is_music,
                                bool half_rate, int32_t rate_denom)
@@ -1113,6 +1129,15 @@ void Audio::rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_
     // from the offset's fractional part on each sample.
     memo.freq = half_rate ? fixed16_mul(memo.base_freq, fixed16_from_float(0.5f)) : memo.base_freq;
     memo.phi_step = fixed16_div_int(memo.freq, rate_denom);
+
+    if (memo.fx == FX_ARP_FAST || memo.fx == FX_ARP_SLOW)
+        // Arpeggios select a new note only a few dozen times per second, but
+        // the old effect path selected the rate, multiplied, divided, and
+        // looked that note up at 22,050 Hz.
+        // Effect notes do not use base_freq/freq/phi_step after rebuild, so
+        // reuse those fields for rate multiplier/current frequency/next
+        // offset threshold without growing the 8 KiB-contended channel state.
+        init_arp_cache(sfx_data, memo, note_id, cur_sfx.offset);
 }
 
 // Keep the effect machinery out of update_sfx_state_fixed's common path.
@@ -1123,7 +1148,7 @@ void Audio::rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_
 static __attribute__((noinline))
 void apply_sfx_effect_fixed(const struct sfx& sfx_data,
                             sfx_state_fixed& cur_sfx,
-                            const sfx_note_cache& memo,
+                            sfx_note_cache& memo,
                             int note_id, fixed16_t offset,
                             bool half_rate, int32_t rate_denom,
                             z8::fixed_synth_param& new_synth)
@@ -1172,24 +1197,12 @@ void apply_sfx_effect_fixed(const struct sfx& sfx_data,
     case FX_ARP_FAST:
     case FX_ARP_SLOW:
     {
-        // PICO-8 iterates over groups of four notes. Speeds <= 8 halve the
-        // fast/slow arpeggio periods from 4/8 to 2/4.
-        int const m =
-            (memo.speed <= 8 ? 32 : 16) / (fx == FX_ARP_FAST ? 4 : 8);
-        fixed16_t const m75 = fixed16_from_float((float)m * 7.5f);
-        fixed16_t const numerator = fixed16_mul(m75, offset);
-        // We only consume floor(val), not its Q16.16 fraction. For positive
-        // values (the entire SFX-offset domain):
-        //
-        // floor(((numerator << 16) / denominator) / 65536)
-        //     == floor(numerator / denominator)
-        //
-        // The old spelling forced a 64-bit ddiv on VR4300 and then threw its
-        // fractional result away. This plain quotient is bit-identical for
-        // the selected arp note and uses the much cheaper 32-bit divide.
-        int const n = numerator / memo.offset_per_second;
-        int const arp_note = (note_id & ~3) | (n & 3);
-        freq = key_to_freq_fixed(sfx_data.notes[arp_note].getKey());
+        // The cold helper caches the first offset at which the selected arp
+        // phase changes. Ordinary samples now need only this compare; rate
+        // selection, multiply, divide, and note lookup run at <= 60 Hz.
+        if (offset >= memo.phi_step)
+            init_arp_cache(sfx_data, memo, note_id, offset);
+        freq = memo.freq;
         break;
     }
     }
@@ -1211,14 +1224,13 @@ void apply_sfx_effect_fixed(const struct sfx& sfx_data,
 }
 
 #if defined(__N64__) && !defined(FAKE08_AUDIO_FASTDIV_PROBE)
-// The positive divide shrinks apply_sfx_effect_fixed by exactly 0x60 bytes.
-// Restore that space outside every execution path so the established relative
-// I-cache placement of the following audio state/update code does not become a
-// compiler-layout lottery. The linker contract below catches toolchain drift.
+// The offset-threshold arpeggio path shrinks the effect helper by 0xa0 bytes.
+// Keep that win without recoloring the following hot updater/fill cluster;
+// this dead reservation occupies the retired instructions instead.
 extern "C" __attribute__((used, noinline, aligned(1)))
-void n64_audio_fastdiv_layout_pad()
+void n64_audio_arp_layout_pad()
 {
-    __asm__ volatile(".space 0x58\n");
+    __asm__ volatile(".space 0x98\n");
 }
 #endif
 
@@ -2904,8 +2916,8 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 // whose own body is several kilobytes. A fixed-window ares sweep of the saved
 // ld45 replay selected the waveform phase originally reached with 10752 bytes:
 // versus the old 888-byte phase it reduced modeled fill cycles by 18.7% and I$
-// misses by 85.3%. The shipping reservation is now 9696 bytes to retain that
-// same phase after the fast-div spacer, compact state helper, and cold phaser
+// misses by 85.3%. The shipping reservation is now 9760 bytes to retain that
+// same phase after the arpeggio spacer, compact state helper, and cold phaser
 // split. The complementary tail in
 // synth.cpp keeps later text and data at a constant cache phase while this
 // front reservation moves the oscillator. It runs only once during RSP
@@ -2914,7 +2926,7 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_pad() {
 #ifndef FAKE08_AUDIO_ICACHE_PAD
-#define FAKE08_AUDIO_ICACHE_PAD 9696
+#define FAKE08_AUDIO_ICACHE_PAD 9760
 #endif
 #define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
 #define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)
