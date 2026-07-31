@@ -16,6 +16,8 @@ ASSERT((_ZN5Audio20FillAudioBufferFixedEPvjj & 0x3fff) == 0x0f00,
        "audio fill I-cache color changed; re-profile, do not normalize");
 ASSERT((_ZN5Audio22get_synth_sample_fixedERN2z817fixed_synth_paramEl & 0x3fff) == 0x0b00,
        "audio synth helper I-cache color changed; re-profile, do not normalize");
+ASSERT((n64_audio_detune_layout_pad & 0x3fff) == 0x0e00,
+       "audio detune spacer moved; re-profile, do not normalize");
 ASSERT((_ZN2z85synth14waveform_fixedERNS_17fixed_synth_paramE & 0x3fff) == 0x34c0,
        "audio waveform I-cache color changed; re-profile, do not normalize");
 ASSERT((n64_audio_icache_color_tail & 0x3fff) == 0x3a80,

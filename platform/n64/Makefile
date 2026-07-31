@@ -169,6 +169,7 @@ endif
 # that would perturb AudioRsp.o's own I-cache phase.
 ifndef AUDIO_PROBE
 LDFLAGS += --undefined=n64_audio_icache_color_tail
+LDFLAGS += --undefined=n64_audio_detune_layout_pad
 endif
 
 # Lock the measured shipping phase. Observer builds change Audio.o, explicit

@@ -1309,12 +1309,21 @@ bool Audio::update_sfx_state_fixed(sfx_state_fixed& cur_sfx, z8::fixed_synth_par
         && memo.base_volume > 0;
 }
 
+// filters/8 is only five bits. Pack its repeating mod-3 detune result into
+// two bits per value so the per-sample path is a variable shift and mask,
+// not GCC's long multiply/shift sequence for `(filters / 8) % 3`.
+static inline uint8_t filter_detune(uint8_t filters)
+{
+    constexpr uint64_t packed = UINT64_C(0x4924924924924924);
+    return (uint8_t)((packed >> ((filters >> 3) * 2)) & 3u);
+}
+
 float Audio::get_synth_sample(z8::synth_param& params)
 {
     // Play note
     float waveform = z8::synth::waveform(params);
 
-    uint8_t detune = (params.filters / 8) % 3;
+    uint8_t detune = filter_detune(params.filters);
     if (detune != 0 && params.instrument != z8::synth::INST_NOISE)
     {
         // detune is a second wave slightly offset
@@ -1353,6 +1362,16 @@ float Audio::get_synth_sample(z8::synth_param& params)
 fixed16_t Audio::get_synth_sample_fixed(z8::fixed_synth_param& params,
                                         fixed16_t master_gain)
 {
+#if defined(__N64__) && !defined(FAKE08_AUDIO_DETAIL_PROBE)
+    // Split the 0x40-byte detune saving around this body. This branch shifts
+    // the wrapper's working set by one I$ line while the unreachable tail pad
+    // below keeps every following function at its established address.
+    __asm__ volatile(
+        "b 1f\n"
+        "nop\n"
+        ".space 0x18\n"
+        "1:\n");
+#endif
 #if defined(__N64__) && defined(FAKE08_AUDIO_DETAIL_PROBE)
     if (s_audioStageSampling && params.instrument < 8)
         s_audioStageProfile.synthInstrument[params.instrument]++;
@@ -1360,7 +1379,7 @@ fixed16_t Audio::get_synth_sample_fixed(z8::fixed_synth_param& params,
     // Play note
     fixed16_t waveform = z8::synth::waveform_fixed(params);
 
-    uint8_t detune = (params.filters / 8) % 3;
+    uint8_t detune = filter_detune(params.filters);
     if (detune != 0 && params.instrument != z8::synth::INST_NOISE)
     {
         // detune is a second wave slightly offset
@@ -1394,6 +1413,17 @@ fixed16_t Audio::get_synth_sample_fixed(z8::fixed_synth_param& params,
 
     return fixed16_clamp(fixed16_mul(waveform, volume), -FIXED16_ONE, FIXED16_ONE);
 }
+
+#if defined(__N64__) && !defined(FAKE08_AUDIO_DETAIL_PROBE)
+// filter_detune recovers 0x40 bytes from the fixed synth wrapper. Keep that
+// space as unreachable text so the steady helper, fill loop, oscillator, and
+// every downstream section retain their replay-swept cache colors.
+extern "C" __attribute__((used, noinline, aligned(1)))
+void n64_audio_detune_layout_pad()
+{
+    __asm__ volatile(".space 0x18\n");
+}
+#endif
 
 void Audio::FillAudioBuffer(void *audioBuffer, size_t offset, size_t size){
     if (audioBuffer == nullptr) {
