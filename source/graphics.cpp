@@ -69,6 +69,20 @@ uint8_t* Graphics::GetScreenPaletteMap(){
 	return _memory->drawState.screenPaletteMap;
 }
 
+#if defined(__N64__) && defined(FAKE08_LUA_GFX_ICACHE_PAD)
+// Sweep only the blitters' VR4300 I-cache color. The equal-and-opposite tail
+// after copyStretchSpriteToScreen holds all subsequent functions and data at
+// identical addresses, so a timing delta cannot come from moving some other
+// hot subsystem. These functions are link roots but are never called.
+#define FAKE08_GFX_PAD_STRING_INNER(x) #x
+#define FAKE08_GFX_PAD_STRING(x) FAKE08_GFX_PAD_STRING_INNER(x)
+extern "C" __attribute__((noinline, used))
+void n64_lua_gfx_icache_pad() {
+	__asm__ volatile(
+		".space " FAKE08_GFX_PAD_STRING(FAKE08_LUA_GFX_ICACHE_PAD) "\n");
+}
+#endif
+
 //start helper methods
 //based on tac08 implementation of blitter()
 void Graphics::copySpriteToScreen(
@@ -440,6 +454,20 @@ void Graphics::copyStretchSpriteToScreen(
 		}
 	}
 }
+
+#if defined(__N64__) && defined(FAKE08_LUA_GFX_ICACHE_PAD)
+extern "C" __attribute__((noinline, used))
+void n64_lua_gfx_icache_tail() {
+	__asm__ volatile(
+		// The two noinline spacer functions contribute 32 bytes of prologue/
+		// return code in total. Reserve 16 KiB including that code so every
+		// downstream symbol keeps its original direct-mapped cache color.
+		".space (16352 - "
+		FAKE08_GFX_PAD_STRING(FAKE08_LUA_GFX_ICACHE_PAD) ")\n");
+}
+#undef FAKE08_GFX_PAD_STRING
+#undef FAKE08_GFX_PAD_STRING_INNER
+#endif
 
 void Graphics::swap(int *x, int *y) {
 	int temp;
@@ -2062,4 +2090,3 @@ std::tuple<uint8_t, uint8_t> Graphics::cursor(int x, int y, uint8_t col) {
 
 	return this->cursor(x, y);
 }
-

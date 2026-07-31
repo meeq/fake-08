@@ -90,13 +90,16 @@ N64_CXXFLAGS += -DLUA_NOHOOKS
 #   PROFILE=1  splits Step() into interpreter / C-API / GC and attributes the
 #              C-API share per PICO-8 function. Costs two clock reads and a
 #              hash probe per C call.
-#   PROFILE=2  as 1, plus the per-opcode histogram (an increment in
-#              luaV_execute's hottest path).
+#   PROFILE=2  as 1, plus per-opcode and per-Lua-prototype histograms
+#              (source line ranges identify hot cart entity/update loops).
 #   PROFILE=3  statistical PC sampling of Step(), which subdivides the `vm`
 #              share by function -- resolve the dump with tools/pcprof.py.
 #              Deliberately does NOT enable the level-1 timers: they cost
 #              enough (~7% of Step on a call-heavy cart) to appear in their
 #              own profile as a top-five entry.
+#   PROFILE=4  interval timing and exact opcode/C-call totals only. This is the
+#              low-disturbance arm for matched layout sweeps: no per-C-call
+#              clocks, opcode histogram, or sampling interrupt.
 #
 # NOTE make does not track flag changes, so switching PROFILE levels -- or
 # turning it off -- needs a `make clean` first, or you get a ROM whose object
@@ -107,7 +110,7 @@ N64_CXXFLAGS += -DLUA_PROFILE
 ifeq ($(PROFILE),3)
 N64_CFLAGS += -DLUA_PROFILE_PC
 N64_CXXFLAGS += -DLUA_PROFILE_PC
-else
+else ifneq ($(PROFILE),4)
 N64_CFLAGS += -DLUA_PROFILE_CAPI
 N64_CXXFLAGS += -DLUA_PROFILE_CAPI
 endif
@@ -115,6 +118,33 @@ ifeq ($(PROFILE),2)
 N64_CFLAGS += -DLUA_PROFILE_OPCODES
 N64_CXXFLAGS += -DLUA_PROFILE_OPCODES
 endif
+endif
+
+# Restrict Lua profiling to an exact deterministic-replay poll interval. This
+# avoids smearing a short pathological scene across the default 128-PICO-frame
+# buckets. Both values are controller-poll ordinals from a REPLAY build;
+# PROFILE_F is inclusive and PROFILE_F+PROFILE_N is exclusive.
+ifdef PROFILE_F
+ifndef PROFILE_N
+$(error PROFILE_F requires PROFILE_N)
+endif
+ifndef REPLAY
+$(error PROFILE_F/PROFILE_N require REPLAY=1)
+endif
+N64_CFLAGS += -DFAKE08_LUA_PROFILE_REPLAY_F=$(PROFILE_F) -DFAKE08_LUA_PROFILE_REPLAY_N=$(PROFILE_N)
+N64_CXXFLAGS += -DFAKE08_LUA_PROFILE_REPLAY_F=$(PROFILE_F) -DFAKE08_LUA_PROFILE_REPLAY_N=$(PROFILE_N)
+else ifdef PROFILE_N
+$(error PROFILE_N requires PROFILE_F)
+endif
+
+# Matched cache-color sweep for the two sprite blitters that alternate with
+# luaV_execute during spr()/sspr(). A complementary tail keeps every later
+# text/data address identical across arms; compare PAD=0 against other values,
+# never against a normal build that lacks the fixed 16 KiB observer window.
+ifdef LUA_GFX_ICACHE_PAD
+N64_CXXFLAGS += -DFAKE08_LUA_GFX_ICACHE_PAD=$(LUA_GFX_ICACHE_PAD)
+LDFLAGS += --undefined=n64_lua_gfx_icache_pad
+LDFLAGS += --undefined=n64_lua_gfx_icache_tail
 endif
 
 # `make AUDIO_STRESS=1` forces both dampen stages on, ramping per sample and
@@ -173,9 +203,10 @@ LDFLAGS += --undefined=n64_audio_detune_layout_pad
 endif
 
 # Lock the measured shipping phase. Observer builds change Audio.o, explicit
-# AUDIO_ICACHE_PAD builds are sweep arms, and AUDIO_PROBE removes the window;
-# all three must remain free to link at deliberately different addresses.
-ifeq ($(strip $(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
+# AUDIO_ICACHE_PAD builds are sweep arms, AUDIO_PROBE removes the window, and
+# PROFILE instruments unrelated hot text; all must remain free to link at
+# deliberately different addresses. Shipping builds still enforce the lock.
+ifeq ($(strip $(PROFILE)$(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
 LDFLAGS += -T$(CURDIR)/audio_icache_layout.ld
 endif
 

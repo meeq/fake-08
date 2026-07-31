@@ -1183,6 +1183,42 @@ TEST_CASE("count on a non-table returns nil") {
     delete host;
 }
 
+// foreach used to compose all()'s closure iterator. Keep the direct-loop
+// replacement pinned to the mutation behavior carts rely on: deleting the
+// current item shifts the next item into the same slot, so it must not be
+// skipped, while items appended by the callback are still visited.
+TEST_CASE("foreach preserves PICO-8 list mutation semantics") {
+    Host* host = new Host();
+    Vm* vm = new Vm(host);
+
+    vm->LoadCart("cartparsetest.p8");
+    vm->vm_run();
+    vm->Step();
+
+    bool ok = vm->ExecuteLua(
+        "function foreachtest()\n"
+        " local src={1,2,3,4}\n"
+        " local seen={}\n"
+        " foreach(src,function(v)\n"
+        "  add(seen,v)\n"
+        "  if v==2 then del(src,v) end\n"
+        "  if v==4 then add(src,5) end\n"
+        " end)\n"
+        " local empty_calls=0\n"
+        " foreach(nil,function() empty_calls+=1 end)\n"
+        " foreach({},nil)\n"
+        " return #seen==5 and seen[1]==1 and seen[2]==2\n"
+        "  and seen[3]==3 and seen[4]==4 and seen[5]==5\n"
+        "  and empty_calls==0\n"
+        "end\n",
+        "foreachtest");
+    CHECK(ok);
+
+    vm->CloseCart();
+    delete vm;
+    delete host;
+}
+
 // snekburd's installer cart fills general-use memory (0x8000+, which
 // PicoRam::Reset deliberately leaves alone across load()) and then jumps
 // back to the hub with extcmd("breadcrumb"), which used to be a noop.

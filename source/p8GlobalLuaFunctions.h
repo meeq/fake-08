@@ -38,7 +38,17 @@ function all(c)
 end
 
 function foreach(c, f)
-     for v in all(c) do f(v) end
+    if (c==nil or #c==0) return
+    local i,prev = 1,nil
+    while (i<=#c) do
+        -- Preserve all()'s deletion semantics: advance only when the value
+        -- at the current index survived the callback. If del() shifted the
+        -- next value into this slot, visit that value before incrementing.
+        if (c[i]==prev) i+=1
+        while (i<=#c and c[i]==nil) i+=1
+        prev=c[i]
+        if (prev!=nil) f(prev)
+    end
 end
 
 -- Experimenting with count() on PICO-8 shows that it returns the number
@@ -770,5 +780,3 @@ end
 __z8_loop = cocreate(__z8_shell)
 
 )#";
-
-

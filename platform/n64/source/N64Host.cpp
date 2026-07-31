@@ -57,6 +57,13 @@ static const int kPicoScreenY = (240 - kPicoScreenSize) / 2;
 static const int kPicoCi4BufferSize = kPicoScreenSize * kPicoScreenSize / 2;
 static const int kDisplayBuffers = 2;
 alignas(8) static uint8_t s_ci4Buffer[kDisplayBuffers][kPicoCi4BufferSize];
+
+struct N64FrameUpload {
+    surface_t* display;
+    volatile bool busy;
+};
+
+static N64FrameUpload s_frameUploads[kDisplayBuffers] {};
 static unsigned s_ci4Slot = 0;
 
 // The 16-entry TLUT (screenPaletteMap+palette resolved down to one RGBA16
@@ -64,6 +71,17 @@ static unsigned s_ci4Slot = 0;
 alignas(8) static uint16_t s_tlut[16];
 alignas(8) static uint16_t s_tlutUpload[kDisplayBuffers][16];
 static bool s_tlutValid = false;
+
+// rdpq_detach_show protects the display surface until RDP finishes, but it
+// knows nothing about the separate CI4/TLUT buffers that supplied the texture.
+// Tie each upload slot to that same RDP-full callback so the CPU cannot rewrite
+// a texture while RDP is still loading it. The callback still presents the
+// framebuffer asynchronously, preserving CPU/RDP overlap.
+static void n64_frame_upload_done(void* arg) {
+    N64FrameUpload* upload = static_cast<N64FrameUpload*>(arg);
+    display_show(upload->display);
+    upload->busy = false;
+}
 
 // PICO-8's synth always mixes at a fixed 22050Hz (see source/Audio.cpp) --
 // libdragon's audio_init() plays back at whatever rate it's given, so no
@@ -492,15 +510,17 @@ InputState_t Host::scanInput() {
 void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMode) {
     (void)drawMode; // TODO(task 10): honor pause-menu shrink/rotate draw modes.
 
-    // Acquire the display surface before reusing its paired texture staging
-    // slot. rdpq_detach_show is asynchronous: with one CI4 buffer the CPU
-    // could start nibble-swapping frame N+1 while RDP was still DMA-reading
-    // frame N, producing horizontal motion tears. Two slots mirror the two
-    // display buffers; display_get's wait proves the slot from N-2 is no
-    // longer in flight before we overwrite it.
-    surface_t* disp = display_get();
     unsigned const slot = s_ci4Slot;
     s_ci4Slot = (s_ci4Slot + 1) % kDisplayBuffers;
+    N64FrameUpload* upload = &s_frameUploads[slot];
+    while (upload->busy) {
+        // This is only a back-pressure path. Normally two upload slots cover
+        // the RDP latency; yielding keeps VI/audio interrupts live if they do
+        // not. A blind round-robin was not a lifetime proof because display
+        // surfaces and upload buffers are independent resources.
+        wait_ms(1);
+    }
+    surface_t* disp = display_get();
 
     // Collapse screenPaletteMap+palette down to one RGBA16 color per nibble
     // value (16 entries total) -- the per-pixel version of this lookup that
@@ -538,6 +558,15 @@ void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMod
                | ((w >> 4) & 0x0f0f0f0f0f0f0f0full);
     }
 
+    // RDP addresses physical RDRAM; it is not coherent with the VR4300's
+    // write-back data cache. Without this, a moving image can be assembled
+    // from whichever 16-byte lines happened to have been evicted, which looks
+    // exactly like horizontal tearing on hardware. rdpq_tex_blit deliberately
+    // does not flush arbitrary surface buffers for the caller.
+    data_cache_hit_writeback(s_ci4Buffer[slot], kPicoCi4BufferSize);
+    if (tlutChanged)
+        data_cache_hit_writeback(s_tlutUpload[slot], sizeof(s_tlutUpload[slot]));
+
     surface_t ci4Surf = surface_make_linear(
         s_ci4Buffer[slot], FMT_CI4, kPicoScreenSize, kPicoScreenSize);
     rdpq_attach(disp, NULL);
@@ -551,7 +580,9 @@ void Host::drawFrame(uint8_t* picoFb, uint8_t* screenPaletteMap, uint8_t drawMod
 
     rdpq_tex_blit(&ci4Surf, kPicoScreenX, kPicoScreenY, NULL);
 
-    rdpq_detach_show();
+    upload->display = disp;
+    upload->busy = true;
+    rdpq_detach_cb(n64_frame_upload_done, upload);
 }
 
 #if defined(FAKE08_AUDIO_RATEPROBE)

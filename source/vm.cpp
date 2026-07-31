@@ -71,6 +71,10 @@ static fix32 vmInitialRandomSeed() {
 #include <profile.h>
 #include "../platform/n64/source/AudioRsp.h"
 
+#if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
+extern "C" volatile uint32_t g_n64_replay_poll;
+#endif
+
 #if defined(FAKE08_HEAPLOG)
 #include <malloc.h>
 #include <libdragon.h>
@@ -1091,6 +1095,11 @@ void Vm::GameLoop() {
     profile_register(kProfileAudio, "Audio", 1);
     #endif
 
+    #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
+    bool luaProfileStarted = false;
+    bool luaProfileFinished = false;
+    #endif
+
     while (_host->shouldRunMainLoop())
     {
         //shouldn't need to set this every frame
@@ -1113,7 +1122,29 @@ void Vm::GameLoop() {
         // consistent. profile.h's kProfileStep covers the same region but
         // isn't readable programmatically, so it stays as the cross-check
         // rather than the source of the ratios.
+        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        // The replay counter is the stable cross-build clock: gameplay gets
+        // slower in exactly the scene we need to compare, so wall time and
+        // broad PICO-frame buckets do not identify equivalent work. Counters
+        // outside the interval are harmless; reset at the first boundary and
+        // dump before one post-window opcode can enter the result.
+        uint32_t const luaProfileEnd =
+            FAKE08_LUA_PROFILE_REPLAY_F + FAKE08_LUA_PROFILE_REPLAY_N;
+        if (!luaProfileStarted &&
+            g_n64_replay_poll >= FAKE08_LUA_PROFILE_REPLAY_F) {
+            luaprof_reset();
+            luaProfileStarted = true;
+            debugf("lua replay profile: begin poll=%lu end=%lu\n",
+                   (unsigned long)g_n64_replay_poll,
+                   (unsigned long)luaProfileEnd);
+        }
+        bool const luaProfileThisStep =
+            luaProfileStarted && !luaProfileFinished &&
+            g_n64_replay_poll < luaProfileEnd;
+        if (luaProfileThisStep) luaprof_step_begin();
+        #else
         luaprof_step_begin();
+        #endif
 
         //update buttons needs to be callable from the cart, and also flip
         //it should update call the pico part of scanInput and set the values in memory
@@ -1121,7 +1152,11 @@ void Vm::GameLoop() {
         //UpdateAndDraw();
         Step();
 
+        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        if (luaProfileThisStep) luaprof_step_end();
+        #else
         luaprof_step_end();
+        #endif
 
         #if defined(__N64__)
         PROFILE_STOP(kProfileStep);
@@ -1130,10 +1165,20 @@ void Vm::GameLoop() {
         #if defined(LUA_PROFILE)
         // Dumped outside the kProfileStep region: debugf goes out over
         // ISViewer and is far too slow to charge to the thing being measured.
+        #if defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        if (luaProfileStarted && !luaProfileFinished &&
+            g_n64_replay_poll >= luaProfileEnd) {
+            debugf("lua replay profile: end poll=%lu\n",
+                   (unsigned long)g_n64_replay_poll);
+            luaprof_dump();
+            luaProfileFinished = true;
+        }
+        #else
         // 128 frames ~= 2s at 60fps, matching Audio.cpp's dump cadence -- long
         // enough that a single GC spike doesn't dominate a report, short
         // enough to see a cart's phases (title vs gameplay) separately.
         if (_picoFrameCount % 128 == 0) luaprof_dump();
+        #endif
         #endif
 
         #if defined(__N64__) && defined(FAKE08_HEAPLOG)

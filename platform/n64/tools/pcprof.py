@@ -6,7 +6,7 @@ dumps raw <bucket>:<hits> pairs over debugf, because the ROM carries no
 symbol table and shipping one would cost more RDRAM than the histogram it
 explains.  This resolves those pairs against the ELF the ROM was built from.
 
-    make PROFILE=1
+    make PROFILE=3
     ... capture a log from ares or sc64 ...
     platform/n64/tools/pcprof.py build/fake08.elf /tmp/run.log
 
@@ -192,7 +192,7 @@ def main():
     with (sys.stdin if a.log == "-" else open(a.log, errors="replace")) as f:
         dumps = parse(f)
     if not dumps:
-        sys.exit("no 'lua pcs:' dumps in that log -- was it built with PROFILE=1?")
+        sys.exit("no 'lua pcs:' dumps in that log -- was it built with PROFILE=3?")
 
     if a.sum:
         d = dict(dumps[0])
