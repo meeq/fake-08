@@ -69,6 +69,11 @@ namespace {
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
         uint32_t synthInstrument[8]; // primary oscillator calls by instrument
         uint32_t synthDetune[8];     // second oscillator calls by instrument
+        // Subset renderable by the current RSP waveform block: steady,
+        // built-in, non-detuned voices. Noise/phaser and detuned voices need
+        // state/phase support the block command does not carry yet.
+        uint32_t rspEligible[8];
+        uint32_t rspEligibleSegments;
 #endif
         uint32_t units;   // channel-samples actually profiled
         uint32_t calls;
@@ -76,6 +81,43 @@ namespace {
     AudioStageProfile s_audioStageProfile;
     bool s_audioStageSampling = false;
 }
+#if defined(__N64__) && defined(FAKE08_AUDIO_RSP_OSC) && !defined(FAKE08_AUDIO_OSC_KERNEL)
+namespace {
+    constexpr size_t kRspWaveCacheSamples = 256;
+    // Waveform-only values; gain and clamping remain in the CPU path so the
+    // cache can survive volume/fade changes without changing semantics.
+    alignas(16) fixed16_t s_rspWaveCache[4][kRspWaveCacheSamples];
+    size_t s_rspWaveCachePos[4] = {};
+    fixed16_t s_rspWaveCacheDphi[4] = {};
+    uint8_t s_rspWaveCacheInstrument[4] = {};
+    uint8_t s_rspWaveCacheFilters[4] = {};
+    bool s_rspWaveCacheValid[4] = {};
+    bool s_rspWavePrefetchPending[4] = {};
+}
+#endif
+#if defined(__N64__) && defined(FAKE08_AUDIO_OSC_KERNEL)
+namespace {
+    uint32_t s_rspOscKernelChunks = 0;
+    uint32_t s_rspOscKernelLanes = 0;
+    uint32_t s_rspOscKernelSamples = 0;
+
+    inline bool rsp_osc_kernel_supported(uint8_t instrument,
+                                         uint8_t filters) {
+        // SAW is the one buzz form with an RSP candidate: its two-cycle state
+        // is carried explicitly by the kernel.  The low effect bits other
+        // than buzz are consumed by the later fused effect chain, not by the
+        // waveform. Only detune requires a second oscillator and therefore
+        // remains CPU-owned.
+        constexpr uint64_t packedDetune = UINT64_C(0x4924924924924924);
+        uint8_t const detune =
+            (uint8_t)((packedDetune >> ((filters >> 3) * 2)) & 3u);
+        if (instrument == z8::synth::INST_SAW
+            || instrument == z8::synth::INST_PULSE)
+            return detune == 0;
+        return false;
+    }
+}
+#endif
 // Never samples a memo-off fill. FillAudioBufferFixed alternates g_audioMemo
 // per fill to A/B the note memo (see below), and the memo-off arm deliberately
 // rebuilds the note cache -- 32-note scan included -- on every channel-sample.
@@ -1882,10 +1924,34 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // lootslime holds all four channels idle permanently and was paying the
     // full ~280 cycles per channel-sample for it.
     bool settled[4] = {false, false, false, false};
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+    bool rspEligibleRun[4] = {false, false, false, false};
+#endif
 
     for (size_t base = 0; base < size; ){
     size_t chunk_len = std::min(kAudioChunk, size - base);
 #if defined(__N64__)
+    // Complete the previous chunk's queued oscillator run once, before its
+    // samples are needed. The wait overlaps the prior fused effect command
+    // and all CPU work between queue and this boundary.
+#if defined(FAKE08_AUDIO_RSP_OSC) && !defined(FAKE08_AUDIO_OSC_KERNEL)
+    for (int chan = 0; chan < 4; ++chan) {
+        if (s_rspWavePrefetchPending[chan]) {
+            s_rspWaveCacheValid[chan] = n64_audio_rsp_wait_waveform(
+                chan, s_rspWaveCache[chan], kRspWaveCacheSamples);
+            s_rspWavePrefetchPending[chan] = false;
+            s_rspWaveCachePos[chan] = 0;
+        }
+    }
+#endif
+#if defined(FAKE08_AUDIO_RSP_OSC) && !defined(FAKE08_AUDIO_OSC_KERNEL)
+    bool rspChunkEligible[4] = {true, true, true, true};
+#endif
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    N64AudioRspOscillatorLane rspOscLanes[4] = {};
+    int rspOscNote[4] = {-1, -1, -1, -1};
+    fixed16_t rspOscExpectedPhi[4] = {};
+#endif
     chunk_len = std::min(chunk_len, n64_audio_rsp_chunk_limit());
     N64AudioRspChunk rsp_chunk =
         n64_audio_rsp_begin_chunk(damp_f1, damp_f2);
@@ -2018,6 +2084,13 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             fixed16_t chan_reverb1_value, chan_reverb2_value, chan_damp1_value, chan_damp2_value;
 
             if (channel_idle && settled[chan]) {
+#if defined(__N64__) && defined(FAKE08_AUDIO_RSP_OSC) && !defined(FAKE08_AUDIO_OSC_KERNEL)
+                s_rspWaveCacheValid[chan] = false;
+                rspChunkEligible[chan] = false;
+#endif
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+                rspEligibleRun[chan] = false;
+#endif
                 // A settled idle channel has last_synth.filters == 0, so the
                 // memoised decode would only hand back four zeros; the hardware
                 // registers are the sole remaining way to force a pass on.
@@ -2051,15 +2124,135 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             if (state_fast)
             {
                 AUDIO_STAGE_MARK(st_custom);
+#if defined(__N64__) && defined(FAKE08_AUDIO_RSP_OSC) && !defined(FAKE08_AUDIO_OSC_KERNEL)
+                // The state machine has already advanced phi for this sample.
+                // Render a runway beginning at that exact phase, then keep
+                // consuming it until the next boundary invalidates the cache.
+                uint8_t const rspInst = last_synth.instrument;
+                uint8_t const rspFilters = last_synth.filters;
+                fixed16_t const rspDphi = channel_state.main_sfx.note_cache.phi_step;
+                bool const rspSupported =
+                    rspInst < z8::synth::INST_NOISE &&
+                    filter_detune(rspFilters) == 0 &&
+                    (rspFilters & ~uint8_t(0x4)) == 0;
+                if (!rspSupported) {
+                    s_rspWaveCacheValid[chan] = false;
+                    rspChunkEligible[chan] = false;
+                } else if (!s_rspWaveCacheValid[chan] ||
+                           s_rspWaveCachePos[chan] >= kRspWaveCacheSamples ||
+                           s_rspWaveCacheDphi[chan] != rspDphi ||
+                           s_rspWaveCacheInstrument[chan] != rspInst ||
+                           s_rspWaveCacheFilters[chan] != rspFilters) {
+                    // A runway is queued at the end of the preceding chunk.
+                    // If a boundary invalidated it, use the exact CPU oracle
+                    // for this sample and let the next chunk re-prime it.
+                    s_rspWaveCacheValid[chan] = false;
+                    rspChunkEligible[chan] = false;
+                }
+                if (s_rspWaveCacheValid[chan]) {
+                    fixed16_t const waveform =
+                        s_rspWaveCache[chan][s_rspWaveCachePos[chan]++];
+                    fixed16_t const volume = fixed16_mul(
+                        last_synth.volume,
+                        last_synth.is_music ? music_master_gain : sfx_master_gain);
+                    value = fixed16_clamp(fixed16_mul(waveform, volume),
+                                          -FIXED16_ONE, FIXED16_ONE);
+                } else {
+                    value = get_synth_sample_fixed(
+                        last_synth,
+                        last_synth.is_music
+                            ? music_master_gain : sfx_master_gain);
+                }
+#elif defined(__N64__) && defined(FAKE08_AUDIO_OSC_KERNEL)
+                // The state machine remains authoritative, but a steady
+                // deterministic oscillator no longer needs to execute the
+                // waveform on the VR4300.  A lane can stop partway through a
+                // chunk; its descriptor run length makes the RSP preserve the
+                // CPU fallback from that sample onward.
+                uint8_t const rspInst = last_synth.instrument;
+                uint8_t const rspFilters = last_synth.filters;
+                fixed16_t const rspDphi =
+                    channel_state.main_sfx.note_cache.phi_step;
+                fixed16_t const rspGain = fixed16_mul(
+                    last_synth.volume,
+                    last_synth.is_music
+                        ? music_master_gain : sfx_master_gain);
+                bool rspOscSample = false;
+                if (channel_state.fade <= 0
+                    && rsp_osc_kernel_supported(rspInst, rspFilters)) {
+                    if (k == 0) {
+                        rspOscLanes[chan].phi = last_synth.phi;
+                        rspOscLanes[chan].dphi = rspDphi;
+                        rspOscLanes[chan].gain = rspGain;
+                        rspOscLanes[chan].instrument = rspInst;
+                        rspOscLanes[chan].filters = rspFilters;
+                        rspOscLanes[chan].samples = 1;
+                        rspOscNote[chan] =
+                            channel_state.main_sfx.note_cache.note_id;
+                        rspOscExpectedPhi[chan] =
+                            last_synth.phi + rspDphi;
+                        rspOscSample = true;
+                    } else if (rspOscLanes[chan].samples == k
+                               && channel_state.main_sfx.note_cache.note_id
+                                      == rspOscNote[chan]
+                               && rspDphi == rspOscLanes[chan].dphi
+                               && rspGain == rspOscLanes[chan].gain
+                               && rspInst == rspOscLanes[chan].instrument
+                               && rspFilters == rspOscLanes[chan].filters
+                               && last_synth.phi
+                                      == rspOscExpectedPhi[chan]
+                               && (rspInst != z8::synth::INST_SAW
+                                   || (rspFilters & 0x4) == 0
+                                   || ((last_synth.phi
+                                          ^ rspOscLanes[chan].phi)
+                                         & FIXED16_ONE) == 0)) {
+                        ++rspOscLanes[chan].samples;
+                        rspOscExpectedPhi[chan] += rspDphi;
+                        rspOscSample = true;
+                    }
+                }
+                if (rspOscSample) {
+                    // Replaced in DMEM before reverb/filter/mix consume it.
+                    value = 0;
+                } else {
+                    value = get_synth_sample_fixed(
+                        last_synth,
+                        last_synth.is_music
+                            ? music_master_gain : sfx_master_gain);
+                }
+#else
                 value = get_synth_sample_fixed(
                     last_synth,
                     last_synth.is_music
                         ? music_master_gain : sfx_master_gain);
+#endif
                 AUDIO_STAGE_MARK(synth);
                 AUDIO_PROBE_MARK(px_harsh);
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+                uint8_t const inst = last_synth.instrument;
+                bool const rspEligible =
+                    inst < z8::synth::INST_NOISE &&
+                    filter_detune(last_synth.filters) == 0;
+                if (rspEligible) {
+                    s_audioStageProfile.rspEligible[inst]++;
+                    if (!rspEligibleRun[chan]) {
+                        s_audioStageProfile.rspEligibleSegments++;
+                        rspEligibleRun[chan] = true;
+                    }
+                } else {
+                    rspEligibleRun[chan] = false;
+                }
+#endif
             }
             else
             {
+#if defined(__N64__) && defined(FAKE08_AUDIO_RSP_OSC) && !defined(FAKE08_AUDIO_OSC_KERNEL)
+                s_rspWaveCacheValid[chan] = false;
+                rspChunkEligible[chan] = false;
+#endif
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+                rspEligibleRun[chan] = false;
+#endif
                 z8::fixed_synth_param new_synth;
                 new_synth.phi = last_synth.phi;
                 new_synth.last_advance = last_synth.last_advance;
@@ -2377,8 +2570,101 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     // Entirely on the RSP, with no fallback -- it covers every case the CPU
     // loop below does. That loop stays as the portable implementation (and as
     // the reference the host suite diffs against), it just never runs here.
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    bool useOscillatorStage = false;
+    unsigned rspOscLaneCount = 0;
+    unsigned rspOscSampleCount = 0;
+    int rspOscSelectedLane = -1;
+    for (int chan = 0; chan < 4; ++chan) {
+        // The RSP uses one static enable predicate per lane. If a note or
+        // two-cycle boundary ended this lane inside the chunk, reconstruct
+        // the short prefix into the fallback plane and leave the whole lane
+        // CPU-owned. Full runs remain the overwhelmingly common case and pay
+        // no per-sample countdown in ucode.
+        if (rspOscLanes[chan].samples != 0
+            && rspOscLanes[chan].samples != chunk_len) {
+            z8::fixed_synth_param synth = {};
+            synth.instrument = rspOscLanes[chan].instrument;
+            synth.filters = rspOscLanes[chan].filters;
+            for (size_t k = 0; k < rspOscLanes[chan].samples; ++k) {
+                synth.phi = rspOscLanes[chan].phi
+                    + (fixed16_t)k * rspOscLanes[chan].dphi;
+                fixed16_t const waveform = z8::synth::waveform_fixed(synth);
+                fixed16_t const value = fixed16_clamp(
+                    fixed16_mul(waveform, rspOscLanes[chan].gain),
+                    -FIXED16_ONE, FIXED16_ONE);
+                n64_audio_rsp_stage_set(
+                    rsp_chunk.value, k, chan, value);
+            }
+            rspOscLanes[chan].samples = 0;
+        }
+        if (rspOscLanes[chan].samples != 0) {
+            if (rspOscSelectedLane < 0) {
+                rspOscSelectedLane = chan;
+            } else {
+                // A time-vector pass spends all eight SIMD lanes on one
+                // voice. Preserve rarer simultaneous candidates with the
+                // bit-exact CPU oracle instead of reverting to the poorly
+                // utilised channel-vector kernel.
+                z8::fixed_synth_param synth = {};
+                synth.instrument = rspOscLanes[chan].instrument;
+                synth.filters = rspOscLanes[chan].filters;
+                for (size_t k = 0; k < chunk_len; ++k) {
+                    synth.phi = rspOscLanes[chan].phi
+                        + (fixed16_t)k * rspOscLanes[chan].dphi;
+                    fixed16_t const waveform =
+                        z8::synth::waveform_fixed(synth);
+                    fixed16_t const value = fixed16_clamp(
+                        fixed16_mul(waveform, rspOscLanes[chan].gain),
+                        -FIXED16_ONE, FIXED16_ONE);
+                    n64_audio_rsp_stage_set(
+                        rsp_chunk.value, k, chan, value);
+                }
+                rspOscLanes[chan].samples = 0;
+            }
+        }
+    }
+    rspOscLaneCount = rspOscSelectedLane >= 0 ? 1u : 0u;
+    rspOscSampleCount = rspOscLaneCount ? (unsigned)chunk_len : 0u;
+    if (rspOscLaneCount != 0)
+        useOscillatorStage = n64_audio_rsp_queue_oscillator_stage(
+            rspOscLanes, chunk_len, rsp_chunk.value);
+    if (useOscillatorStage) {
+        ++s_rspOscKernelChunks;
+        s_rspOscKernelLanes += rspOscLaneCount;
+        s_rspOscKernelSamples += rspOscSampleCount;
+    }
+ #else
+    bool const useOscillatorStage = false;
+ #endif
     n64_audio_rsp_submit_chunk(rsp_chunk, chunk_len, distort_a, distort_b,
-                               &buffer[base]);
+                               &buffer[base], useOscillatorStage);
+#if defined(FAKE08_AUDIO_RSP_OSC) && !defined(FAKE08_AUDIO_OSC_KERNEL)
+    // Queue the next oscillator run after the effect command. It executes in
+    // parallel with the following chunk's CPU state work and is consumed at
+    // that chunk's boundary with one shared sync per channel that is active.
+    for (int chan = 0; chan < 4; ++chan) {
+        if (!rspChunkEligible[chan] || s_rspWavePrefetchPending[chan])
+            continue;
+        // A 256-sample runway covers eight 32-sample effect chunks. Do not
+        // replace a healthy runway every chunk: that floods the RSP command
+        // stream and needlessly evicts the VM/state working set from D-cache.
+        if (s_rspWaveCacheValid[chan] &&
+            s_rspWaveCachePos[chan] < kRspWaveCacheSamples - kAudioChunk)
+            continue;
+        sfxChannel_fixed const &channel = _audioStateFixed._sfxChannels[chan];
+        z8::fixed_synth_param const &synth = channel.last_synth;
+        fixed16_t const dphi = channel.main_sfx.note_cache.phi_step;
+        if (n64_audio_rsp_queue_waveform(
+                chan, synth.phi + dphi, dphi, synth.instrument, synth.filters,
+                kRspWaveCacheSamples)) {
+            s_rspWavePrefetchPending[chan] = true;
+            s_rspWaveCacheDphi[chan] = dphi;
+            s_rspWaveCacheInstrument[chan] = synth.instrument;
+            s_rspWaveCacheFilters[chan] = synth.filters;
+        }
+    }
+#endif
 #else
     for (size_t k = 0; k < chunk_len; ++k){
         AUDIO_STAGE_SAMPLE(base + k);
@@ -2615,6 +2901,14 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             (unsigned long)p.synthDetune[5],
             (unsigned long)p.synthDetune[6],
             (unsigned long)p.synthDetune[7]);
+        debugf("audio RSP oscillator census (tri/tilt/saw/square/pulse/organ): %lu/%lu/%lu/%lu/%lu/%lu; segments=%lu\n",
+            (unsigned long)p.rspEligible[0],
+            (unsigned long)p.rspEligible[1],
+            (unsigned long)p.rspEligible[2],
+            (unsigned long)p.rspEligible[3],
+            (unsigned long)p.rspEligible[4],
+            (unsigned long)p.rspEligible[5],
+            (unsigned long)p.rspEligibleSegments);
 #endif
         uint32_t const denom = total ? total : 1;
         debugf("audio stages (%% of measured): state=%lu%% synth=%lu%% reverb=%lu%% filter=%lu%% stage=%lu%%\n",
@@ -2623,6 +2917,14 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             (unsigned long)((uint64_t)p.reverb * 100u / denom),
             (unsigned long)((uint64_t)p.filter * 100u / denom),
             (unsigned long)((uint64_t)p.stage * 100u / denom));
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+        debugf("audio RSP oscillator kernel: chunks=%lu lanes=%lu samples=%lu\n",
+            (unsigned long)s_rspOscKernelChunks,
+            (unsigned long)s_rspOscKernelLanes,
+            (unsigned long)s_rspOscKernelSamples);
+        s_rspOscKernelChunks = s_rspOscKernelLanes =
+            s_rspOscKernelSamples = 0;
+#endif
         s_audioStageProfile = AudioStageProfile{};
     }
 #endif

@@ -116,6 +116,16 @@ namespace {
         uint16_t lo[kWaveBlockSamples];
     };
     alignas(16) WaveBlockBuffer s_waveOutput;
+    alignas(16) WaveBlockBuffer s_wavePrefetch[4];
+    bool s_wavePrefetchPending[4] = {};
+
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    // CPU-side candidate records. The time-vector kernel selects one eligible
+    // voice and copies its 16-byte descriptor into the cache-colored staging
+    // arena consumed at the head of SynthCmd_FusedChain.
+    alignas(16) N64AudioRspOscillatorLane s_oscillatorLanes[4];
+    uint8_t s_oscillatorCycleMask = 0;
+#endif
 
     // Packing must match SynthCmd_WaveformBlock's a3 in rsp_synth.S. The
     // instrument and filter flags share a word with the sample count because
@@ -818,8 +828,10 @@ namespace {
     static_assert(sizeof(BiquadBlock) % 16 == 0,
         "BiquadBlock must be a whole number of cache lines, or the uncached "
         "view below shares a line with whatever the linker puts next to it");
+#if !defined(FAKE08_AUDIO_OSC_KERNEL)
     alignas(16) BiquadBlock s_liveDamp1Storage;
     alignas(16) BiquadBlock s_liveDamp2Storage;
+#endif
     BiquadBlock *s_liveDamp1 = nullptr;   // uncached views of the two above
     BiquadBlock *s_liveDamp2 = nullptr;
 
@@ -878,17 +890,6 @@ namespace {
     // measure it on the frame, not on the fill: this constant trades against
     // every other cache user in the program, not just against itself.
     constexpr size_t kLiveStageChunks = 3;
-    alignas(16) EffectPair s_liveStage[kLiveStageChunks][kMixSamples];
-    // Four compact effect planes ride the same ring. Each has only the four
-    // live channel lanes; together with the value plane they consume 2.5KB
-    // per slot.
-    alignas(16) EffectPair s_liveReverbAmt1[kLiveStageChunks][kMixSamples];
-    alignas(16) EffectPair s_liveReverbAmt2[kLiveStageChunks][kMixSamples];
-    alignas(16) EffectPair s_liveDampAmt1[kLiveStageChunks][kMixSamples];
-    alignas(16) EffectPair s_liveDampAmt2[kLiveStageChunks][kMixSamples];
-    static_assert(kLiveStageChunks * kMixSamples * sizeof(EffectPair) * 5
-                      <= 8 * 1024,
-                  "live audio staging ring must fit the VR4300 D-cache");
 
     // One RDRAM descriptor is the fused command's entire queue payload. RSPQ
     // only presents four scalar arguments directly; keeping the remaining
@@ -910,7 +911,62 @@ namespace {
     };
     static_assert(sizeof(ChainDescriptor) == 48,
                   "must match the RSP fused-chain descriptor");
+
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    // The VR4300 D$ is 8 KiB and direct mapped. Merely adding the oscillator
+    // code moved this TU's BSS by 0x4c0 and made an inactive kernel cost about
+    // 1.4 ms/fill. Pin the entire CPU-touched staging runway to the exact
+    // replay-proven cache colors of the baseline build. The padding also puts
+    // the new 16-byte-per-slot sidecar immediately before the descriptor,
+    // consuming an otherwise empty part of the color window.
+    struct alignas(8 * 1024) LiveStageArena {
+        uint8_t colorPad[0x13c0];
+        N64AudioRspOscillatorLane oscillator[kLiveStageChunks];
+        ChainDescriptor descriptor[kLiveStageChunks];
+        EffectPair dampAmt2[kLiveStageChunks][kMixSamples];
+        EffectPair dampAmt1[kLiveStageChunks][kMixSamples];
+        EffectPair reverbAmt2[kLiveStageChunks][kMixSamples];
+        EffectPair reverbAmt1[kLiveStageChunks][kMixSamples];
+        EffectPair stage[kLiveStageChunks][kMixSamples];
+        BiquadBlock damp2Storage;
+        BiquadBlock damp1Storage;
+    };
+    static_assert(offsetof(LiveStageArena, oscillator) == 0x13c0);
+    static_assert(offsetof(LiveStageArena, descriptor) == 0x13f0);
+    static_assert(offsetof(LiveStageArena, dampAmt2) == 0x1480);
+    static_assert(offsetof(LiveStageArena, dampAmt1) == 0x1a80);
+    static_assert((offsetof(LiveStageArena, reverbAmt2) & 0x1fff) == 0x0080);
+    static_assert((offsetof(LiveStageArena, reverbAmt1) & 0x1fff) == 0x0680);
+    static_assert((offsetof(LiveStageArena, stage) & 0x1fff) == 0x0c80);
+    static_assert((offsetof(LiveStageArena, damp2Storage) & 0x1fff) == 0x1280);
+    static_assert((offsetof(LiveStageArena, damp1Storage) & 0x1fff) == 0x13a0);
+    LiveStageArena s_liveStageArena;
+#define s_liveOscillatorDescriptor s_liveStageArena.oscillator
+#define s_liveDescriptor           s_liveStageArena.descriptor
+#define s_liveDampAmt2             s_liveStageArena.dampAmt2
+#define s_liveDampAmt1             s_liveStageArena.dampAmt1
+#define s_liveReverbAmt2           s_liveStageArena.reverbAmt2
+#define s_liveReverbAmt1           s_liveStageArena.reverbAmt1
+#define s_liveStage                s_liveStageArena.stage
+#define s_liveDamp2Storage         s_liveStageArena.damp2Storage
+#define s_liveDamp1Storage         s_liveStageArena.damp1Storage
+#else
+    alignas(16) EffectPair s_liveStage[kLiveStageChunks][kMixSamples];
+    // Four compact effect planes ride the same ring. Each has only the four
+    // live channel lanes; together with the value plane they consume 2.5KB
+    // per slot.
+    alignas(16) EffectPair s_liveReverbAmt1[kLiveStageChunks][kMixSamples];
+    alignas(16) EffectPair s_liveReverbAmt2[kLiveStageChunks][kMixSamples];
+    alignas(16) EffectPair s_liveDampAmt1[kLiveStageChunks][kMixSamples];
+    alignas(16) EffectPair s_liveDampAmt2[kLiveStageChunks][kMixSamples];
+#endif
+    static_assert(kLiveStageChunks * kMixSamples * sizeof(EffectPair) * 5
+                      <= 8 * 1024,
+                  "live audio staging ring must fit the VR4300 D-cache");
+
+#if !defined(FAKE08_AUDIO_OSC_KERNEL)
     alignas(16) ChainDescriptor s_liveDescriptor[kLiveStageChunks];
+#endif
 
     // Reverb is serial across samples but parallel across channels, exactly
     // the RSP's preferred shape. One interleaved LanePair per ring position
@@ -1284,6 +1340,96 @@ namespace {
         s_verifyOutBase = nullptr;
     }
 
+#if defined(FAKE08_AUDIO_OSC_KERNEL) && defined(FAKE08_AUDIO_RSP_VERIFY)
+    void n64_audio_rsp_test_oscillator_stage() {
+        struct OscCase {
+            uint8_t instrument;
+            uint8_t filters;
+            fixed16_t phi;
+            fixed16_t dphi;
+            uint8_t samples;
+            const char *name;
+        };
+        constexpr fixed16_t kPhi0 = 12345;
+        constexpr fixed16_t kDphi = 1483;
+        constexpr OscCase cases[] = {
+            { z8::synth::INST_SAW, 0,   kPhi0,                kDphi, 32, "saw" },
+            { z8::synth::INST_SAW, 0x4, kPhi0,                kDphi, 32, "saw-buzz-c0" },
+            { z8::synth::INST_SAW, 0x4, FIXED16_ONE + kPhi0,  kDphi, 32, "saw-buzz-c1" },
+            { z8::synth::INST_SAW, 0x5, kPhi0,                kDphi, 32, "saw-buzz-fx-c0" },
+            { z8::synth::INST_SAW, 0x5, FIXED16_ONE + kPhi0,  kDphi, 32, "saw-buzz-fx-c1" },
+            { z8::synth::INST_PULSE, 0, kPhi0,                kDphi, 32, "pulse" },
+            { z8::synth::INST_PULSE, 0x4, kPhi0,              kDphi, 32, "pulse-buzz" },
+            { z8::synth::INST_SAW, 0x4, FIXED16_ONE / 2,      1,     32, "saw-buzz-edge-c0" },
+            { z8::synth::INST_SAW, 0x4, FIXED16_ONE * 3 / 2,  1,     32, "saw-buzz-edge-c1" },
+        };
+        static z8::filter d1[4], d2[4];
+        z8::filter *f1[4], *f2[4];
+        for (int chan = 0; chan < 4; ++chan) {
+            d1[chan].init(z8::filter::type::highshelf,
+                          2400.0f, 1.0f, -6.0f);
+            d2[chan].init(z8::filter::type::lpf,
+                          1600.0f, 1.0f, 0.0f);
+            f1[chan] = &d1[chan];
+            f2[chan] = &d2[chan];
+        }
+
+        for (OscCase const &c : cases) {
+          for (int testChannel = 0; testChannel < 4; ++testChannel) {
+            n64_audio_rsp_reset();
+            N64AudioRspChunk chunk = n64_audio_rsp_begin_chunk(f1, f2);
+            for (size_t i = 0; i < kMixSamples; ++i)
+                for (int chan = 0; chan < 4; ++chan)
+                    effect_set(chunk.value[i], chan, 0);
+
+            N64AudioRspOscillatorLane lanes[4] = {};
+            lanes[testChannel].phi = c.phi;
+            lanes[testChannel].dphi = c.dphi;
+            lanes[testChannel].gain = FIXED16_ONE;
+            lanes[testChannel].instrument = c.instrument;
+            lanes[testChannel].filters = c.filters;
+            lanes[testChannel].samples = c.samples;
+            bool const queued = n64_audio_rsp_queue_oscillator_stage(
+                lanes, kMixSamples, chunk.value);
+            n64_audio_rsp_submit_chunk(
+                chunk, kMixSamples, 0, 0, s_continuityOut, queued);
+            n64_audio_rsp_fill_end(f1, f2);
+
+            z8::fixed_synth_param synth = {};
+            synth.instrument = c.instrument;
+            synth.filters = c.filters;
+            unsigned failures = 0;
+            for (size_t i = 0; i < kMixSamples; ++i) {
+                synth.phi = c.phi + (fixed16_t)i * c.dphi;
+                fixed16_t value = i < c.samples
+                    ? z8::synth::waveform_fixed(synth) : 0;
+                value = fixed16_clamp(value,
+                    fixed16_from_float(-0.99f),
+                    fixed16_from_float(0.99f));
+                int16_t const sample = (int16_t)fixed16_trunc(
+                    fixed16_mul(fixed16_from_int(32767), value));
+                uint32_t const expected =
+                    ((uint32_t)(uint16_t)sample << 16)
+                    | (uint16_t)sample;
+                if (s_continuityOut[i] != expected) {
+                    if (++failures <= 3)
+                        debugf("RSP oscillator-stage %s ch%d FAIL[%u]: cpu=%08lx rsp=%08lx\n",
+                            c.name, testChannel, (unsigned)i, (unsigned long)expected,
+                            (unsigned long)s_continuityOut[i]);
+                }
+            }
+            debugf("RSP oscillator-stage %s ch%d: %u/%u frames match CPU oracle\n",
+                c.name, testChannel, (unsigned)(kMixSamples - failures),
+                (unsigned)kMixSamples);
+          }
+        }
+        s_verifyCount = 0;
+        s_verifyChunks = 0;
+        s_verifyValid = false;
+        s_verifyOutBase = nullptr;
+    }
+#endif
+
 }
 
 size_t n64_audio_rsp_chunk_limit() {
@@ -1346,7 +1492,7 @@ N64AudioRspChunk n64_audio_rsp_begin_chunk(z8::filter *const *f1,
 
 void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
                                 size_t len, uint8_t distortA, uint8_t distortB,
-                                void *out) {
+                                void *out, bool oscillatorStage) {
     if (len == 0) return;
     assertf(len <= kMixSamples, "n64_audio_rsp_submit_chunk: %zu > kernel block %zu",
             len, kMixSamples);
@@ -1368,6 +1514,23 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
         for (size_t k = 0; k < len; ++k) {
             for (int chan = 0; chan < 4; ++chan) {
                 value[k][chan] = effect_get(stage[k], chan);
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+                if (oscillatorStage
+                    && k < s_oscillatorLanes[chan].samples) {
+                    z8::fixed_synth_param synth = {};
+                    synth.phi = s_oscillatorLanes[chan].phi
+                        + (fixed16_t)k * s_oscillatorLanes[chan].dphi;
+                    synth.instrument =
+                        s_oscillatorLanes[chan].instrument;
+                    synth.filters = s_oscillatorLanes[chan].filters;
+                    fixed16_t const waveform =
+                        z8::synth::waveform_fixed(synth);
+                    value[k][chan] = fixed16_clamp(
+                        fixed16_mul(waveform,
+                                    s_oscillatorLanes[chan].gain),
+                        -FIXED16_ONE, FIXED16_ONE);
+                }
+#endif
                 reverb1[k][chan] =
                     chunk.reverbStaged ? effect_get(reverbA[k], chan) : 0;
                 reverb2[k][chan] =
@@ -1436,7 +1599,31 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
         ((uint32_t)chunk.reverbMask << 16)
         | ((uint32_t)distortB << 12) | ((uint32_t)distortA << 8)
         | (uint32_t)len;
+    // An active oscillator sidecar runs at the head of SynthCmd_FusedChain.
+    // Its physical address occupies the low 24 bits; the high byte carries
+    // its destination channel and bit 16 of its starting phase.
     desc.reserved = 0;
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    if (oscillatorStage) {
+        N64AudioRspOscillatorLane *osc =
+            &s_liveOscillatorDescriptor[chunk.slot];
+        int channel = 0;
+        while (channel < 4 && s_oscillatorLanes[channel].samples == 0)
+            ++channel;
+        assertf(channel < 4,
+                "oscillator stage queued without an eligible voice");
+        *osc = s_oscillatorLanes[channel];
+        data_cache_hit_writeback_invalidate(
+            osc, sizeof(*osc));
+        // High-byte metadata: bits 1:0 select the destination channel and
+        // bit 2 carries the SAW-buzz two-cycle phase bit.
+        uint8_t const metadata = (uint8_t)channel
+            | (uint8_t)(((s_oscillatorCycleMask >> channel) & 1u) << 2);
+        desc.reserved =
+            ((uint32_t)PhysicalAddr(osc) & 0x00ffffffu)
+            | ((uint32_t)metadata << 24);
+    }
+#endif
     // Descriptors are tiny and sit near rspq's own hot queue state in the
     // direct-mapped cache. Invalidate them after writeback: retaining the two
     // staging slots matters, retaining these three cache lines does not.
@@ -1483,6 +1670,76 @@ void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
     }
     n64_audio_rsp_submit_chunk(chunk, len, distortA, distortB, out);
 
+}
+
+bool n64_audio_rsp_queue_waveform(int slot, fixed16_t phi, fixed16_t dphi,
+                                  uint8_t instrument, uint8_t filters,
+                                  size_t count) {
+    if (slot < 0 || slot >= 4 || count == 0 || count > kWaveBlockSamples ||
+        instrument >= z8::synth::INST_NOISE || (filters & ~kFilterBuzz) != 0)
+        return false;
+    // A pending slot is never overwritten: the consumer owns the only wait
+    // for it. This also makes accidental descriptor churn fall back cleanly.
+    if (s_wavePrefetchPending[slot]) return false;
+    data_cache_hit_writeback_invalidate(&s_wavePrefetch[slot],
+                                        sizeof(s_wavePrefetch[slot]));
+    rspq_highpri_begin();
+    rspq_write(s_synthOverlayId, 2,
+        PhysicalAddr(&s_wavePrefetch[slot]), (uint32_t)phi, (uint32_t)dphi,
+        wave_block_arg(instrument, filters, count));
+    rspq_highpri_end();
+    s_wavePrefetchPending[slot] = true;
+    return true;
+}
+
+bool n64_audio_rsp_wait_waveform(int slot, fixed16_t *out, size_t count) {
+    if (slot < 0 || slot >= 4 || !out || count == 0 ||
+        count > kWaveBlockSamples || !s_wavePrefetchPending[slot])
+        return false;
+    rspq_highpri_sync();
+    for (size_t i = 0; i < count; ++i)
+        out[i] = ((int32_t)s_wavePrefetch[slot].hi[i] << 16) |
+                 (uint32_t)s_wavePrefetch[slot].lo[i];
+    s_wavePrefetchPending[slot] = false;
+    return true;
+}
+
+bool n64_audio_rsp_queue_oscillator_stage(
+    const N64AudioRspOscillatorLane lanes[4], size_t count,
+    N64AudioRspEffectPair *fallbackStage) {
+#if !defined(FAKE08_AUDIO_OSC_KERNEL)
+    (void)lanes;
+    (void)count;
+    (void)fallbackStage;
+    return false;
+#else
+    if (!lanes || !fallbackStage || count == 0 || count > 32 ||
+        !s_synthOverlayId)
+        return false;
+    bool any = false;
+    bool multiple = false;
+    uint8_t cycleMask = 0;
+    for (int chan = 0; chan < 4; ++chan) {
+        if (lanes[chan].samples != 0 && lanes[chan].samples != count)
+            return false;
+        if (lanes[chan].samples != 0) {
+            multiple |= any;
+            any = true;
+        }
+        if ((lanes[chan].phi & FIXED16_ONE) != 0)
+            cycleMask |= (uint8_t)(1u << chan);
+    }
+    // The time-vector kernel consumes all eight vector lanes for one voice.
+    // The caller keeps any additional voices in the CPU fallback plane.
+    if (!any || multiple) return false;
+    std::memcpy(s_oscillatorLanes, lanes, sizeof(s_oscillatorLanes));
+    s_oscillatorCycleMask = cycleMask;
+    // submit_chunk copies this tail into its per-slot chain descriptor. The
+    // fallback plane is already the descriptor's normal `stage` pointer, so
+    // no second flush or rspq command is needed here.
+    (void)fallbackStage;
+    return true;
+#endif
 }
 
 void n64_audio_rsp_fill_end(z8::filter *const *f1, z8::filter *const *f2) {
@@ -1566,15 +1823,22 @@ void n64_audio_rsp_init() {
     data_cache_hit_writeback_invalidate(s_continuityStorage, sizeof(s_continuityStorage));
     s_continuityOut = (uint32_t *)UncachedAddr(s_continuityStorage);
     n64_audio_rsp_test_fixed_mul();
+#if !defined(FAKE08_AUDIO_OSC_KERNEL)
     n64_audio_rsp_test_waveforms();
+#endif
     n64_audio_rsp_test_biquad();
     n64_audio_rsp_test_mix();
     n64_audio_rsp_test_chain();
     n64_audio_rsp_test_damp_ramp();
     n64_audio_rsp_test_chunk_continuity();
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    n64_audio_rsp_test_oscillator_stage();
+#endif
     n64_audio_rsp_test_distort();
     n64_audio_rsp_benchmark_biquad();
+#if !defined(FAKE08_AUDIO_OSC_KERNEL)
     n64_audio_rsp_benchmark();
+#endif
 #endif
     // Oracle tests drive the real live entry point and therefore advance
     // reverb/filter ownership. The cart must begin from the same zero state

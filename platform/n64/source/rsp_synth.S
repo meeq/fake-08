@@ -12,6 +12,9 @@ RSPQ_BeginOverlayHeader
     RSPQ_DefineCommand SynthCmd_BiquadBlock, 16
     RSPQ_DefineCommand SynthCmd_MixBlock, 12
     RSPQ_DefineCommand SynthCmd_FusedChain, 4
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    RSPQ_DefineCommand SynthCmd_OscillatorStage, 12
+#endif
 RSPQ_EndOverlayHeader
 
 RSPQ_EmptySavedState
@@ -93,9 +96,10 @@ BIQUAD_BLOCK: .ds.b BIQUAD_BLOCK_SIZE
 BIQUAD_DAMP_BUFFER: .ds.b (SYNTH_BIQUAD_SAMPLES * 2 * 2 * 8)
 
     # The fused command uses compact four-lane effect planes, at most 512
-    # bytes. Its 48-byte descriptor lives in the otherwise-unused upper half
-    # of this existing 1KB buffer, so fusion consumes no additional DMEM.
+    # bytes. Its descriptor lives in the otherwise-unused upper half of this
+    # existing 1KB buffer, so fusion consumes no additional DMEM.
 #define CHAIN_DESC_BUFFER (BIQUAD_DAMP_BUFFER + 512)
+#define OSC_DESC_BUFFER   (CHAIN_DESC_BUFFER + 48)
 
     .align 4
 MIX_OUT_BUFFER: .ds.b (SYNTH_MIX_SAMPLES * 4)
@@ -257,6 +261,20 @@ SynthCmd_TestFixedMul:
 #define voff    $v02    // i*dphi for i in 0..7, low 16 bits (loop invariant)
 #define vstep   $v03    // 8*dphi, low 16 bits
 #define vphase  $v04    // phase at the start of the current group of 8
+#define vrun    $v01    // per-channel eligible prefix length
+#define vgainl  $v02    // per-channel Q16.16 gain halves
+#define vgainh  $v27
+#define vbits   $v28    // lane bit weights
+#define vmask   $v30    // scalar-expanded instrument mask
+#define vpulsethr $v24
+#define vtbias  $v14
+#define vsh     $v18
+#define vsl     $v19
+#define vph     $v20
+#define vpl     $v21
+#define voldhi  $v08    // fallback scratch, rebuilt before either is reused
+#define voldlo  $v07
+#define vindex  $v26    // current sample ordinal, broadcast to all lanes
 #define vfrac   $v06    // t = frac(phi)
 #define vrlo    $v11    // the sample being built, as a Q16.16 hi/lo pair
 #define vrhi    $v12
@@ -277,6 +295,12 @@ SynthCmd_TestFixedMul:
 #define vneghi  $v17    // 0xFFFF: high half of -0.25
 
 SynthCmd_WaveformBlock:
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    # The live kernel no longer uses the legacy one-instrument runway. Keep
+    # command 2 as a harmless compatibility stub so command IDs remain stable.
+    j RSPQ_Loop
+    nop
+#else
     andi s7, a3, 0xFFFF             # sample count
     srl  t9, a3, 16
     andi t9, t9, 0xFF               # instrument
@@ -852,6 +876,217 @@ SynthWaveBlockStore:
 
     j RSPQ_Loop
     nop
+#endif
+
+ #if defined(FAKE08_AUDIO_OSC_KERNEL)
+    #############################################################
+    # SynthCmd_OscillatorStage
+    #
+    # One descriptor represents one live voice. Eight vector lanes are eight
+    # consecutive samples, which matches ld45's observed one-eligible-voice
+    # workload and uses the complete vector unit. Results scatter directly to
+    # that channel's element in eight consecutive SYNTH_MIX_BUFFER records.
+    #
+    # Descriptor: {phi,dphi,gain,instrument,filters,samples} (16 bytes).
+    # High-byte metadata carries destination channel in bits 1:0 and the
+    # SAW-buzz two-cycle phase bit in bit 2. `s6` is the chunk length.
+    #############################################################
+SynthCmd_OscillatorStage:
+    move s0, a0
+    li s4, %lo(OSC_DESC_BUFFER)
+    jal DMAIn
+    li t0, 16 - 1
+
+    # Expand the CPU fallback first; the time-vector pass replaces one voice.
+    sll s0, a2, 8
+    srl s0, s0, 8
+    srl s3, a2, 24
+    move s6, a1
+    move s5, zero
+SynthOscPopulate:
+    sll t0, s6, 4
+    li s4, %lo(BIQUAD_DAMP_BUFFER)
+    jal DMAIn
+    addi t0, t0, -1
+    li t4, %lo(BIQUAD_DAMP_BUFFER)
+    li t5, %lo(SYNTH_MIX_BUFFER)
+    move t8, s6
+SynthOscExpand:
+    ldv voldhi.e0, 0x00,t4
+    ldv voldlo.e0, 0x08,t4
+    sqv voldhi, 0x00,t5
+    sqv voldlo, 0x10,t5
+    addi t4, t4, 16
+    addi t5, t5, 32
+    addi t8, t8, -1
+    bgtz t8, SynthOscExpand
+    nop
+
+    li a0, %lo(OSC_DESC_BUFFER)
+    andi t0, s3, 3
+    sll t0, t0, 1
+    li a1, %lo(SYNTH_MIX_BUFFER)
+    add a1, a1, t0
+    move a2, s6
+    srl a3, s3, 2
+    jal SynthOscTimeVoice
+    andi a3, a3, 1
+
+SynthOscDone:
+    beqz s5, RSPQ_Loop
+    nop
+    j SynthChainSkipExpand
+    nop
+
+    #############################################################
+    # Time-vector oscillator: a0 descriptor, a1 channel element in the mix
+    # plane, a2 sample count, a3 SAW-buzz cycle bit.
+    #############################################################
+SynthOscTimeVoice:
+    # frac(phi + lane*dphi), then advance the vector by 8*dphi per group.
+    li t4, %lo(SYNTH_LANE_INDEX)
+    lqv vidx, 0x00,t4
+    lhu t0, 6(a0)
+    mtc2 t0, vstep.e0
+    vor vstep, vzero, vstep.e0
+    vmudn vacc, vstep, vidx
+    vsar voff, COP2_ACC_LO
+    sll t0, t0, 3
+    mtc2 t0, vstep.e0
+    vor vstep, vzero, vstep.e0
+    lhu t0, 2(a0)
+    mtc2 t0, vphase.e0
+    vor vphase, vzero, vphase.e0
+
+    # Full Q16.16 gain, broadcast once per voice.
+    lh t0, 8(a0)
+    mtc2 t0, $v27.e0
+    vor $v27, vzero, $v27.e0
+    lhu t0, 10(a0)
+    mtc2 t0, $v28.e0
+    vor $v28, vzero, $v28.e0
+
+    lbu t7, 12(a0)                 # instrument
+    lbu t9, 13(a0)
+    andi t9, t9, SYNTH_FILTER_BUZZ
+    addi t8, a2, 7
+    srl t8, t8, 3                  # ceil(samples / 8)
+
+    # Shared SAW/PULSE constants. fixed16_from_float truncates.
+    vnor vneghi, vzero, vzero
+    vbroadcast $v18, 42795, t0      # 0.653
+    vbroadcast $v19, 54394, t0      # 0.83
+    vbroadcast $v20, 5570, t0       # 0.085
+    vxor $v10, vzero, K32768        # exact 0.5 endpoint
+    sll t0, a3, 15
+    mtc2 t0, $v09.e0
+    vor $v09, vzero, $v09.e0       # cycle bit as frac sign bit
+    vaddc $v15, vzero, K16384       # +0.25 low
+    vsubc $v16, vzero, K16384       # -0.25 low
+
+    # PULSE threshold is biased once so signed vlt implements unsigned order.
+    li t0, 20709                    # 0.316
+    beqz t9, SynthOscThresholdReady
+    nop
+    li t0, 16711                    # 0.255
+SynthOscThresholdReady:
+    xori t0, t0, 0x8000
+    mtc2 t0, $v21.e0
+    vor $v21, vzero, $v21.e0
+
+SynthOscTimeLoop:
+    vaddc vfrac, vphase, voff
+    li t0, SYNTH_INST_PULSE
+    beq t7, t0, SynthOscTimePulse
+    nop
+
+    # SAW: (frac interpreted in [-0.5,0.5)) * 0.653.
+    vge vacc, vfrac, vzero
+    vmrg $v22, vzero, vneghi
+    vmudl vacc, vfrac, $v18
+    vmadm vacc, $v22, $v18
+    vsar vrlo, COP2_ACC_LO
+    vsar vrhi, COP2_ACC_MD
+    beqz t9, SynthOscTimeGain
+    nop
+
+    # Buzz SAW's cut interval depends on bit 16 of the phase. The CPU rejects
+    # chunks that cross that bit, so one scalar descriptor bit covers all 32
+    # samples. Preserve the oracle's strict behavior at exactly frac==0.5.
+    vmudl vacc, vfrac, $v19
+    vmadm vacc, $v22, $v19
+    vsar $v23, COP2_ACC_LO
+    vsar $v24, COP2_ACC_MD
+    vor $v07, vzero, $v24
+    vor $v08, vzero, $v23
+    vsubc $v25, $v23, $v20
+    vsub $v31, $v24, vzero
+    vxor vtbias, vfrac, $v09
+    vlt vacc, vtbias, vzero
+    vmrg $v24, $v31, $v24
+    vmrg $v23, $v25, $v23
+    vaddc $v25, vzero, vzero       # clear sticky VCO before equality
+    veq vacc, vfrac, $v10
+    vmrg $v24, $v07, $v24
+    vmrg $v23, $v08, $v23
+    vmudl vacc, $v23, $v18
+    vmadm vacc, $v24, $v18
+    vsar vrlo, COP2_ACC_LO
+    vsar vrhi, COP2_ACC_MD
+    j SynthOscTimeGain
+    nop
+
+SynthOscTimePulse:
+    vxor vtbias, vfrac, K32768
+    vlt vacc, vtbias, $v21
+    vmrg vrhi, vzero, vneghi
+    vmrg vrlo, $v15, $v16
+
+SynthOscTimeGain:
+    vmudl vacc, vrlo, $v28
+    vmadm vacc, vrhi, $v28
+    vmadn vacc, vrlo, $v27
+    vmadh vacc, vrhi, $v27
+    vsar vrlo, COP2_ACC_LO
+    vsar vrhi, COP2_ACC_MD
+
+    # Scatter the eight time lanes into one channel element of eight native
+    # sample records. SSV's offsets are bytes; each record is 32 bytes.
+    ssv vrhi.e0, 0x000,a1
+    ssv vrlo.e0, 0x010,a1
+    ssv vrhi.e1, 0x020,a1
+    ssv vrlo.e1, 0x030,a1
+    ssv vrhi.e2, 0x040,a1
+    ssv vrlo.e2, 0x050,a1
+    ssv vrhi.e3, 0x060,a1
+    ssv vrlo.e3, 0x070,a1
+    addi a1, a1, 128
+    ssv vrhi.e4, 0x000,a1
+    ssv vrlo.e4, 0x010,a1
+    ssv vrhi.e5, 0x020,a1
+    ssv vrlo.e5, 0x030,a1
+    ssv vrhi.e6, 0x040,a1
+    ssv vrlo.e6, 0x050,a1
+    ssv vrhi.e7, 0x060,a1
+    ssv vrlo.e7, 0x070,a1
+
+    addi a1, a1, 128
+    vaddc vphase, vphase, vstep
+    addi t8, t8, -1
+    bgtz t8, SynthOscTimeLoop
+    nop
+    jr ra
+    nop
+#endif
+
+    # The oscillator aliases above describe a different register allocation
+    # from the filter and mix kernels below. End their preprocessor lifetime
+    # here so later allocations are explicit rather than silent redefinitions.
+#undef vph
+#undef vpl
+#undef vsh
+#undef vsl
+#undef vbits
 
     #############################################################
     # SynthCmd_BiquadBlock
@@ -1069,11 +1304,13 @@ SynthBiquadLoop:
     # SynthCmd_FusedChain
     #
     # Runs reverb-short -> reverb-long -> damp1 -> damp2 -> mix as one
-    # command. The CPU supplies a 48-byte descriptor because rspq's direct
+    # command. The CPU supplies a 48-byte base descriptor because rspq's direct
     # argument window is only four words:
     #   +00 out       +04 samples    +08 rev1      +12 rev2
     #   +16 damp1     +20 damp2      +24 filter1   +28 filter2
-    #   +32 ring-long +36 ring-short +40 packed    +44 reserved
+    #   +32 ring-long +36 ring-short +40 packed    +44 oscillator sidecar
+    # The sidecar word packs a 24-bit physical pointer plus the four phase
+    # cycle bits in its high byte. Zero means the ordinary compact stage path.
     #
     # `packed` is MixBlock's existing distortB:distortA:len word. The CPU
     # splits chunks at both circular-buffer wrap points, so each tap is one
@@ -1090,7 +1327,31 @@ SynthCmd_FusedChain:
     lw s7, 40(t4)
     andi s6, s7, 0xFF                   # sample count
     srl fp, s7, 16                      # reverb-pass mask
+    lw t9, 44(t4)
+    beqz t9, SynthChainExpandStage
+    nop
 
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    # Fetch the optional tail and populate SYNTH_MIX_BUFFER in place. This is
+    # the same oscillator body used by command 6's synthetic oracle, but it
+    # returns directly to this command's effect tail: no second rspq dispatch,
+    # no duplicate staging writeback, and no RDRAM intermediate waveform.
+    sll s0, t9, 8
+    srl s0, s0, 8
+    li s4, %lo(OSC_DESC_BUFFER)
+    jal DMAIn
+    li t0, 16 - 1
+    li t4, %lo(CHAIN_DESC_BUFFER)
+    lw s0, 4(t4)
+    lw t9, 44(t4)
+    srl s3, t9, 24
+    move a1, s6
+    li s5, 1
+    j SynthOscPopulate
+    nop
+#endif
+
+SynthChainExpandStage:
     # The CPU stages only the four live channel lanes: 16 bytes/sample rather
     # than the vector unit's 32-byte eight-lane shape. DMA that compact plane
     # into the lower half of BIQUAD_DAMP_BUFFER (the descriptor begins exactly
@@ -1117,6 +1378,7 @@ SynthChainExpandValues:
     addi t8, t8, -1
     bgtz t8, SynthChainExpandValues
     nop
+SynthChainSkipExpand:
 
     # Short reverb tap.
     andi t3, fp, 1

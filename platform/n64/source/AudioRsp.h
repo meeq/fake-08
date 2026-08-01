@@ -58,6 +58,25 @@ struct N64AudioRspChunk {
     uint8_t dampMask;
 };
 
+// Descriptor for the time-vector oscillator command under development. The
+// RSP spends all eight lanes on consecutive samples of one live voice and
+// scatters directly into the fused chain's DMEM sample plane. The CPU still
+// owns phase advancement and note validity.
+struct N64AudioRspOscillatorLane {
+    fixed16_t phi;
+    fixed16_t dphi;
+    fixed16_t gain;
+    uint8_t instrument;
+    uint8_t filters;
+    // Zero selects CPU fallback; a non-zero value selects the whole chunk.
+    // The CPU reconstructs short prefixes before queueing so the inner RSP
+    // loop needs only one static lane predicate.
+    uint8_t samples;
+    uint8_t reserved;
+};
+static_assert(sizeof(N64AudioRspOscillatorLane) == 16,
+              "oscillator lane descriptor must remain DMA-friendly");
+
 inline void n64_audio_rsp_stage_set(N64AudioRspEffectPair *stage,
                                     size_t sample, int channel,
                                     fixed16_t value) {
@@ -111,7 +130,7 @@ N64AudioRspChunk n64_audio_rsp_begin_chunk(z8::filter *const *f1,
                                            z8::filter *const *f2);
 void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
                                 size_t len, uint8_t distortA, uint8_t distortB,
-                                void *out);
+                                void *out, bool oscillatorStage = false);
 
 // Compatibility wrapper for the internal filter/mix oracle tests.
 //
@@ -142,3 +161,17 @@ void n64_audio_rsp_mix_chunk(const fixed16_t (*value)[4],
 // filter state back into f1/f2. Must be called before the buffer is handed to
 // the audio DMA, and before anything reads the filter objects.
 void n64_audio_rsp_fill_end(z8::filter *const *f1, z8::filter *const *f2);
+
+// Pipelined form used by the live path. Queue up to one block per channel,
+// continue CPU/front-half work, then wait once at the next chunk boundary.
+bool n64_audio_rsp_queue_waveform(int slot, fixed16_t phi, fixed16_t dphi,
+                                  uint8_t instrument, uint8_t filters,
+                                  size_t count);
+bool n64_audio_rsp_wait_waveform(int slot, fixed16_t *out, size_t count);
+
+// Fused path: generate one selected voice directly in the RSP's
+// SYNTH_MIX_BUFFER, then let n64_audio_rsp_submit_chunk consume that DMEM
+// plane. Other simultaneous voices remain in the CPU fallback plane.
+bool n64_audio_rsp_queue_oscillator_stage(
+    const N64AudioRspOscillatorLane lanes[4], size_t count,
+    N64AudioRspEffectPair *fallbackStage);

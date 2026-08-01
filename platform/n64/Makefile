@@ -169,6 +169,23 @@ N64_CFLAGS += -DFAKE08_AUDIO_DETAIL_PROBE
 N64_CXXFLAGS += -DFAKE08_AUDIO_DETAIL_PROBE
 endif
 
+# Experimental live oscillator runway: stable built-in voices are rendered in
+# 256-sample blocks by the RSP, with the CPU state machine and all unsupported
+# waveforms still authoritative. Keep it opt-in while measuring dispatch and
+# cache costs against the shipping path.
+ifdef AUDIO_RSP_OSC
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_OSC
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_OSC
+endif
+
+# Single-voice time-vector kernel. It spends all eight vector lanes on eight
+# consecutive samples and is kept separately gated as an explicit benchmark.
+ifdef AUDIO_RSP_OSC_KERNEL
+N64_CFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
+N64_CXXFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
+N64_RSPASFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
+endif
+
 # Ares-only cache attribution around the complete fixed-point audio fill.
 # This uses emux profiling opcodes, which intentionally trap on real hardware;
 # it is a layout-sweep diagnostic, never a shipping option. The report splits
@@ -206,7 +223,7 @@ endif
 # AUDIO_ICACHE_PAD builds are sweep arms, AUDIO_PROBE removes the window, and
 # PROFILE instruments unrelated hot text; all must remain free to link at
 # deliberately different addresses. Shipping builds still enforce the lock.
-ifeq ($(strip $(PROFILE)$(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
+ifeq ($(strip $(PROFILE)$(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_RSP_OSC)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
 LDFLAGS += --defsym=__fake08_preserve_audio_layout=1
 LDFLAGS += -T$(CURDIR)/audio_icache_layout.ld
 endif
