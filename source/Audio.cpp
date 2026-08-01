@@ -73,6 +73,8 @@ namespace {
         // built-in, non-detuned voices. Noise/phaser and detuned voices need
         // state/phase support the block command does not carry yet.
         uint32_t rspEligible[8];
+        uint32_t rspOrganPlain;
+        uint32_t rspOrganBuzz;
         uint32_t rspEligibleSegments;
 #endif
         uint32_t units;   // channel-samples actually profiled
@@ -100,6 +102,37 @@ namespace {
     uint32_t s_rspOscKernelChunks = 0;
     uint32_t s_rspOscKernelLanes = 0;
     uint32_t s_rspOscKernelSamples = 0;
+    uint32_t s_rspOscCandidateLanes = 0;
+    uint32_t s_rspOscCandidateSamples = 0;
+    uint32_t s_rspOscShortLanes = 0;
+    uint32_t s_rspOscShortSamples = 0;
+    uint32_t s_rspOscContendedLanes = 0;
+    uint32_t s_rspOscContendedSamples = 0;
+    uint32_t s_rspOscMultiplicity[5] = {};
+    uint32_t s_rspOscBulkRuns = 0;
+    uint32_t s_rspOscBulkSamples = 0;
+    uint32_t s_rspOscBulkRejected = 0;
+    uint32_t s_rspOscFrontFastSamples = 0;
+#if defined(FAKE08_AUDIO_RSP_BULK_OFF)
+    volatile uint8_t g_n64AudioRspBulkAdvance = 2;
+#else
+    volatile uint8_t g_n64AudioRspBulkAdvance = 1;
+#endif
+#if defined(FAKE08_AUDIO_RSP_FRONT_OFF)
+    volatile uint8_t g_n64AudioRspFrontFast = 2;
+#else
+    volatile uint8_t g_n64AudioRspFrontFast = 1;
+#endif
+#if defined(FAKE08_AUDIO_RSP_EFFECT_OFF)
+    volatile uint8_t g_n64AudioRspEffectSidecar = 2;
+#else
+    volatile uint8_t g_n64AudioRspEffectSidecar = 1;
+#endif
+#if defined(FAKE08_AUDIO_RSP_EARLY_OFF)
+    volatile uint8_t g_n64AudioRspEarlyLane = 2;
+#else
+    volatile uint8_t g_n64AudioRspEarlyLane = 1;
+#endif
 
     inline bool rsp_osc_kernel_supported(uint8_t instrument,
                                          uint8_t filters) {
@@ -1951,6 +1984,9 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     N64AudioRspOscillatorLane rspOscLanes[4] = {};
     int rspOscNote[4] = {-1, -1, -1, -1};
     fixed16_t rspOscExpectedPhi[4] = {};
+    bool rspOscBulkRun[4] = {false, false, false, false};
+    int rspOscEffectLane = -1;
+    N64AudioRspOscillatorEffects rspOscEffects = {};
 #endif
     chunk_len = std::min(chunk_len, n64_audio_rsp_chunk_limit());
     N64AudioRspChunk rsp_chunk =
@@ -2060,6 +2096,32 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             AUDIO_STAGE_MARK(st_music);
 
             z8::fixed_synth_param& last_synth = channel_state.last_synth;
+            bool channel_idle = false;
+            fixed16_t value = 0;
+            fixed16_t chan_reverb1_value, chan_reverb2_value;
+            fixed16_t chan_damp1_value, chan_damp2_value;
+            FilterDecode &fm = filterMemo[chan];
+            bool state_fast = false;
+
+#if defined(__N64__) && defined(FAKE08_AUDIO_OSC_KERNEL) \
+    && !defined(FAKE08_AUDIO_STRESS)
+            // The first sample already committed this lane's complete state,
+            // oscillator descriptor and invariant effect gains. Keep the
+            // music clock and stored-music pickup above, then join the normal
+            // shared hw-effect/staging epilogue below. This keeps the shortcut
+            // small enough not to evict the VM/audio loop from the 4 KiB I$.
+            if (k != 0 && rspOscBulkRun[chan]
+                && rspOscEffectLane == chan
+                && g_n64AudioRspEffectSidecar == 1
+                && g_n64AudioRspEarlyLane == 1) {
+                chan_reverb1_value = rspOscEffects.reverb1;
+                chan_reverb2_value = rspOscEffects.reverb2;
+                chan_damp1_value = rspOscEffects.damp1;
+                chan_damp2_value = rspOscEffects.damp2;
+                ++s_rspOscFrontFastSamples;
+                goto rspOscEffectsDecoded;
+            }
+#endif
 
             // See `settled` above for why this is exact. Evaluated here rather
             // than at the top of the channel so it sees the result of the music
@@ -2074,15 +2136,53 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             // have done nothing. Deleting the term changes no output, which is
             // why no fixture in test/audiotests.cpp can tell it apart -- do not
             // read its presence as evidence that the clock depends on it.
-            bool const channel_idle =
+            channel_idle =
                 channel_state.main_sfx.sfx == -1 &&
                 channel_state.sfx_music == -1 &&
                 channel_state.fade <= 0 &&
                 !(chan == 0 && _audioStateFixed._musicChannel.pattern != -1);
 
-            fixed16_t value = 0;
-            fixed16_t chan_reverb1_value, chan_reverb2_value, chan_damp1_value, chan_damp2_value;
+#if defined(__N64__) && defined(FAKE08_AUDIO_OSC_KERNEL) \
+    && !defined(FAKE08_AUDIO_STRESS)
+            if (rspOscBulkRun[chan]
+                && g_n64AudioRspFrontFast == 1) {
+                // k=0 decoded this steady lane's invariant effect byte and
+                // committed the complete oscillator descriptor. Later samples
+                // need only copy those four effect gains into the RSP staging
+                // planes; re-running synth selection, fade tests, filter-key
+                // validation and placeholder oscillator decisions cannot
+                // change any state or output.
+                chan_reverb1_value = fm.reverb1;
+                chan_reverb2_value = fm.reverb2;
+                chan_damp1_value = fm.damp1;
+                chan_damp2_value = fm.damp2;
+                AUDIO_PROBE_MARK(px_decode);
 
+                if (cc.force_reverb1) chan_reverb1_value = FIXED16_ONE;
+                if (cc.force_reverb2) chan_reverb2_value = FIXED16_ONE;
+                if (cc.force_damp1) chan_damp1_value = FIXED16_ONE;
+                if (cc.force_damp2) chan_damp2_value = FIXED16_ONE;
+                AUDIO_PROBE_MARK(px_hwfx);
+                AUDIO_STAGE_MARK(st_fx);
+
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+                uint8_t const inst = last_synth.instrument;
+                s_audioStageProfile.rspEligible[inst]++;
+                if (inst == z8::synth::INST_ORGAN) {
+                    if (last_synth.filters & 0x4)
+                        s_audioStageProfile.rspOrganBuzz++;
+                    else
+                        s_audioStageProfile.rspOrganPlain++;
+                }
+                if (!rspEligibleRun[chan]) {
+                    s_audioStageProfile.rspEligibleSegments++;
+                    rspEligibleRun[chan] = true;
+                }
+#endif
+                ++s_rspOscFrontFastSamples;
+                settled[chan] = false;
+            } else
+#endif
             if (channel_idle && settled[chan]) {
 #if defined(__N64__) && defined(FAKE08_AUDIO_RSP_OSC) && !defined(FAKE08_AUDIO_OSC_KERNEL)
                 s_rspWaveCacheValid[chan] = false;
@@ -2108,7 +2208,14 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 chan_damp2_value   = cc.force_damp2 ? FIXED16_ONE : 0;
                 AUDIO_STAGE_MARK(st_fx);
             } else {
-            bool state_fast = false;
+#if defined(__N64__) && defined(FAKE08_AUDIO_OSC_KERNEL)
+            if (rspOscBulkRun[chan]) {
+                // The first sample advanced this lane's remaining steady
+                // state in one operation. Its descriptor already covers the
+                // complete chunk, so the later samples need no CPU state call.
+                state_fast = true;
+            } else
+#endif
             if (!is_pause && g_audioStateFast)
             {
                 AUDIO_PROBE_MARK(st_pre);
@@ -2192,6 +2299,56 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                         rspOscExpectedPhi[chan] =
                             last_synth.phi + rspDphi;
                         rspOscSample = true;
+                        // The normal fast path has already advanced the first
+                        // sample. If every remaining sample stays in this note,
+                        // commit the rest of offset/time/phase once and let the
+                        // RSP descriptor stand in for all per-sample calls.
+                        // A changing music master gain still needs the original
+                        // per-sample descriptor validation.
+                        bool buzzStable = true;
+                        if (rspInst == z8::synth::INST_SAW
+                            && (rspFilters & 0x4) != 0) {
+                            uint32_t phi = (uint32_t)last_synth.phi;
+                            uint32_t const startPhi = phi;
+                            uint32_t const dphi = (uint32_t)rspDphi;
+                            for (size_t i = 1; i < chunk_len; ++i) {
+                                phi += dphi;
+                                if (((phi ^ startPhi)
+                                     & (uint32_t)FIXED16_ONE) != 0) {
+                                    buzzStable = false;
+                                    break;
+                                }
+                            }
+                        }
+                        bool const bulkEligible =
+                            g_n64AudioRspBulkAdvance == 1
+                            && chunk_len > 1
+                            && (!last_synth.is_music || !music_gain_changes)
+                            // set_music_pattern_fixed stops and may relaunch
+                            // every music channel. Do not pre-advance a lane
+                            // across a later sample that can trigger it.
+                            && (!channel_state.is_music
+                                || _audioStateFixed._musicChannel.pattern < 0
+                                || (fixed16_t)(
+                                    (uint32_t)_audioStateFixed._musicChannel.offset
+                                    + (uint32_t)music_offset_step
+                                        * (uint32_t)(chunk_len - 1))
+                                    < _audioStateFixed._musicChannel.length)
+                            && buzzStable;
+                        if (bulkEligible
+                            && advance_steady_sfx_run_fixed(
+                                channel_state.main_sfx, last_synth,
+                                channel_state.can_loop, chunk_len - 1)) {
+                            rspOscLanes[chan].samples = (uint8_t)chunk_len;
+                            rspOscBulkRun[chan] = true;
+                            ++s_rspOscBulkRuns;
+                            s_rspOscBulkSamples += chunk_len - 1;
+                        } else if (g_n64AudioRspBulkAdvance == 1
+                                   && chunk_len > 1) {
+                            ++s_rspOscBulkRejected;
+                        }
+                    } else if (rspOscBulkRun[chan]) {
+                        rspOscSample = true;
                     } else if (rspOscLanes[chan].samples == k
                                && channel_state.main_sfx.note_cache.note_id
                                       == rspOscNote[chan]
@@ -2235,6 +2392,12 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                     filter_detune(last_synth.filters) == 0;
                 if (rspEligible) {
                     s_audioStageProfile.rspEligible[inst]++;
+                    if (inst == z8::synth::INST_ORGAN) {
+                        if (last_synth.filters & 0x4)
+                            s_audioStageProfile.rspOrganBuzz++;
+                        else
+                            s_audioStageProfile.rspOrganPlain++;
+                    }
                     if (!rspEligibleRun[chan]) {
                         s_audioStageProfile.rspEligibleSegments++;
                         rspEligibleRun[chan] = true;
@@ -2361,7 +2524,6 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                 AUDIO_PROBE_MARK(px_harsh);
             }
 
-            FilterDecode &fm = filterMemo[chan];
             if (fm.key != (int)last_synth.filters) {
                 uint8_t const reverb = (last_synth.filters / 24) % 3;
                 uint8_t const dampen = (last_synth.filters / 72) % 3;
@@ -2431,6 +2593,10 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             }
 #endif
 
+#if defined(__N64__) && defined(FAKE08_AUDIO_OSC_KERNEL) \
+    && !defined(FAKE08_AUDIO_STRESS)
+rspOscEffectsDecoded:
+#endif
             AUDIO_PROBE_MARK(st_fx);
 
             // hw can force fx passes
@@ -2507,13 +2673,31 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             // sink -- see the chunking comment above -- so it is staged and
             // run in a second pass over the chunk.
 #if defined(__N64__)
-            n64_audio_rsp_stage_set(rsp_chunk.value, k, chan, value);
-            n64_audio_rsp_stage_reverb(
-                rsp_chunk, k, chan,
-                chan_reverb1_value, chan_reverb2_value);
-            n64_audio_rsp_stage_damp(
-                rsp_chunk, k, chan,
-                chan_damp1_value, chan_damp2_value);
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+            bool const constantEffectSample =
+                rspOscBulkRun[chan] && k != 0
+                && (rspOscEffectLane == chan);
+            if (!constantEffectSample) {
+#endif
+                n64_audio_rsp_stage_set(rsp_chunk.value, k, chan, value);
+                n64_audio_rsp_stage_reverb(
+                    rsp_chunk, k, chan,
+                    chan_reverb1_value, chan_reverb2_value);
+                n64_audio_rsp_stage_damp(
+                    rsp_chunk, k, chan,
+                    chan_damp1_value, chan_damp2_value);
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+            }
+            if (k == 0 && rspOscBulkRun[chan]
+                && rspOscEffectLane < 0
+                && g_n64AudioRspEffectSidecar == 1) {
+                rspOscEffectLane = chan;
+                rspOscEffects = {
+                    chan_reverb1_value, chan_reverb2_value,
+                    chan_damp1_value, chan_damp2_value
+                };
+            }
+#endif
 #else
             stage_value[k][chan] = value;
             stage_damp1[k][chan] = chan_damp1_value;
@@ -2575,6 +2759,25 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     unsigned rspOscLaneCount = 0;
     unsigned rspOscSampleCount = 0;
     int rspOscSelectedLane = -1;
+    unsigned rspOscFullCandidates = 0;
+    for (int chan = 0; chan < 4; ++chan) {
+        uint8_t const samples = rspOscLanes[chan].samples;
+        if (samples == 0) continue;
+        ++s_rspOscCandidateLanes;
+        s_rspOscCandidateSamples += samples;
+        if (samples == chunk_len) {
+            ++rspOscFullCandidates;
+        } else {
+            ++s_rspOscShortLanes;
+            s_rspOscShortSamples += samples;
+        }
+    }
+    ++s_rspOscMultiplicity[rspOscFullCandidates];
+    if (rspOscFullCandidates > 1) {
+        s_rspOscContendedLanes += rspOscFullCandidates - 1;
+        s_rspOscContendedSamples +=
+            (rspOscFullCandidates - 1) * chunk_len;
+    }
     for (int chan = 0; chan < 4; ++chan) {
         // The RSP uses one static enable predicate per lane. If a note or
         // two-cycle boundary ended this lane inside the chunk, reconstruct
@@ -2626,9 +2829,28 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
     }
     rspOscLaneCount = rspOscSelectedLane >= 0 ? 1u : 0u;
     rspOscSampleCount = rspOscLaneCount ? (unsigned)chunk_len : 0u;
+    N64AudioRspOscillatorEffects const *rspOscEffectSidecar = nullptr;
+    if (rspOscEffectLane >= 0) {
+        if (rspOscSelectedLane == rspOscEffectLane) {
+            rspOscEffectSidecar = &rspOscEffects;
+        } else {
+            // A naturally extended candidate in an earlier channel can beat
+            // the first bulk lane to the one-voice time-vector kernel. Restore
+            // the latter's skipped gains before it falls back to CPU samples.
+            for (size_t k = 1; k < chunk_len; ++k) {
+                n64_audio_rsp_stage_reverb(
+                    rsp_chunk, k, rspOscEffectLane,
+                    rspOscEffects.reverb1, rspOscEffects.reverb2);
+                n64_audio_rsp_stage_damp(
+                    rsp_chunk, k, rspOscEffectLane,
+                    rspOscEffects.damp1, rspOscEffects.damp2);
+            }
+        }
+    }
     if (rspOscLaneCount != 0)
         useOscillatorStage = n64_audio_rsp_queue_oscillator_stage(
-            rspOscLanes, chunk_len, rsp_chunk.value);
+            rspOscLanes, chunk_len, rsp_chunk.value,
+            rspOscEffectSidecar);
     if (useOscillatorStage) {
         ++s_rspOscKernelChunks;
         s_rspOscKernelLanes += rspOscLaneCount;
@@ -2909,6 +3131,9 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             (unsigned long)p.rspEligible[4],
             (unsigned long)p.rspEligible[5],
             (unsigned long)p.rspEligibleSegments);
+        debugf("audio RSP organ census (plain/buzz): %lu/%lu\n",
+            (unsigned long)p.rspOrganPlain,
+            (unsigned long)p.rspOrganBuzz);
 #endif
         uint32_t const denom = total ? total : 1;
         debugf("audio stages (%% of measured): state=%lu%% synth=%lu%% reverb=%lu%% filter=%lu%% stage=%lu%%\n",
@@ -2922,8 +3147,35 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             (unsigned long)s_rspOscKernelChunks,
             (unsigned long)s_rspOscKernelLanes,
             (unsigned long)s_rspOscKernelSamples);
+        debugf("audio RSP oscillator coverage: candidates=%lu/%lu short=%lu/%lu contended=%lu/%lu multiplicity=%lu,%lu,%lu,%lu,%lu\n",
+            (unsigned long)s_rspOscCandidateLanes,
+            (unsigned long)s_rspOscCandidateSamples,
+            (unsigned long)s_rspOscShortLanes,
+            (unsigned long)s_rspOscShortSamples,
+            (unsigned long)s_rspOscContendedLanes,
+            (unsigned long)s_rspOscContendedSamples,
+            (unsigned long)s_rspOscMultiplicity[0],
+            (unsigned long)s_rspOscMultiplicity[1],
+            (unsigned long)s_rspOscMultiplicity[2],
+            (unsigned long)s_rspOscMultiplicity[3],
+            (unsigned long)s_rspOscMultiplicity[4]);
+        debugf("audio RSP bulk advance: runs=%lu samples=%lu rejected=%lu enabled=%u\n",
+            (unsigned long)s_rspOscBulkRuns,
+            (unsigned long)s_rspOscBulkSamples,
+            (unsigned long)s_rspOscBulkRejected,
+            (unsigned)(g_n64AudioRspBulkAdvance == 1));
+        debugf("audio RSP bulk front: samples=%lu enabled=%u\n",
+            (unsigned long)s_rspOscFrontFastSamples,
+            (unsigned)(g_n64AudioRspFrontFast == 1));
         s_rspOscKernelChunks = s_rspOscKernelLanes =
             s_rspOscKernelSamples = 0;
+        s_rspOscCandidateLanes = s_rspOscCandidateSamples = 0;
+        s_rspOscShortLanes = s_rspOscShortSamples = 0;
+        s_rspOscContendedLanes = s_rspOscContendedSamples = 0;
+        for (uint32_t &count : s_rspOscMultiplicity) count = 0;
+        s_rspOscBulkRuns = s_rspOscBulkSamples =
+            s_rspOscBulkRejected = 0;
+        s_rspOscFrontFastSamples = 0;
 #endif
         s_audioStageProfile = AudioStageProfile{};
     }
@@ -2980,6 +3232,50 @@ bool Audio::advance_steady_sfx_fixed(sfx_state_fixed& cur_sfx,
     synth.phi += memo.phi_step;
     return true;
 }
+
+#if defined(__N64__) && defined(FAKE08_AUDIO_OSC_KERNEL)
+// Advance the already-validated remainder of one steady oscillator run. This
+// is deliberately a sibling of the one-sample helper rather than code in the
+// fill loop: it executes once per RSP chunk and does not expand the hot loop's
+// direct-mapped I-cache footprint. All checks happen before the three writes,
+// so a boundary rejection leaves the authoritative state untouched.
+__attribute__((noinline))
+bool Audio::advance_steady_sfx_run_fixed(sfx_state_fixed& cur_sfx,
+                                         z8::fixed_synth_param& synth,
+                                         bool can_loop,
+                                         size_t samples)
+{
+    if (samples == 0 || cur_sfx.sfx < 0)
+        return samples == 0;
+
+    sfx_note_cache const& memo = cur_sfx.note_cache;
+    fixed16_t const offset = cur_sfx.offset;
+    int const note_id = fixed16_to_int(offset);
+    if (!memo.valid || memo.note_id != note_id
+        || memo.fx != FX_NO_EFFECT || memo.custom
+        || memo.base_volume <= 0)
+        return false;
+
+    // Unsigned arithmetic spells out the wrap semantics of the existing
+    // repeated fixed-point additions without invoking signed-overflow UB.
+    uint32_t const count = (uint32_t)samples;
+    fixed16_t const next_offset = (fixed16_t)(
+        (uint32_t)offset + (uint32_t)memo.offset_per_frame * count);
+    fixed16_t const next_time = (fixed16_t)(
+        (uint32_t)cur_sfx.time + (uint32_t)memo.offset_per_frame * count);
+
+    if (fixed16_to_int(next_offset) != note_id
+        || (can_loop && memo.loop_range > 0 && next_offset >= memo.loop_end)
+        || (memo.has_end && next_time >= memo.end_time))
+        return false;
+
+    cur_sfx.offset = next_offset;
+    cur_sfx.time = next_time;
+    synth.phi = (fixed16_t)(
+        (uint32_t)synth.phi + (uint32_t)memo.phi_step * count);
+    return true;
+}
+#endif
 
 
 void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
@@ -3228,7 +3524,15 @@ void Audio::FillMonoAudioBuffer(void *audioBuffer, size_t offset, size_t size){
 extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_pad() {
 #ifndef FAKE08_AUDIO_ICACHE_PAD
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+// The RSP-owned lane continuation adds one 128-byte link-alignment quantum to
+// FillAudioBufferFixed. Take that quantum out of the front reservation so
+// synth::waveform_fixed keeps the replay-swept address. synth.cpp removes the
+// same quantum from the complete window, preserving every later address too.
+#define FAKE08_AUDIO_ICACHE_PAD 9632
+#else
 #define FAKE08_AUDIO_ICACHE_PAD 9760
+#endif
 #endif
 #define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
 #define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)

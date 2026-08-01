@@ -125,6 +125,8 @@ namespace {
     // arena consumed at the head of SynthCmd_FusedChain.
     alignas(16) N64AudioRspOscillatorLane s_oscillatorLanes[4];
     uint8_t s_oscillatorCycleMask = 0;
+    N64AudioRspOscillatorEffects s_oscillatorEffects = {};
+    bool s_oscillatorEffectsValid = false;
 #endif
 
     // Packing must match SynthCmd_WaveformBlock's a3 in rsp_synth.S. The
@@ -917,11 +919,16 @@ namespace {
     // code moved this TU's BSS by 0x4c0 and made an inactive kernel cost about
     // 1.4 ms/fill. Pin the entire CPU-touched staging runway to the exact
     // replay-proven cache colors of the baseline build. The padding also puts
-    // the new 16-byte-per-slot sidecar immediately before the descriptor,
-    // consuming an otherwise empty part of the color window.
+    // the new 32-byte-per-slot oscillator/effect sidecar immediately before
+    // the descriptor, consuming an otherwise empty part of the color window.
+    struct OscillatorSidecar {
+        N64AudioRspOscillatorLane oscillator;
+        N64AudioRspOscillatorEffects effects;
+    };
+    static_assert(sizeof(OscillatorSidecar) == 32);
     struct alignas(8 * 1024) LiveStageArena {
-        uint8_t colorPad[0x13c0];
-        N64AudioRspOscillatorLane oscillator[kLiveStageChunks];
+        uint8_t colorPad[0x1390];
+        OscillatorSidecar oscillator[kLiveStageChunks];
         ChainDescriptor descriptor[kLiveStageChunks];
         EffectPair dampAmt2[kLiveStageChunks][kMixSamples];
         EffectPair dampAmt1[kLiveStageChunks][kMixSamples];
@@ -931,7 +938,7 @@ namespace {
         BiquadBlock damp2Storage;
         BiquadBlock damp1Storage;
     };
-    static_assert(offsetof(LiveStageArena, oscillator) == 0x13c0);
+    static_assert(offsetof(LiveStageArena, oscillator) == 0x1390);
     static_assert(offsetof(LiveStageArena, descriptor) == 0x13f0);
     static_assert(offsetof(LiveStageArena, dampAmt2) == 0x1480);
     static_assert(offsetof(LiveStageArena, dampAmt1) == 0x1a80);
@@ -1423,6 +1430,51 @@ namespace {
                 (unsigned)kMixSamples);
           }
         }
+
+        // The cart that motivated the time-vector kernel is dry in its heavy
+        // interval, so its long replay cannot validate the constant-effect
+        // scatter. Drive one wet voice through both reverb passes and both
+        // damp filters here. The live verifier is an independent CPU model of
+        // that complete chain and catches either the wrong selected lane or a
+        // bad hi/lo sidecar offset.
+        n64_audio_rsp_reset();
+        for (int chan = 0; chan < 4; ++chan) {
+            d1[chan].init(z8::filter::type::highshelf,
+                          2400.0f, 1.0f, -6.0f);
+            d2[chan].init(z8::filter::type::lpf,
+                          1600.0f, 1.0f, 0.0f);
+        }
+        N64AudioRspChunk wetChunk = n64_audio_rsp_begin_chunk(f1, f2);
+        for (size_t i = 0; i < kMixSamples; ++i)
+            for (int chan = 0; chan < 4; ++chan)
+                effect_set(wetChunk.value[i], chan, 0);
+        constexpr int kWetChannel = 2;
+        N64AudioRspOscillatorLane wetLanes[4] = {};
+        wetLanes[kWetChannel] = {
+            kPhi0, kDphi, FIXED16_ONE, z8::synth::INST_SAW, 0,
+            (uint8_t)kMixSamples, 0
+        };
+        N64AudioRspOscillatorEffects const wetEffects = {
+            FIXED16_ONE / 4, FIXED16_ONE / 8,
+            FIXED16_ONE / 2, FIXED16_ONE / 3
+        };
+        n64_audio_rsp_stage_reverb(
+            wetChunk, 0, kWetChannel,
+            wetEffects.reverb1, wetEffects.reverb2);
+        n64_audio_rsp_stage_damp(
+            wetChunk, 0, kWetChannel,
+            wetEffects.damp1, wetEffects.damp2);
+        uint32_t const mismatchesBefore = s_verifyMismatches;
+        bool const wetQueued = n64_audio_rsp_queue_oscillator_stage(
+            wetLanes, kMixSamples, wetChunk.value, &wetEffects);
+        n64_audio_rsp_submit_chunk(
+            wetChunk, kMixSamples, 0, 0, s_continuityOut, wetQueued);
+        n64_audio_rsp_fill_end(f1, f2);
+        debugf("RSP oscillator constant effects: %u/%u frames match CPU oracle\n",
+            (unsigned)(kMixSamples
+                - (s_verifyMismatches - mismatchesBefore)),
+            (unsigned)kMixSamples);
+
         s_verifyCount = 0;
         s_verifyChunks = 0;
         s_verifyValid = false;
@@ -1539,6 +1591,15 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
                     chunk.dampStaged ? effect_get(dampA[k], chan) : 0;
                 damp2[k][chan] =
                     chunk.dampStaged ? effect_get(dampB[k], chan) : 0;
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+                if (oscillatorStage && s_oscillatorEffectsValid
+                    && s_oscillatorLanes[chan].samples != 0) {
+                    reverb1[k][chan] = s_oscillatorEffects.reverb1;
+                    reverb2[k][chan] = s_oscillatorEffects.reverb2;
+                    damp1[k][chan] = s_oscillatorEffects.damp1;
+                    damp2[k][chan] = s_oscillatorEffects.damp2;
+                }
+#endif
             }
         }
         live_verify_chunk(value, reverb1, reverb2, damp1, damp2, len,
@@ -1605,22 +1666,25 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
     desc.reserved = 0;
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
     if (oscillatorStage) {
-        N64AudioRspOscillatorLane *osc =
+        OscillatorSidecar *sidecar =
             &s_liveOscillatorDescriptor[chunk.slot];
         int channel = 0;
         while (channel < 4 && s_oscillatorLanes[channel].samples == 0)
             ++channel;
         assertf(channel < 4,
                 "oscillator stage queued without an eligible voice");
-        *osc = s_oscillatorLanes[channel];
+        sidecar->oscillator = s_oscillatorLanes[channel];
+        sidecar->effects = s_oscillatorEffects;
         data_cache_hit_writeback_invalidate(
-            osc, sizeof(*osc));
+            sidecar, sizeof(*sidecar));
         // High-byte metadata: bits 1:0 select the destination channel and
-        // bit 2 carries the SAW-buzz two-cycle phase bit.
+        // bit 2 carries the SAW-buzz two-cycle phase bit. Bit 3 asks each
+        // effect pass to scatter the constant gains from the sidecar.
         uint8_t const metadata = (uint8_t)channel
-            | (uint8_t)(((s_oscillatorCycleMask >> channel) & 1u) << 2);
+            | (uint8_t)(((s_oscillatorCycleMask >> channel) & 1u) << 2)
+            | (s_oscillatorEffectsValid ? 0x08u : 0u);
         desc.reserved =
-            ((uint32_t)PhysicalAddr(osc) & 0x00ffffffu)
+            ((uint32_t)PhysicalAddr(sidecar) & 0x00ffffffu)
             | ((uint32_t)metadata << 24);
     }
 #endif
@@ -1706,11 +1770,13 @@ bool n64_audio_rsp_wait_waveform(int slot, fixed16_t *out, size_t count) {
 
 bool n64_audio_rsp_queue_oscillator_stage(
     const N64AudioRspOscillatorLane lanes[4], size_t count,
-    N64AudioRspEffectPair *fallbackStage) {
+    N64AudioRspEffectPair *fallbackStage,
+    const N64AudioRspOscillatorEffects *constantEffects) {
 #if !defined(FAKE08_AUDIO_OSC_KERNEL)
     (void)lanes;
     (void)count;
     (void)fallbackStage;
+    (void)constantEffects;
     return false;
 #else
     if (!lanes || !fallbackStage || count == 0 || count > 32 ||
@@ -1734,6 +1800,8 @@ bool n64_audio_rsp_queue_oscillator_stage(
     if (!any || multiple) return false;
     std::memcpy(s_oscillatorLanes, lanes, sizeof(s_oscillatorLanes));
     s_oscillatorCycleMask = cycleMask;
+    s_oscillatorEffectsValid = constantEffects != nullptr;
+    if (constantEffects) s_oscillatorEffects = *constantEffects;
     // submit_chunk copies this tail into its per-slot chain descriptor. The
     // fallback plane is already the descriptor's normal `stage` pointer, so
     // no second flush or rspq command is needed here.

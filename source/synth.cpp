@@ -484,7 +484,20 @@ fixed16_t synth::waveform_phaser_fixed(fixed_synth_param &params,
 // Thus the swept waveform and every downstream text/data section retain their
 // measured cache colors.
 #ifndef FAKE08_AUDIO_ICACHE_PAD
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+#define FAKE08_AUDIO_ICACHE_PAD 9632
+#else
 #define FAKE08_AUDIO_ICACHE_PAD 9760
+#endif
+#endif
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+// FillAudioBufferFixed grows by one 128-byte link quantum when the oscillator
+// continuation is present. Reducing both the front pad (above) and the whole
+// complementary window by that quantum keeps waveform_fixed and all later
+// text/data at their pre-continuation addresses.
+#define FAKE08_AUDIO_ICACHE_WINDOW 17108
+#else
+#define FAKE08_AUDIO_ICACHE_WINDOW 17236
 #endif
 #define FAKE08_AUDIO_PAD_STRING_INNER(x) #x
 #define FAKE08_AUDIO_PAD_STRING(x) FAKE08_AUDIO_PAD_STRING_INNER(x)
@@ -496,13 +509,14 @@ void n64_audio_icache_color_tail() {
         // move. The 0xa0 constant adjustment combines with the default pad's
         // +0x40 compensation for Audio.o's smaller fill body and section
         // alignment to reserve the helper's full 0xe0-byte link slot.
-        ".space (17236 - "
+        ".space (" FAKE08_AUDIO_PAD_STRING(FAKE08_AUDIO_ICACHE_WINDOW) " - "
         FAKE08_AUDIO_PAD_STRING(FAKE08_AUDIO_ICACHE_PAD) ")\n"
         ".global n64_audio_icache_color_tail_end\n"
         "n64_audio_icache_color_tail_end:\n");
 }
 #undef FAKE08_AUDIO_PAD_STRING
 #undef FAKE08_AUDIO_PAD_STRING_INNER
+#undef FAKE08_AUDIO_ICACHE_WINDOW
 #endif
 
 // Rare arpeggio-note initialization is deliberately kept out of Audio.cpp's

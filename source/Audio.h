@@ -246,6 +246,11 @@ class Audio {
     bool advance_steady_sfx_fixed(sfx_state_fixed& cur_sfx,
                                   z8::fixed_synth_param& synth,
                                   bool can_loop);
+#if defined(__N64__) && defined(FAKE08_AUDIO_OSC_KERNEL)
+    bool advance_steady_sfx_run_fixed(sfx_state_fixed& cur_sfx,
+                                      z8::fixed_synth_param& synth,
+                                      bool can_loop, size_t samples);
+#endif
     void rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_in_range,
                             fixed16_t freq_factor, fixed16_t length, bool is_music,
                             bool half_rate, int32_t rate_denom);

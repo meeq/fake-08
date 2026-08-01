@@ -186,6 +186,37 @@ N64_CXXFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
 N64_RSPASFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
 endif
 
+# Layout-matched control arm for the chunk-level steady-state advance used by
+# the oscillator kernel. The implementation and its branch remain present;
+# only one volatile data initializer changes, so ON/OFF ROMs have identical
+# code placement for replay A/B measurements.
+ifdef AUDIO_RSP_BULK_OFF
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_BULK_OFF
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_BULK_OFF
+endif
+
+# Layout-matched control for the samples 2..32 bulk-lane front-half shortcut.
+# As above, both values are nonzero so the switch stays in .data and only its
+# initializer differs between benchmark ROMs.
+ifdef AUDIO_RSP_FRONT_OFF
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_FRONT_OFF
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_FRONT_OFF
+endif
+
+# Layout-matched control for oscillator constant-effect sidecars. The branch
+# and RSP support remain present; only a volatile initializer changes.
+ifdef AUDIO_RSP_EFFECT_OFF
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_EFFECT_OFF
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_EFFECT_OFF
+endif
+
+# Layout-matched control for the RSP-owned lane's early continuation after
+# music-clock maintenance. Both arms retain identical hot code placement.
+ifdef AUDIO_RSP_EARLY_OFF
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_EARLY_OFF
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_EARLY_OFF
+endif
+
 # Ares-only cache attribution around the complete fixed-point audio fill.
 # This uses emux profiling opcodes, which intentionally trap on real hardware;
 # it is a layout-sweep diagnostic, never a shipping option. The report splits
@@ -200,10 +231,13 @@ endif
 # Shift synth.o after Audio.o without changing the audio implementation.
 # A complementary reservation at the end of synth.o keeps all later text and
 # data at a fixed cache phase, making this an I$ experiment rather than an
-# accidental I$ + D$ recoloring. The shipping default is the replay-swept
-# 9760-byte front reservation, adjusted to retain that swept waveform phase
-# after the arpeggio spacer, compact state helper, and cold phaser split; pass
-# another multiple of 32 to re-sweep the VR4300's 16 KiB direct-mapped I$.
+# accidental I$ + D$ recoloring. The normal shipping default is the
+# replay-swept 9760-byte front reservation, adjusted to retain that waveform
+# phase after the arpeggio spacer, compact state helper, and cold phaser split.
+# The oscillator-kernel build uses 9632 because its RSP-owned lane continuation
+# grows the preceding fill by exactly 128 bytes; synth.cpp reduces the complete
+# complementary window by the same amount so all later addresses remain fixed.
+# Pass another multiple of 32 to re-sweep the VR4300's 16 KiB direct-mapped I$.
 # Every sweep arm must use a distinct BUILD_DIR because n64.mk does not track
 # command-line flag changes as object prerequisites.
 ifdef AUDIO_ICACHE_PAD
@@ -223,7 +257,7 @@ endif
 # AUDIO_ICACHE_PAD builds are sweep arms, AUDIO_PROBE removes the window, and
 # PROFILE instruments unrelated hot text; all must remain free to link at
 # deliberately different addresses. Shipping builds still enforce the lock.
-ifeq ($(strip $(PROFILE)$(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_RSP_OSC)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
+ifeq ($(strip $(PROFILE)$(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_RSP_OSC)$(AUDIO_RSP_OSC_KERNEL)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
 LDFLAGS += --defsym=__fake08_preserve_audio_layout=1
 LDFLAGS += -T$(CURDIR)/audio_icache_layout.ld
 endif

@@ -77,6 +77,18 @@ struct N64AudioRspOscillatorLane {
 static_assert(sizeof(N64AudioRspOscillatorLane) == 16,
               "oscillator lane descriptor must remain DMA-friendly");
 
+// Constant effect gains for a steady oscillator lane. The fused command
+// scatters these into the selected channel after each compact effect-plane
+// DMA, avoiding one CPU staging write per active plane and sample.
+struct N64AudioRspOscillatorEffects {
+    fixed16_t reverb1;
+    fixed16_t reverb2;
+    fixed16_t damp1;
+    fixed16_t damp2;
+};
+static_assert(sizeof(N64AudioRspOscillatorEffects) == 16,
+              "oscillator effect sidecar must remain DMA-friendly");
+
 inline void n64_audio_rsp_stage_set(N64AudioRspEffectPair *stage,
                                     size_t sample, int channel,
                                     fixed16_t value) {
@@ -174,4 +186,5 @@ bool n64_audio_rsp_wait_waveform(int slot, fixed16_t *out, size_t count);
 // plane. Other simultaneous voices remain in the CPU fallback plane.
 bool n64_audio_rsp_queue_oscillator_stage(
     const N64AudioRspOscillatorLane lanes[4], size_t count,
-    N64AudioRspEffectPair *fallbackStage);
+    N64AudioRspEffectPair *fallbackStage,
+    const N64AudioRspOscillatorEffects *constantEffects = nullptr);

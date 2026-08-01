@@ -1340,11 +1340,15 @@ SynthCmd_FusedChain:
     srl s0, s0, 8
     li s4, %lo(OSC_DESC_BUFFER)
     jal DMAIn
-    li t0, 16 - 1
+    li t0, 32 - 1
     li t4, %lo(CHAIN_DESC_BUFFER)
     lw s0, 4(t4)
     lw t9, 44(t4)
     srl s3, t9, 24
+    # Keep oscillator metadata above the two reverb-mask bits in fp so all
+    # four effect helpers can see the selected channel and constant-gain flag.
+    sll t0, s3, 8
+    or fp, fp, t0
     move a1, s6
     li s5, 1
     j SynthOscPopulate
@@ -1387,6 +1391,9 @@ SynthChainSkipExpand:
     li t4, %lo(CHAIN_DESC_BUFFER)
     lw a0, 8(t4)
     lw a1, 36(t4)
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    li a3, 16
+#endif
     jal SynthChainReverbPass
     move a2, s6
 SynthChainSkipRev1:
@@ -1398,6 +1405,9 @@ SynthChainSkipRev1:
     li t4, %lo(CHAIN_DESC_BUFFER)
     lw a0, 12(t4)
     lw a1, 32(t4)
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    li a3, 20
+#endif
     lw a2, 40(t4)
     jal SynthChainReverbPass
     andi a2, a2, 0xFF
@@ -1417,6 +1427,9 @@ SynthChainSkipRev2:
     lw a0, 24(t4)
     lw a1, 16(t4)
     lw a2, 40(t4)
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    li a3, 24
+#endif
     jal SynthChainBiquad
     andi a2, a2, 0xFF
 
@@ -1424,6 +1437,9 @@ SynthChainSkipRev2:
     lw a0, 28(t4)
     lw a1, 20(t4)
     lw a2, 40(t4)
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    li a3, 28
+#endif
     jal SynthChainBiquad
     andi a2, a2, 0xFF
 
@@ -1456,6 +1472,32 @@ SynthChainReverbPass:
     li s4, %lo(BIQUAD_DAMP_BUFFER)
     jal DMAIn
     addi t0, t1, -1
+
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    # A steady oscillator's effects are invariant for the whole chunk. Patch
+    # only its selected lane in the compact plane after DMA; all other voices
+    # retain their CPU-staged values. fp bit 11 is metadata bit 3.
+    andi t0, fp, 0x800
+    beqz t0, SynthChainReverbEffectsReady
+    srl t1, fp, 8
+    andi t1, t1, 3
+    sll t1, t1, 1
+    li t4, %lo(OSC_DESC_BUFFER)
+    add t4, t4, a3
+    lh t0, 0(t4)
+    lhu t3, 2(t4)
+    li t4, %lo(BIQUAD_DAMP_BUFFER)
+    add t4, t4, t1
+    move t5, a2
+SynthChainReverbEffectScatter:
+    sh t0, 0(t4)
+    sh t3, 8(t4)
+    addi t4, t4, 16
+    addi t5, t5, -1
+    bgtz t5, SynthChainReverbEffectScatter
+    nop
+SynthChainReverbEffectsReady:
+#endif
 
     vbroadcast vrev_halfl, 32768, t3  # Q16.16 0.5 low half
     move s3, zero                     # processed
@@ -1538,6 +1580,33 @@ SynthChainBiquad:
     jal DMAIn
     addi t0, t1, -1
 SynthChainBiquadNoDampDma:
+
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    # The same compact-plane scatter serves each damp pass. A null damp plane
+    # cannot coincide with a positive constant gain: sample zero activated its
+    # mask and pointer before later CPU staging writes were skipped.
+    beqz a1, SynthChainBiquadEffectsReady
+    andi t0, fp, 0x800
+    beqz t0, SynthChainBiquadEffectsReady
+    srl t1, fp, 8
+    andi t1, t1, 3
+    sll t1, t1, 1
+    li t4, %lo(OSC_DESC_BUFFER)
+    add t4, t4, a3
+    lh t0, 0(t4)
+    lhu t3, 2(t4)
+    li t4, %lo(BIQUAD_DAMP_BUFFER)
+    add t4, t4, t1
+    move t5, a2
+SynthChainBiquadEffectScatter:
+    sh t0, 0(t4)
+    sh t3, 8(t4)
+    addi t4, t4, 16
+    addi t5, t5, -1
+    bgtz t5, SynthChainBiquadEffectScatter
+    nop
+SynthChainBiquadEffectsReady:
+#endif
 
     li t4, %lo(BIQUAD_BLOCK)
     lqv vc1h,  0x00,t4
