@@ -42,7 +42,28 @@ SECTIONS {
         __text_start = .;
         *(.boot)
         . = ALIGN(16);
+        __lua_hot_begin = .;
         *(.text.lua_hot)
+        /* Keep the interpreter at its measured VR4300 I-cache color even as
+         * out-of-line helpers grow. __text_start is 0x80000400, so +0x1540
+         * preserves luaV_execute at 0x80001940. The assignment fails rather
+         * than silently moving backwards if the preceding hot span outgrows
+         * its reservation. */
+        . = __text_start + 0x1540;
+        __lua_execute_begin = .;
+        *(.text.lua_execute)
+        *(.text.lua_hot_tail)
+        __lua_hot_end = .;
+        /* The shipping audio path has replay-swept I-cache colors guarded by
+         * audio_icache_layout.ld.  Growing the Lua VM by 0x160 bytes would
+         * otherwise recolor every later function.  Shipping builds define
+         * __fake08_preserve_audio_layout and consume the rest of one complete
+         * 16 KiB VR4300 I-cache period here: generic text then starts at the
+         * old address plus 0x4000.  Observer/profile builds omit the symbol so
+         * their instrumentation does not pay for or depend on this window. */
+        . = DEFINED(__fake08_preserve_audio_layout)
+            ? __text_start + 0x75a0
+            : .;
         *(.text)
         *(.text.*)
         KEEP(*(keep.text.*))
@@ -52,6 +73,11 @@ SECTIONS {
         . = ALIGN(16);
         __text_end  = .;
     } :main
+
+   ASSERT((__lua_execute_begin & 0x3fff) == 0x1940,
+          "Lua interpreter I-cache color changed; re-profile it")
+   ASSERT(__lua_hot_end - __lua_hot_begin <= 0x4000,
+          "Lua hot region outgrew the VR4300's 16 KiB I-cache")
 
    .eh_frame_hdr : { *(.eh_frame_hdr) }
    .eh_frame : { 

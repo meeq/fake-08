@@ -37,19 +37,9 @@ function all(c)
     end
 end
 
-function foreach(c, f)
-    if (c==nil or #c==0) return
-    local i,prev = 1,nil
-    while (i<=#c) do
-        -- Preserve all()'s deletion semantics: advance only when the value
-        -- at the current index survived the callback. If del() shifted the
-        -- next value into this slot, visit that value before incrementing.
-        if (c[i]==prev) i+=1
-        while (i<=#c and c[i]==nil) i+=1
-        prev=c[i]
-        if (prev!=nil) f(prev)
-    end
-end
+-- foreach is registered natively by z8lua. Its continuation-safe callback
+-- loop preserves all()'s deletion and append semantics without paying for
+-- this bookkeeping in VM opcodes.
 
 -- Experimenting with count() on PICO-8 shows that it returns the number
 -- of non-nil elements between c[1] and c[#c], which is slightly different

@@ -207,6 +207,7 @@ endif
 # PROFILE instruments unrelated hot text; all must remain free to link at
 # deliberately different addresses. Shipping builds still enforce the lock.
 ifeq ($(strip $(PROFILE)$(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
+LDFLAGS += --defsym=__fake08_preserve_audio_layout=1
 LDFLAGS += -T$(CURDIR)/audio_icache_layout.ld
 endif
 

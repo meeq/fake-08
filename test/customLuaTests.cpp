@@ -1093,6 +1093,32 @@ TEST_CASE("rare opcodes keep their semantics") {
     lua_close(L);
 }
 
+TEST_CASE("native foreach callbacks can yield") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    int result = luaL_dostring(L,
+        "local co=coroutine.create(function()\n"
+        " local seen={}\n"
+        " foreach({1,2,3},function(v)\n"
+        "  seen[#seen+1]=v\n"
+        "  coroutine.yield(v)\n"
+        " end)\n"
+        " return #seen,seen[1]+seen[2]+seen[3]\n"
+        "end)\n"
+        "local ok,a=coroutine.resume(co)\n"
+        "local ok2,b=coroutine.resume(co)\n"
+        "local ok3,c=coroutine.resume(co)\n"
+        "local ok4,n,sum=coroutine.resume(co)\n"
+        "return ok and ok2 and ok3 and ok4\n"
+        " and a==1 and b==2 and c==3 and n==3 and sum==6\n");
+    CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+    if (result == LUA_OK)
+        CHECK(lua_toboolean(L, -1));
+
+    lua_close(L);
+}
+
 // The registry's __PICO8_SANDBOX table backs a VM-level fallback that keeps
 // the PICO-8 API reachable from code whose _ENV was replaced (real PICO-8
 // 0.2.7 behaves this way for its classic API -- measured 2026-07-28 with an
