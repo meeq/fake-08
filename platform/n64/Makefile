@@ -202,13 +202,13 @@ N64_CXXFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
 N64_RSPASFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
 endif
 
-# Whole-fill event renderer. The CPU remains authoritative for note/control
-# boundaries, but collects all steady built-in oscillator spans for one audio
-# fill before queueing them. SynthCmd_FusedChain expands the CPU fallback and
-# renders every eligible channel directly into its DMEM mix plane before the
-# filter/mix tail. This is deliberately opt-in until replay and hardware
-# measurements prove that the removed CPU work exceeds the larger streaming
-# handoff footprint.
+# Streaming event renderer. The CPU remains authoritative for note/control
+# boundaries, but submits each steady built-in oscillator span as soon as its
+# 32-sample front half is ready. SynthCmd_FusedChain expands the CPU fallback
+# and renders every eligible channel directly into its DMEM mix plane before
+# the filter/mix tail. A three-slot runway bounds the handoff footprint inside
+# the VR4300 D-cache while CPU preparation overlaps the preceding RSP command.
+# This remains opt-in until replay and hardware measurements prove the win.
 ifdef AUDIO_RSP_EVENTS
 N64_CFLAGS += -DFAKE08_AUDIO_OSC_KERNEL -DFAKE08_AUDIO_RSP_EVENTS
 N64_CXXFLAGS += -DFAKE08_AUDIO_OSC_KERNEL -DFAKE08_AUDIO_RSP_EVENTS

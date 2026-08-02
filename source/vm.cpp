@@ -1248,10 +1248,10 @@ void Vm::GameLoop() {
             PROFILE_STOP(kProfileAudioWait);
         }
 
-        // Catch-up fills reuse the one whole-fill arena, so they retire
-        // serially after Draw. This check also covers a buffer that became
-        // writable during Draw: testing only before Draw could defer it for a
-        // complete guest frame and needlessly reduce the AI queue's margin.
+        // Catch-up fills reuse the streaming runway, so they retire serially
+        // after Draw. This check also covers a buffer that became writable
+        // during Draw: testing only before Draw could defer it for a complete
+        // guest frame and needlessly reduce the AI queue's margin.
         while (fillsThisFrame < 4 && _host->shouldFillAudioBuff()) {
             PROFILE_START(kProfileAudio);
             FillAudioBuffer(_host->getAudioBufferPointer(), 0,

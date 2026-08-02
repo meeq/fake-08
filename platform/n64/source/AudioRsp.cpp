@@ -915,13 +915,6 @@ namespace {
                   "must match the RSP fused-chain descriptor");
 
 #if defined(FAKE08_AUDIO_RSP_EVENTS)
-    // The N64 backend currently asks libdragon for 448-frame buffers. Keep a
-    // little room for a changed buffer cadence without turning this gated
-    // experiment into an unbounded arena. A reverb wrap can split a nominal
-    // 32-sample block, hence more descriptors than ceil(frames / 32).
-    constexpr size_t kEventMaxFrames = 512;
-    constexpr size_t kEventMaxChunks = 32;
-
     // One descriptor per control-rate span. Four independent time-vector
     // voices fit naturally in one 64-byte DMA. SynthCmd_FusedChain expands the
     // CPU fallback once, overwrites every eligible lane in DMEM, and continues
@@ -932,22 +925,13 @@ namespace {
     static_assert(sizeof(EventChunkDescriptor) == 64,
                   "must match rsp_synth event sidecar");
 
-    // A whole fill still needs stable CPU-authored fallback/effect planes while
-    // Draw overlaps the queued RSP work. The generated value lanes no longer
-    // return to this arena: they stay in rsp_synth's native mix buffer.
-    struct alignas(16) EventFillArena {
-        EffectPair stage[kEventMaxFrames];
-        EffectPair reverb1[kEventMaxFrames];
-        EffectPair reverb2[kEventMaxFrames];
-        EffectPair damp1[kEventMaxFrames];
-        EffectPair damp2[kEventMaxFrames];
-        ChainDescriptor chain[kEventMaxChunks];
-        EventChunkDescriptor event[kEventMaxChunks];
-    };
-    EventFillArena s_eventArena;
+    // The five CPU-authored planes below already live in the cache-coloured
+    // three-slot runway. Only the four-lane oscillator descriptor is extra.
+    // It follows the same slot lifetime: a wrap syncs before reuse, and the
+    // tail remains stable until n64_audio_rsp_event_wait retires the fill.
+    alignas(16) EventChunkDescriptor s_eventDescriptor[kLiveStageChunks];
     size_t s_eventFramesExpected = 0;
     size_t s_eventFrameNext = 0;
-    size_t s_eventChunkCount = 0;
     bool s_eventFillActive = false;
     bool s_eventFillPending = false;
     z8::filter *s_eventPendingF1[4] = {};
@@ -1525,6 +1509,83 @@ namespace {
         s_verifyValid = false;
         s_verifyOutBase = nullptr;
     }
+
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+    // Exercise the shipping event path across a complete 448-frame buffer.
+    // Fifteen commands wrap the three-slot runway repeatedly; a reverb tap
+    // boundary splits one nominal block, just as it does in a real fill. An
+    // omitted reuse fence or descriptor/plane lifetime mistake becomes a
+    // live-oracle mismatch before the cart starts rather than an intermittent
+    // audio fault.
+    void n64_audio_rsp_test_event_stream() {
+        constexpr size_t kFrames = 448;
+        alignas(16) static uint32_t outStorage[kFrames];
+        data_cache_hit_writeback_invalidate(outStorage, sizeof(outStorage));
+        uint32_t *out = (uint32_t *)UncachedAddr(outStorage);
+
+        static z8::filter d1[4], d2[4];
+        z8::filter *f1[4], *f2[4];
+        for (int chan = 0; chan < 4; ++chan) {
+            d1[chan].init(z8::filter::type::highshelf,
+                          2400.0f, 1.0f, -6.0f);
+            d2[chan].init(z8::filter::type::lpf,
+                          1600.0f + 200.0f * chan, 1.0f, 0.0f);
+            f1[chan] = &d1[chan];
+            f2[chan] = &d2[chan];
+        }
+
+        n64_audio_rsp_reset();
+        uint32_t const mismatchesBefore = s_verifyMismatches;
+        n64_audio_rsp_event_fill_begin(kFrames);
+        size_t base = 0;
+        unsigned chunks = 0;
+        while (base < kFrames) {
+            size_t const len = std::min(
+                std::min(kMixSamples, kFrames - base),
+                n64_audio_rsp_chunk_limit());
+            N64AudioRspChunk chunk = n64_audio_rsp_begin_chunk(f1, f2);
+            for (size_t i = 0; i < len; ++i) {
+                for (int chan = 0; chan < 3; ++chan)
+                    effect_set(chunk.value[i], chan, 0);
+                fixed16_t const fallback =
+                    (fixed16_t)((int32_t)(((base + i) * 811) & 0xffff)
+                                - 32768);
+                effect_set(chunk.value[i], 3, fallback);
+            }
+
+            N64AudioRspOscillatorLane lanes[4] = {};
+            constexpr uint8_t instruments[3] = {
+                z8::synth::INST_SAW,
+                z8::synth::INST_PULSE,
+                z8::synth::INST_SQUARE,
+            };
+            for (int chan = 0; chan < 3; ++chan) {
+                lanes[chan].phi =
+                    (fixed16_t)(12345 + base * 1709 + chan * 8192);
+                lanes[chan].dphi = (fixed16_t)(997 + chan * 211);
+                lanes[chan].gain =
+                    FIXED16_ONE - chan * (FIXED16_ONE / 8);
+                lanes[chan].instrument = instruments[chan];
+                lanes[chan].samples = (uint8_t)len;
+            }
+            bool const queued = n64_audio_rsp_queue_oscillator_stage(
+                lanes, len, chunk.value);
+            assertf(queued, "RSP event-stream test rejected mixed lanes");
+            n64_audio_rsp_submit_chunk(
+                chunk, len, 0, 0, &out[base], queued);
+            base += len;
+            ++chunks;
+        }
+        n64_audio_rsp_fill_end(f1, f2);
+        assertf(n64_audio_rsp_event_wait(),
+                "RSP event-stream test lost its completion fence");
+
+        uint32_t const mismatches = s_verifyMismatches - mismatchesBefore;
+        debugf("RSP streaming event ring: %u/%u frames match CPU oracle across %u chunks\n",
+            (unsigned)(kFrames - mismatches), (unsigned)kFrames,
+            chunks);
+    }
+#endif
 #endif
 
 }
@@ -1562,30 +1623,10 @@ N64AudioRspChunk n64_audio_rsp_begin_chunk(z8::filter *const *f1,
         s_liveStateInBlocks = true;
     }
 
-#if defined(FAKE08_AUDIO_RSP_EVENTS)
-    if (s_eventFillActive) {
-        assertf(s_eventChunkCount < kEventMaxChunks,
-                "RSP event fill exceeded %zu chunks", kEventMaxChunks);
-        assertf(s_eventFrameNext < s_eventFramesExpected,
-                "RSP event fill began a chunk after %zu frames",
-                s_eventFramesExpected);
-        size_t const slot = s_eventChunkCount;
-        size_t const frame = s_eventFrameNext;
-        return {
-            &s_eventArena.stage[frame],
-            &s_eventArena.reverb1[frame],
-            &s_eventArena.reverb2[frame],
-            &s_eventArena.damp1[frame],
-            &s_eventArena.damp2[frame],
-            slot, false, 0, false, 0
-        };
-    }
-#endif
-
     if (s_liveStageNext >= kLiveStageChunks) {
         // Wrapped: the slot about to be reused may still be in flight. Only
-        // two chunks can be in flight because this ring deliberately fits in
-        // the VR4300's 8KB D-cache, so a normal 448-frame fill wraps often.
+        // three chunks can be in flight because this ring deliberately fits
+        // in the VR4300's 8KB D-cache, so a normal 448-frame fill wraps often.
         uint32_t const t0 = TICKS_READ();
         rspq_highpri_sync();
         uint32_t const syncTicks = TICKS_SINCE(t0);
@@ -1678,9 +1719,10 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
     //
     // Do not invalidate these lines. The RSP never writes them, and slot reuse
     // is fenced above, so their cached contents cannot become stale. Keeping
-    // the clean lines resident is important on the VR4300: both 3KB slots fit
-    // in its 8KB D-cache, while writeback+invalidate forced every subsequent
-    // staging store to refill a line we were about to overwrite.
+    // the clean value planes resident is important on the VR4300: the full
+    // three-slot value ring is only 1.5KB, while writeback+invalidate forced
+    // every subsequent staging store to refill a line we were about to
+    // overwrite.
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
     uint32_t const writebackStart = TICKS_READ();
 #endif
@@ -1704,13 +1746,7 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
 
     size_t const shortIndex =
         (s_liveReverbIndex + kReverbShortTap) % kReverbRingSize;
-#if defined(FAKE08_AUDIO_RSP_EVENTS)
-    ChainDescriptor &desc = s_eventFillActive
-        ? s_eventArena.chain[chunk.slot]
-        : s_liveDescriptor[chunk.slot];
-#else
     ChainDescriptor &desc = s_liveDescriptor[chunk.slot];
-#endif
     desc.out = (uint32_t)PhysicalAddr(out);
     desc.stage = (uint32_t)PhysicalAddr(stage);
     desc.reverb1 = (uint32_t)PhysicalAddr(reverbA);
@@ -1738,9 +1774,8 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
 #if defined(FAKE08_AUDIO_RSP_EVENTS)
     if (s_eventFillActive) {
-        EventChunkDescriptor &event = s_eventArena.event[chunk.slot];
-        std::memset(&event, 0, sizeof(event));
         if (oscillatorStage) {
+            EventChunkDescriptor &event = s_eventDescriptor[chunk.slot];
             std::memcpy(event.lane, s_oscillatorLanes,
                         sizeof(event.lane));
             for (int channel = 0; channel < 4; ++channel) {
@@ -1753,6 +1788,7 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
             desc.reserved =
                 ((uint32_t)PhysicalAddr(&event) & 0x00ffffffu)
                 | 0x80000000u;
+            data_cache_hit_writeback_invalidate(&event, sizeof(event));
         }
     } else
 #endif
@@ -1780,8 +1816,8 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
     }
 #endif
     // Descriptors are tiny and sit near rspq's own hot queue state in the
-    // direct-mapped cache. Invalidate them after writeback: retaining the two
-    // staging slots matters, retaining these three cache lines does not.
+    // direct-mapped cache. Invalidate them after writeback: retaining the
+    // staging value planes matters, retaining these descriptor lines does not.
     data_cache_hit_writeback_invalidate(&desc, sizeof(desc));
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
     s_liveWritebackTicks += TICKS_SINCE(writebackStart);
@@ -1792,17 +1828,14 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
     // while the RSP works. rspq_highpri_begin explicitly supports stacking
     // sequences like this (it skips the epilog to enqueue more than one), and
     // rspq_highpri_end flushes, so the RSP starts on this chunk immediately.
+    rspq_highpri_begin();
+    rspq_write(s_synthOverlayId, 5, PhysicalAddr(&desc));
+    rspq_highpri_end();
 #if defined(FAKE08_AUDIO_RSP_EVENTS)
     if (s_eventFillActive) {
         s_eventFrameNext += len;
-        ++s_eventChunkCount;
-    } else
-#endif
-    {
-        rspq_highpri_begin();
-        rspq_write(s_synthOverlayId, 5, PhysicalAddr(&desc));
-        rspq_highpri_end();
     }
+#endif
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
     s_liveQueueTicks += TICKS_SINCE(queueStart);
 #endif
@@ -1921,19 +1954,9 @@ void n64_audio_rsp_fill_end(z8::filter *const *f1, z8::filter *const *f2) {
                 "RSP event fill recorded %zu/%zu frames",
                 s_eventFrameNext, s_eventFramesExpected);
 
-        data_cache_hit_writeback_invalidate(
-            &s_eventArena.event[0],
-            s_eventChunkCount * sizeof(s_eventArena.event[0]));
-
-        // Each fused command expands its fallback, overwrites all eligible
-        // lanes in DMEM, then runs the existing filter/mix tail. Keeping the
-        // complete fill in one overlay removes the event stage's RDRAM
-        // write/read round trip and its overlay switch.
-        rspq_highpri_begin();
-        for (size_t i = 0; i < s_eventChunkCount; ++i)
-            rspq_write(s_synthOverlayId, 5,
-                       PhysicalAddr(&s_eventArena.chain[i]));
-        rspq_highpri_end();
+        // Every chunk was submitted as soon as its CPU front half completed.
+        // Leave the tail in flight across Draw; event_wait owns the one final
+        // barrier and returns the authoritative filter state to the CPU.
         ++s_eventFills;
         for (int channel = 0; channel < 4; ++channel) {
             s_eventPendingF1[channel] = f1[channel];
@@ -1990,7 +2013,7 @@ void n64_audio_rsp_reset() {
 #if defined(FAKE08_AUDIO_RSP_EVENTS)
     s_eventFillActive = false;
     s_eventFillPending = false;
-    s_eventFramesExpected = s_eventFrameNext = s_eventChunkCount = 0;
+    s_eventFramesExpected = s_eventFrameNext = 0;
 #endif
     if (s_liveReverbRing)
         std::memset(s_liveReverbRing, 0,
@@ -2047,6 +2070,9 @@ void n64_audio_rsp_init() {
     n64_audio_rsp_test_chunk_continuity();
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
     n64_audio_rsp_test_oscillator_stage();
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+    n64_audio_rsp_test_event_stream();
+#endif
 #endif
     n64_audio_rsp_test_distort();
     n64_audio_rsp_benchmark_biquad();
@@ -2100,13 +2126,10 @@ void n64_audio_rsp_event_fill_begin(size_t frames) {
 #if defined(FAKE08_AUDIO_RSP_EVENTS)
     assertf(!s_eventFillActive, "nested RSP event fill");
     assertf(!s_eventFillPending,
-            "RSP event arena reused before the queued fill retired");
-    assertf(frames > 0 && frames <= kEventMaxFrames,
-            "RSP event fill: %zu frames exceeds capacity %zu",
-            frames, kEventMaxFrames);
+            "RSP event runway reused before the queued fill retired");
+    assertf(frames > 0, "RSP event fill cannot be empty");
     s_eventFramesExpected = frames;
     s_eventFrameNext = 0;
-    s_eventChunkCount = 0;
     s_eventFillActive = true;
 #else
     (void)frames;
