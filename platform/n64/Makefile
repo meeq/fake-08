@@ -202,6 +202,28 @@ N64_CXXFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
 N64_RSPASFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
 endif
 
+# Whole-fill event renderer. The CPU remains authoritative for note/control
+# boundaries, but collects all steady built-in oscillator spans for one audio
+# fill before queueing them. A second overlay renders every eligible channel
+# into an RSP-only value plane, then rsp_synth consumes the completed plane in
+# one overlay switch. This is deliberately opt-in until replay and hardware
+# measurements prove that the removed CPU work exceeds the larger streaming
+# handoff footprint.
+ifdef AUDIO_RSP_EVENTS
+N64_CFLAGS += -DFAKE08_AUDIO_OSC_KERNEL -DFAKE08_AUDIO_RSP_EVENTS
+N64_CXXFLAGS += -DFAKE08_AUDIO_OSC_KERNEL -DFAKE08_AUDIO_RSP_EVENTS
+N64_RSPASFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
+endif
+
+# Layout-matched control for the event-owned steady-lane state shortcut. Both
+# builds contain the boundary pre-advance, global music-clock placement and
+# early-exit code; this flag changes only a nonzero byte in .data. It therefore
+# isolates the removed per-sample channel visits from the VR4300 I$ lottery.
+ifdef AUDIO_RSP_EVENT_STATE_OFF
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_EVENT_STATE_OFF
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_EVENT_STATE_OFF
+endif
+
 # Layout-matched control arm for the chunk-level steady-state advance used by
 # the oscillator kernel. The implementation and its branch remain present;
 # only one volatile data initializer changes, so ON/OFF ROMs have identical
@@ -281,7 +303,7 @@ endif
 # AUDIO_ICACHE_PAD builds are sweep arms, AUDIO_PROBE removes the window, and
 # PROFILE instruments unrelated hot text; all must remain free to link at
 # deliberately different addresses. Shipping builds still enforce the lock.
-ifeq ($(strip $(PROFILE)$(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_RSP_OSC)$(AUDIO_RSP_OSC_KERNEL)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
+ifeq ($(strip $(PROFILE)$(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_RSP_OSC)$(AUDIO_RSP_OSC_KERNEL)$(AUDIO_RSP_EVENTS)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
 LDFLAGS += --defsym=__fake08_preserve_audio_layout=1
 LDFLAGS += -T$(CURDIR)/audio_icache_layout.ld
 endif
@@ -429,6 +451,9 @@ N64PLAT_SRCS = platform/n64/source/N64Host.cpp \
 # ("rsp"*), so rsp_synth.S needs no special Makefile handling beyond being
 # listed as a source -- see AudioRsp.cpp's DEFINE_RSP_UCODE(rsp_synth).
 N64PLAT_ASM_SRCS = platform/n64/source/rsp_synth.S
+ifdef AUDIO_RSP_EVENTS
+N64PLAT_ASM_SRCS += platform/n64/source/rsp_audio_events.S
+endif
 
 CPP_SRCS = $(CORE_SRCS) $(LODEPNG_SRCS) $(filter %.cpp,$(N64PLAT_SRCS))
 C_SRCS = $(MINIZ_SRCS) $(SIMPLEINI_SRCS) $(filter %.c,$(N64PLAT_SRCS))

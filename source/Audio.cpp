@@ -138,6 +138,13 @@ namespace {
 #else
     volatile uint8_t g_n64AudioRspSquare = 1;
 #endif
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+#if defined(FAKE08_AUDIO_RSP_EVENT_STATE_OFF)
+    volatile uint8_t g_n64AudioRspEventState = 2;
+#else
+    volatile uint8_t g_n64AudioRspEventState = 1;
+#endif
+#endif
 
     inline bool rsp_osc_kernel_supported(uint8_t instrument,
                                          uint8_t filters) {
@@ -1782,6 +1789,13 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         return;
     }
 
+#if defined(__N64__) && defined(FAKE08_AUDIO_RSP_EVENTS)
+    // Begin only after the two legitimate early exits above. The event path
+    // is closed by n64_audio_rsp_fill_end below; arming it in the wrapper left
+    // a paused/silent fill looking like a nested live job on the next poll.
+    n64_audio_rsp_event_fill_begin(size);
+#endif
+
 #if defined(FAKE08_AUDIO_MEMOPROBE)
     // Paired A/B of the rate memo: flip it on and off on alternate fills and
     // time both halves in the same binary. Comparing two separately-compiled
@@ -2013,6 +2027,54 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
         bool is_pause = _memory->drawState.soundPauseState == 1;
         fixed16_t music_master_gain = static_music_master_gain;
 
+#if defined(__N64__) && defined(FAKE08_AUDIO_RSP_EVENTS)
+        // The music clock is global, even though the historical sample-major
+        // loop advanced it while visiting channel zero. Keep that exact
+        // ordering, but do it before the channel loop so an event-owned lane
+        // can skip its complete per-sample channel visit below. A pattern
+        // boundary still relaunches/stops the channels before any of them are
+        // examined for this sample, just as the old channel-zero block did.
+        if (_audioStateFixed._musicChannel.pattern != -1 && !is_pause)
+        {
+            musicChannel_fixed &music = _audioStateFixed._musicChannel;
+            music.offset += music_offset_step;
+
+            bool fade_ended = false;
+            if (music.fade_volume_step != 0) {
+                music.fade_volume += music_fade_step;
+                music.fade_volume =
+                    fixed16_clamp(music.fade_volume, 0, FIXED16_ONE);
+                if (music.fade_volume_step < 0 && music.fade_volume <= 0) {
+                    set_music_pattern_fixed(-1);
+                    fade_ended = true;
+                }
+            }
+
+            if (!fade_ended && music.offset >= music.length)
+            {
+                int16_t next_pattern = music.pattern + 1;
+                int16_t next_count = music.count + 1;
+                if (_memory->songs[music.pattern].getStop())
+                {
+                    next_pattern = -1;
+                    next_count = -1;
+                }
+                else if (_memory->songs[music.pattern].getLoop())
+                    while (--next_pattern > 0
+                           && !_memory->songs[next_pattern].getStart())
+                        ;
+
+                music.count = next_count;
+                set_music_pattern_fixed(next_pattern);
+            }
+        }
+        if (music_gain_changes) {
+            music_master_gain = fixed16_mul(
+                _audioStateFixed._musicChannel.fade_volume,
+                _audioStateFixed._musicChannel.volume_music);
+        }
+#endif
+
         for (int chan = 0; chan < 4; ++chan) {
             AUDIO_STAGE_BEGIN();
             ChannelFillConst const &cc = chanConst[chan];
@@ -2020,7 +2082,10 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
 
             sfxChannel_fixed& channel_state = _audioStateFixed._sfxChannels[chan];
 
-            // Advance music using the first channel
+            // Advance music using the first channel. The whole-fill event
+            // path performs this before the channel loop so steady lanes can
+            // leave the loop altogether after their boundary event.
+#if !defined(__N64__) || !defined(FAKE08_AUDIO_RSP_EVENTS)
             if (chan == 0 && _audioStateFixed._musicChannel.pattern != -1 && !is_pause)
             {
                 // Speed 1 is exactly this channel's 22050/183 advance, so the
@@ -2068,6 +2133,22 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                     _audioStateFixed._musicChannel.fade_volume,
                     _audioStateFixed._musicChannel.volume_music);
             }
+#endif
+
+#if defined(__N64__) && defined(FAKE08_AUDIO_RSP_EVENTS) \
+    && !defined(FAKE08_AUDIO_STRESS)
+            // k=0 resolved this lane's note, advanced its complete steady
+            // state run, and staged the invariant effect gains for the rest
+            // of the chunk. The event descriptor now owns its samples. There
+            // is no channel-local work left until the next control boundary;
+            // in particular, re-entering the selection/fade/filter code was
+            // the dominant CPU cost after oscillator migration.
+            if (k != 0 && rspOscBulkRun[chan]
+                && g_n64AudioRspEventState == 1) {
+                ++s_rspOscFrontFastSamples;
+                continue;
+            }
+#endif
 
             // if no sfx is playing and there is a music sfx stored
             if (channel_state.main_sfx.sfx == -1 && channel_state.sfx_music != -1 && !is_pause)
@@ -2615,6 +2696,26 @@ rspOscEffectsDecoded:
 
             AUDIO_STAGE_MARK(st_fx);
 
+#if defined(__N64__) && defined(FAKE08_AUDIO_RSP_EVENTS) \
+    && !defined(FAKE08_AUDIO_STRESS)
+            if (k == 0 && rspOscBulkRun[chan]
+                && g_n64AudioRspEventState == 1) {
+                // These gains cannot change inside a successful bulk run:
+                // the note/filter byte is stable, fade is inactive, and the
+                // hardware force bits were hoisted once per fill. Author the
+                // compact planes contiguously now, then skip this lane's
+                // remaining sample-major state visits above.
+                for (size_t eventK = 1; eventK < chunk_len; ++eventK) {
+                    n64_audio_rsp_stage_reverb(
+                        rsp_chunk, eventK, chan,
+                        chan_reverb1_value, chan_reverb2_value);
+                    n64_audio_rsp_stage_damp(
+                        rsp_chunk, eventK, chan,
+                        chan_damp1_value, chan_damp2_value);
+                }
+            }
+#endif
+
             // One full pass is all an idle channel needs; from here its state
             // cannot change until something starts playing again.
             settled[chan] = channel_idle;
@@ -2682,8 +2783,12 @@ rspOscEffectsDecoded:
 #if defined(__N64__)
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
             bool const constantEffectSample =
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+                false;
+#else
                 rspOscBulkRun[chan] && k != 0
                 && (rspOscEffectLane == chan);
+#endif
             if (!constantEffectSample) {
 #endif
                 n64_audio_rsp_stage_set(rsp_chunk.value, k, chan, value);
@@ -2696,6 +2801,9 @@ rspOscEffectsDecoded:
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
             }
             if (k == 0 && rspOscBulkRun[chan]
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+                && false
+#endif
                 && rspOscEffectLane < 0
                 && g_n64AudioRspEffectSidecar == 1) {
                 rspOscEffectLane = chan;
@@ -2765,7 +2873,9 @@ rspOscEffectsDecoded:
     bool useOscillatorStage = false;
     unsigned rspOscLaneCount = 0;
     unsigned rspOscSampleCount = 0;
+#if !defined(FAKE08_AUDIO_RSP_EVENTS)
     int rspOscSelectedLane = -1;
+#endif
     unsigned rspOscFullCandidates = 0;
     for (int chan = 0; chan < 4; ++chan) {
         uint8_t const samples = rspOscLanes[chan].samples;
@@ -2809,6 +2919,10 @@ rspOscEffectsDecoded:
             rspOscLanes[chan].samples = 0;
         }
         if (rspOscLanes[chan].samples != 0) {
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+            ++rspOscLaneCount;
+            rspOscSampleCount += rspOscLanes[chan].samples;
+#else
             if (rspOscSelectedLane < 0) {
                 rspOscSelectedLane = chan;
             } else {
@@ -2832,11 +2946,20 @@ rspOscEffectsDecoded:
                 }
                 rspOscLanes[chan].samples = 0;
             }
+#endif
         }
     }
+#if !defined(FAKE08_AUDIO_RSP_EVENTS)
     rspOscLaneCount = rspOscSelectedLane >= 0 ? 1u : 0u;
     rspOscSampleCount = rspOscLaneCount ? (unsigned)chunk_len : 0u;
+#endif
     N64AudioRspOscillatorEffects const *rspOscEffectSidecar = nullptr;
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+    // The event overlay replaces every eligible value lane, but effect gains
+    // stay in the ordinary CPU-authored planes for now. This keeps Phase 1's
+    // state ownership narrow and makes its output oracle straightforward.
+    rspOscEffectLane = -1;
+#else
     if (rspOscEffectLane >= 0) {
         if (rspOscSelectedLane == rspOscEffectLane) {
             rspOscEffectSidecar = &rspOscEffects;
@@ -2854,6 +2977,7 @@ rspOscEffectsDecoded:
             }
         }
     }
+#endif
     if (rspOscLaneCount != 0)
         useOscillatorStage = n64_audio_rsp_queue_oscillator_stage(
             rspOscLanes, chunk_len, rsp_chunk.value,

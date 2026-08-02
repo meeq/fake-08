@@ -89,6 +89,14 @@ struct N64AudioRspOscillatorEffects {
 static_assert(sizeof(N64AudioRspOscillatorEffects) == 16,
               "oscillator effect sidecar must remain DMA-friendly");
 
+// Whole-fill event renderer lifecycle. These are no-ops unless the gated
+// FAKE08_AUDIO_RSP_EVENTS build is selected. Begin reserves the RSP-only
+// planes for this fill; submit records each chunk instead of immediately
+// queueing the fused tail; fill_end queues one event pass followed by every
+// recorded tail command.
+void n64_audio_rsp_event_fill_begin(size_t frames);
+bool n64_audio_rsp_event_wait();
+
 inline void n64_audio_rsp_stage_set(N64AudioRspEffectPair *stage,
                                     size_t sample, int channel,
                                     fixed16_t value) {

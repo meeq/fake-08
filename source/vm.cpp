@@ -137,6 +137,9 @@ enum VmProfileSlot {
     kProfileStep,
     kProfileDraw,
     kProfileAudio,
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+    kProfileAudioWait,
+#endif
     kProfileSlotCount,
 };
 #endif
@@ -1093,11 +1096,21 @@ void Vm::GameLoop() {
     profile_register(kProfileStep, "Step (lua)", 1);
     profile_register(kProfileDraw, "Draw", 1);
     profile_register(kProfileAudio, "Audio", 1);
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+    profile_register(kProfileAudioWait, "Audio wait", 1);
+#endif
     #endif
 
     #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
     bool luaProfileStarted = false;
     bool luaProfileFinished = false;
+    bool replayFrameTimingFinished = false;
+    struct ReplayFrameTiming {
+        uint64_t frame = 0;
+        uint64_t step = 0;
+        uint64_t draw = 0;
+        uint32_t frames = 0;
+    } replayFrameTiming;
     #endif
 
     while (_host->shouldRunMainLoop())
@@ -1142,6 +1155,9 @@ void Vm::GameLoop() {
             luaProfileStarted && !luaProfileFinished &&
             g_n64_replay_poll < luaProfileEnd;
         if (luaProfileThisStep) luaprof_step_begin();
+        uint32_t const replayFrameStart = luaProfileThisStep
+            ? TICKS_READ() : 0;
+        uint32_t const replayStepStart = replayFrameStart;
         #else
         luaprof_step_begin();
         #endif
@@ -1153,7 +1169,10 @@ void Vm::GameLoop() {
         Step();
 
         #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
-        if (luaProfileThisStep) luaprof_step_end();
+        if (luaProfileThisStep) {
+            replayFrameTiming.step += TICKS_SINCE(replayStepStart);
+            luaprof_step_end();
+        }
         #else
         luaprof_step_end();
         #endif
@@ -1166,13 +1185,9 @@ void Vm::GameLoop() {
         // Dumped outside the kProfileStep region: debugf goes out over
         // ISViewer and is far too slow to charge to the thing being measured.
         #if defined(FAKE08_LUA_PROFILE_REPLAY_F)
-        if (luaProfileStarted && !luaProfileFinished &&
-            g_n64_replay_poll >= luaProfileEnd) {
-            debugf("lua replay profile: end poll=%lu\n",
-                   (unsigned long)g_n64_replay_poll);
-            luaprof_dump();
-            luaProfileFinished = true;
-        }
+        // The exact-window dump is deferred until the end of this frame. In
+        // addition to being outside Step, that keeps slow ISViewer output out
+        // of the replay-aligned whole-frame timer below.
         #else
         // 128 frames ~= 2s at 60fps, matching Audio.cpp's dump cadence -- long
         // enough that a single GC spike doesn't dominate a report, short
@@ -1188,16 +1203,67 @@ void Vm::GameLoop() {
         uint8_t* picoFb = GetPicoInteralFb();
         uint8_t* screenPaletteMap = GetScreenPaletteMap();
 
+#if defined(__N64__) && defined(FAKE08_AUDIO_RSP_EVENTS)
+        // Produce the CPU/control-rate half before Draw, but leave the queued
+        // event + fused RSP passes in flight. Host drawing does not mutate
+        // sound state, and its ~1.2 ms CPU command-generation window is useful
+        // work that can cover most of the whole-fill RSP barrier.
+        bool eventAudioPending = false;
+        int fillsThisFrame = 0;
+        if (_host->shouldFillAudioBuff()) {
+            PROFILE_START(kProfileAudio);
+            FillAudioBuffer(_host->getAudioBufferPointer(), 0,
+                            _host->getAudioBufferSize());
+            PROFILE_STOP(kProfileAudio);
+            eventAudioPending = true;
+            fillsThisFrame = 1;
+        }
+#endif
+
         #if defined(__N64__)
         PROFILE_START(kProfileDraw);
         #endif
 
+        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        uint32_t const replayDrawStart = luaProfileThisStep
+            ? TICKS_READ() : 0;
+        #endif
+
         _host->drawFrame(picoFb, screenPaletteMap, _memory->drawState.drawMode);
+
+        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        if (luaProfileThisStep)
+            replayFrameTiming.draw += TICKS_SINCE(replayDrawStart);
+        #endif
 
         #if defined(__N64__)
         PROFILE_STOP(kProfileDraw);
         #endif
 
+#if defined(__N64__) && defined(FAKE08_AUDIO_RSP_EVENTS)
+        if (eventAudioPending) {
+            PROFILE_START(kProfileAudioWait);
+            n64_audio_rsp_event_wait();
+            _host->playFilledAudioBuffer();
+            PROFILE_STOP(kProfileAudioWait);
+        }
+
+        // Catch-up fills reuse the one whole-fill arena, so they retire
+        // serially after Draw. This check also covers a buffer that became
+        // writable during Draw: testing only before Draw could defer it for a
+        // complete guest frame and needlessly reduce the AI queue's margin.
+        while (fillsThisFrame < 4 && _host->shouldFillAudioBuff()) {
+            PROFILE_START(kProfileAudio);
+            FillAudioBuffer(_host->getAudioBufferPointer(), 0,
+                            _host->getAudioBufferSize());
+            PROFILE_STOP(kProfileAudio);
+            PROFILE_START(kProfileAudioWait);
+            n64_audio_rsp_event_wait();
+            _host->playFilledAudioBuffer();
+            PROFILE_STOP(kProfileAudioWait);
+            ++fillsThisFrame;
+        }
+#else
         if (_host->shouldFillAudioBuff()) {
             #if defined(__N64__)
             PROFILE_START(kProfileAudio);
@@ -1228,10 +1294,49 @@ void Vm::GameLoop() {
             PROFILE_STOP(kProfileAudio);
             #endif
         }
+#endif
+
+        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        if (luaProfileThisStep) {
+            replayFrameTiming.frame += TICKS_SINCE(replayFrameStart);
+            ++replayFrameTiming.frames;
+        }
+        #endif
 
         #if defined(__N64__)
         PROFILE_STOP(kProfileFrame);
         profile_next_frame();
+        #endif
+
+        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        if (luaProfileStarted && !replayFrameTimingFinished
+            && g_n64_replay_poll >= luaProfileEnd) {
+            uint32_t const frames = replayFrameTiming.frames;
+            if (frames != 0) {
+                uint32_t const frameTicks =
+                    (uint32_t)(replayFrameTiming.frame / frames);
+                uint32_t const stepTicks =
+                    (uint32_t)(replayFrameTiming.step / frames);
+                uint32_t const drawTicks =
+                    (uint32_t)(replayFrameTiming.draw / frames);
+                uint32_t const restTicks =
+                    frameTicks - stepTicks - drawTicks;
+                debugf("replay frame profile: %lu frames frame=%dus step=%dus draw=%dus audio/rest=%dus\n",
+                       (unsigned long)frames,
+                       TIMER_MICROS(frameTicks), TIMER_MICROS(stepTicks),
+                       TIMER_MICROS(drawTicks), TIMER_MICROS(restTicks));
+            } else {
+                debugf("replay frame profile: empty interval\n");
+            }
+            replayFrameTimingFinished = true;
+        }
+        if (luaProfileStarted && !luaProfileFinished
+            && g_n64_replay_poll >= luaProfileEnd) {
+            debugf("lua replay profile: end poll=%lu\n",
+                   (unsigned long)g_n64_replay_poll);
+            luaprof_dump();
+            luaProfileFinished = true;
+        }
         #endif
     }
 }
