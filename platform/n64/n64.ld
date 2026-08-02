@@ -70,6 +70,9 @@ SECTIONS {
         *(.text)
         *(.text.*)
         KEEP(*(keep.text.*))
+        /* Rare VM/library fallbacks are explicitly kept out of the VR4300
+         * hot-loop cache colors above. */
+        *(.fake08_cold)
         *(.init)
         *(.fini)
         *(.gnu.linkonce.t.*)
