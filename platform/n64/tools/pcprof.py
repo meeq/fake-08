@@ -27,6 +27,10 @@ HDR = re.compile(
     r"pcs:\s*base=([0-9a-fA-F]+)\s+shift=(\d+)\s+buckets=(\d+)\s+hits=(\d+)\s+out=(\d+)"
 )
 ROW = re.compile(r"\bpc\s+((?:[0-9a-f]+:[0-9a-f]+\s*)+)")
+EDGE_HDR = re.compile(r"edges:\s*slots=(\d+)\s+hits=(\d+)\s+drop=(\d+)")
+EDGE_ROW = re.compile(
+    r"\bedge\s+((?:[0-9a-f]+:[0-9a-f]+:[0-9a-f]+\s*)+)"
+)
 
 
 def tool(name):
@@ -57,9 +61,23 @@ def parse(log):
                 "hits": int(h.group(4)),
                 "out": int(h.group(5)),
                 "hist": defaultdict(int),
+                "edges": defaultdict(int),
+                "edge_hits": 0,
+                "edge_drop": 0,
             }
             continue
         if cur is None:
+            continue
+        eh = EDGE_HDR.search(line)
+        if eh:
+            cur["edge_hits"] = int(eh.group(2))
+            cur["edge_drop"] = int(eh.group(3))
+            continue
+        er = EDGE_ROW.search(line)
+        if er:
+            for triple in er.group(1).split():
+                b, ra, n = triple.split(":")
+                cur["edges"][(int(b, 16), int(ra, 16))] += int(n, 16)
             continue
         r = ROW.search(line)
         if r:
@@ -121,7 +139,45 @@ def sources(elf, addrs):
     return res
 
 
-def report(elf, d, top, show_buckets):
+def report_callers(elf, d, syms, requested, top):
+    """Resolve sampled callees' saved return addresses to caller call sites."""
+    if not requested:
+        return
+    if not d.get("edges"):
+        print("\nno call-edge samples in this dump; rebuild with current PROFILE=3")
+        return
+
+    for needle in requested:
+        calls = defaultdict(int)
+        matched = 0
+        for (b, ra), n in d["edges"].items():
+            pc = d["base"] + (b << d["shift"])
+            callee = lookup(syms, pc)
+            if callee is None or needle not in callee[2]:
+                continue
+            # MIPS jal/jalr writes PC+8: back up over the delay slot to the
+            # actual call instruction for source and containing-symbol lookup.
+            callsite = ra - 8 if ra >= 8 else ra
+            calls[callsite] += n
+            matched += n
+
+        print("\ncallers matching %r: %d samples" % (needle, matched))
+        if not calls:
+            print("  no matching sampled PCs")
+            continue
+        ranked = sorted(calls.items(), key=lambda kv: -kv[1])[:top]
+        src = sources(elf, [a for a, _ in ranked])
+        print("%6s  %7s  %-38s %s" % ("share", "samples", "call site", "source"))
+        for addr, n in ranked:
+            caller = lookup(syms, addr)
+            name = caller[2] if caller else "?"
+            off = addr - caller[0] if caller else 0
+            print("%5.1f%%  %7d  %-38s %s" % (
+                100.0 * n / matched, n,
+                ("%s+0x%x" % (name, off))[:38], src.get(addr, "")))
+
+
+def report(elf, d, top, show_buckets, callers):
     syms = symbols(elf)
     total = sum(d["hist"].values())
     if not total:
@@ -175,6 +231,13 @@ def report(elf, d, top, show_buckets):
                 addr, n, 100.0 * n / total,
                 s[2] if s else "?", addr - s[0] if s else 0))
 
+    if d.get("edges"):
+        print("\ncall edges: hits=%d drop=%d (%.1f%% dropped)" % (
+            d.get("edge_hits", 0), d.get("edge_drop", 0),
+            100.0 * d.get("edge_drop", 0) /
+            max(1, d.get("edge_hits", 0) + d.get("edge_drop", 0))))
+    report_callers(elf, d, syms, callers, top)
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
@@ -187,6 +250,8 @@ def main():
     ap.add_argument("--top", type=int, default=30)
     ap.add_argument("--buckets", action="store_true",
                     help="also list the hottest individual buckets")
+    ap.add_argument("--callers", action="append", default=[], metavar="SYMBOL",
+                    help="show call sites sampled inside symbols containing SYMBOL")
     a = ap.parse_args()
 
     with (sys.stdin if a.log == "-" else open(a.log, errors="replace")) as f:
@@ -197,17 +262,23 @@ def main():
     if a.sum:
         d = dict(dumps[0])
         d["hist"] = defaultdict(int)
+        d["edges"] = defaultdict(int)
         d["hits"] = d["out"] = 0
+        d["edge_hits"] = d["edge_drop"] = 0
         for x in dumps:
             for b, n in x["hist"].items():
                 d["hist"][b] += n
             d["hits"] += x["hits"]
             d["out"] += x["out"]
+            for edge, n in x.get("edges", {}).items():
+                d["edges"][edge] += n
+            d["edge_hits"] += x.get("edge_hits", 0)
+            d["edge_drop"] += x.get("edge_drop", 0)
         print("== %d dumps summed ==" % len(dumps))
     else:
         d = dumps[a.dump]
         print("== dump %d of %d ==" % (a.dump % len(dumps) + 1, len(dumps)))
-    report(a.elf, d, a.top, a.buckets)
+    report(a.elf, d, a.top, a.buckets, a.callers)
 
 
 if __name__ == "__main__":
