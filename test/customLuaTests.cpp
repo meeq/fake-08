@@ -807,6 +807,45 @@ TEST_CASE("table reads see writes made by every route") {
 }
 
 
+TEST_CASE("table length cache is invalidated by every integer write route") {
+    lua_State *L = luaL_newstate();
+    luaL_openlibs(L);
+
+    auto eval = [&](const char* code) {
+        int result = luaL_dostring(L, code);
+        CHECK_MESSAGE(result == LUA_OK, lua_tostring(L, -1));
+        return result;
+    };
+
+    SUBCASE("VM stores grow and shrink the boundary") {
+        eval("local t={1,2} local a=#t t[3]=3 local b=#t t[3]=nil "
+             "return a..','..b..','..#t");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "2,3,2");
+    }
+
+    SUBCASE("rawset invalidates an already cached boundary") {
+        eval("local t={1,2} local a=#t rawset(t,3,3) local b=#t "
+             "rawset(t,3,nil) return a..','..b..','..#t");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "2,3,2");
+    }
+
+    SUBCASE("table helpers invalidate through luaH_setint") {
+        eval("local t={1,2} local a=#t table.insert(t,3) local b=#t "
+             "table.remove(t,3) return a..','..b..','..#t");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "2,3,2");
+    }
+
+    SUBCASE("rehashing does not preserve a stale boundary") {
+        eval("local t={1,2,3} local a=#t "
+             "for i=1,200 do t[1000+i]=i end "
+             "t[4]=4 return a..','..#t");
+        CHECK_EQ(std::string(lua_tostring(L, -1)), "3,4");
+    }
+
+    lua_close(L);
+}
+
+
 // Node packs its collision link as a *self-relative* offset (see the Node
 // comment in lobject.h), which means copying a Node does not copy a valid
 // link -- luaH_newkey has to rebase it after moving a colliding node into a
