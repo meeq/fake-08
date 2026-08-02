@@ -485,17 +485,17 @@ fixed16_t synth::waveform_phaser_fixed(fixed_synth_param &params,
 // measured cache colors.
 #ifndef FAKE08_AUDIO_ICACHE_PAD
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
-#define FAKE08_AUDIO_ICACHE_PAD 9632
+#define FAKE08_AUDIO_ICACHE_PAD 9600
 #else
 #define FAKE08_AUDIO_ICACHE_PAD 9760
 #endif
 #endif
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
-// FillAudioBufferFixed grows by one 128-byte link quantum when the oscillator
-// continuation is present. Reducing both the front pad (above) and the whole
-// complementary window by that quantum keeps waveform_fixed and all later
-// text/data at their pre-continuation addresses.
-#define FAKE08_AUDIO_ICACHE_WINDOW 17108
+// Square admission grows the established oscillator-kernel fill by one
+// 32-byte link quantum. Reducing both the front pad and complete window by
+// that quantum keeps waveform_fixed and all later text/data at their
+// pre-square addresses.
+#define FAKE08_AUDIO_ICACHE_WINDOW 17076
 #else
 #define FAKE08_AUDIO_ICACHE_WINDOW 17236
 #endif

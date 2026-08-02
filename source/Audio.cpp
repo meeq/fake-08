@@ -133,20 +133,27 @@ namespace {
 #else
     volatile uint8_t g_n64AudioRspEarlyLane = 1;
 #endif
+#if defined(FAKE08_AUDIO_RSP_SQUARE_OFF)
+    volatile uint8_t g_n64AudioRspSquare = 2;
+#else
+    volatile uint8_t g_n64AudioRspSquare = 1;
+#endif
 
     inline bool rsp_osc_kernel_supported(uint8_t instrument,
                                          uint8_t filters) {
-        // SAW is the one buzz form with an RSP candidate: its two-cycle state
-        // is carried explicitly by the kernel.  The low effect bits other
-        // than buzz are consumed by the later fused effect chain, not by the
-        // waveform. Only detune requires a second oscillator and therefore
-        // remains CPU-owned.
+        // SAW's two-cycle buzz state is carried explicitly by the kernel;
+        // SQUARE and PULSE depend only on fractional phase. The low effect
+        // bits other than buzz are consumed by the later fused effect chain,
+        // not by the waveform. Only detune requires a second oscillator and
+        // therefore remains CPU-owned.
         constexpr uint64_t packedDetune = UINT64_C(0x4924924924924924);
         uint8_t const detune =
             (uint8_t)((packedDetune >> ((filters >> 3) * 2)) & 3u);
         if (instrument == z8::synth::INST_SAW
             || instrument == z8::synth::INST_PULSE)
             return detune == 0;
+        if (instrument == z8::synth::INST_SQUARE)
+            return detune == 0 && g_n64AudioRspSquare == 1;
         return false;
     }
 }
@@ -3525,11 +3532,11 @@ extern "C" __attribute__((noinline, used))
 void n64_audio_icache_color_pad() {
 #ifndef FAKE08_AUDIO_ICACHE_PAD
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
-// The RSP-owned lane continuation adds one 128-byte link-alignment quantum to
-// FillAudioBufferFixed. Take that quantum out of the front reservation so
+// Square admission adds one 32-byte link-alignment quantum to the established
+// oscillator-kernel fill. Take that quantum out of the front reservation so
 // synth::waveform_fixed keeps the replay-swept address. synth.cpp removes the
 // same quantum from the complete window, preserving every later address too.
-#define FAKE08_AUDIO_ICACHE_PAD 9632
+#define FAKE08_AUDIO_ICACHE_PAD 9600
 #else
 #define FAKE08_AUDIO_ICACHE_PAD 9760
 #endif

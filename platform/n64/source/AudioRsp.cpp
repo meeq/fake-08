@@ -1367,6 +1367,8 @@ namespace {
             { z8::synth::INST_SAW, 0x5, FIXED16_ONE + kPhi0,  kDphi, 32, "saw-buzz-fx-c1" },
             { z8::synth::INST_PULSE, 0, kPhi0,                kDphi, 32, "pulse" },
             { z8::synth::INST_PULSE, 0x4, kPhi0,              kDphi, 32, "pulse-buzz" },
+            { z8::synth::INST_SQUARE, 0, kPhi0,               kDphi, 32, "square" },
+            { z8::synth::INST_SQUARE, 0x4, kPhi0,             kDphi, 32, "square-buzz" },
             { z8::synth::INST_SAW, 0x4, FIXED16_ONE / 2,      1,     32, "saw-buzz-edge-c0" },
             { z8::synth::INST_SAW, 0x4, FIXED16_ONE * 3 / 2,  1,     32, "saw-buzz-edge-c1" },
         };

@@ -972,7 +972,7 @@ SynthOscTimeVoice:
     addi t8, a2, 7
     srl t8, t8, 3                  # ceil(samples / 8)
 
-    # Shared SAW/PULSE constants. fixed16_from_float truncates.
+    # Shared SAW/rectangular-wave constants. fixed16_from_float truncates.
     vnor vneghi, vzero, vzero
     vbroadcast $v18, 42795, t0      # 0.653
     vbroadcast $v19, 54394, t0      # 0.83
@@ -984,11 +984,21 @@ SynthOscTimeVoice:
     vaddc $v15, vzero, K16384       # +0.25 low
     vsubc $v16, vzero, K16384       # -0.25 low
 
-    # PULSE threshold is biased once so signed vlt implements unsigned order.
-    li t0, 20709                    # 0.316
+    # SQUARE/PULSE threshold is biased once so signed vlt implements unsigned
+    # order. SAW does not consume it, but shares this setup to keep the hot
+    # time loop free of scalar filter branches.
+    li t0, 20709                    # PULSE plain: 0.316
+    li t2, SYNTH_INST_SQUARE
+    bne t7, t2, SynthOscThresholdBuzz
+    nop
+    li t0, 32768                    # SQUARE plain: 0.5
+SynthOscThresholdBuzz:
     beqz t9, SynthOscThresholdReady
     nop
-    li t0, 16711                    # 0.255
+    li t0, 16711                    # PULSE buzz: 0.255
+    bne t7, t2, SynthOscThresholdReady
+    nop
+    li t0, 26214                    # SQUARE buzz: 0.4
 SynthOscThresholdReady:
     xori t0, t0, 0x8000
     mtc2 t0, $v21.e0
@@ -997,7 +1007,10 @@ SynthOscThresholdReady:
 SynthOscTimeLoop:
     vaddc vfrac, vphase, voff
     li t0, SYNTH_INST_PULSE
-    beq t7, t0, SynthOscTimePulse
+    beq t7, t0, SynthOscTimeRect
+    nop
+    li t0, SYNTH_INST_SQUARE
+    beq t7, t0, SynthOscTimeRect
     nop
 
     # SAW: (frac interpreted in [-0.5,0.5)) * 0.653.
@@ -1036,7 +1049,7 @@ SynthOscTimeLoop:
     j SynthOscTimeGain
     nop
 
-SynthOscTimePulse:
+SynthOscTimeRect:
     vxor vtbias, vfrac, K32768
     vlt vacc, vtbias, $v21
     vmrg vrhi, vzero, vneghi

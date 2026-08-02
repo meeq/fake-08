@@ -217,6 +217,14 @@ N64_CFLAGS += -DFAKE08_AUDIO_RSP_EARLY_OFF
 N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_EARLY_OFF
 endif
 
+# Layout-matched control for square-wave admission to the time-vector kernel.
+# The ucode and CPU predicate are identical; only a volatile initializer
+# changes, so the replay measures coverage rather than code placement.
+ifdef AUDIO_RSP_SQUARE_OFF
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_SQUARE_OFF
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_SQUARE_OFF
+endif
+
 # Ares-only cache attribution around the complete fixed-point audio fill.
 # This uses emux profiling opcodes, which intentionally trap on real hardware;
 # it is a layout-sweep diagnostic, never a shipping option. The report splits
@@ -234,9 +242,9 @@ endif
 # accidental I$ + D$ recoloring. The normal shipping default is the
 # replay-swept 9760-byte front reservation, adjusted to retain that waveform
 # phase after the arpeggio spacer, compact state helper, and cold phaser split.
-# The oscillator-kernel build uses 9632 because its RSP-owned lane continuation
-# grows the preceding fill by exactly 128 bytes; synth.cpp reduces the complete
-# complementary window by the same amount so all later addresses remain fixed.
+# The oscillator-kernel build uses 9600: square admission grows its preceding
+# fill by one 32-byte link quantum. synth.cpp reduces the complete complementary
+# window by the same amount so all later addresses remain fixed.
 # Pass another multiple of 32 to re-sweep the VR4300's 16 KiB direct-mapped I$.
 # Every sweep arm must use a distinct BUILD_DIR because n64.mk does not track
 # command-line flag changes as object prerequisites.
