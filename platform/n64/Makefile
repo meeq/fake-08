@@ -100,6 +100,9 @@ N64_CXXFLAGS += -DLUA_NOHOOKS
 #   PROFILE=4  interval timing and exact opcode/C-call totals only. This is the
 #              low-disturbance arm for matched layout sweeps: no per-C-call
 #              clocks, opcode histogram, or sampling interrupt.
+#   PROFILE=5  PROFILE=2 plus short-string table chain depth and a simulated
+#              node-offset cache. This probe is intentionally heavy: use its
+#              counts, never its Step timing.
 #
 # NOTE make does not track flag changes, so switching PROFILE levels -- or
 # turning it off -- needs a `make clean` first, or you get a ROM whose object
@@ -119,9 +122,13 @@ else ifneq ($(PROFILE),4)
 N64_CFLAGS += -DLUA_PROFILE_CAPI
 N64_CXXFLAGS += -DLUA_PROFILE_CAPI
 endif
-ifeq ($(PROFILE),2)
+ifneq ($(filter $(PROFILE),2 5),)
 N64_CFLAGS += -DLUA_PROFILE_OPCODES
 N64_CXXFLAGS += -DLUA_PROFILE_OPCODES
+endif
+ifeq ($(PROFILE),5)
+N64_CFLAGS += -DLUA_PROFILE_TABLES
+N64_CXXFLAGS += -DLUA_PROFILE_TABLES
 endif
 endif
 
@@ -348,6 +355,17 @@ endif
 ifdef PERF_SEED
 N64_CFLAGS += -DFAKE08_PERF_SEED=$(PERF_SEED)
 N64_CXXFLAGS += -DFAKE08_PERF_SEED=$(PERF_SEED)
+# Keep Lua table topology deterministic as well as the guest-visible RNG.
+# Override separately when sweeping hash quality for a replay workload.
+ifndef LUA_HASH_SEED
+N64_CFLAGS += -DFAKE08_LUA_HASH_SEED=$(PERF_SEED)
+N64_CXXFLAGS += -DFAKE08_LUA_HASH_SEED=$(PERF_SEED)
+endif
+endif
+
+ifdef LUA_HASH_SEED
+N64_CFLAGS += -DFAKE08_LUA_HASH_SEED=$(LUA_HASH_SEED)
+N64_CXXFLAGS += -DFAKE08_LUA_HASH_SEED=$(LUA_HASH_SEED)
 endif
 
 # Export the controller-poll counter used by n64-ares deterministic replays.
