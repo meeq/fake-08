@@ -204,9 +204,9 @@ endif
 
 # Whole-fill event renderer. The CPU remains authoritative for note/control
 # boundaries, but collects all steady built-in oscillator spans for one audio
-# fill before queueing them. A second overlay renders every eligible channel
-# into an RSP-only value plane, then rsp_synth consumes the completed plane in
-# one overlay switch. This is deliberately opt-in until replay and hardware
+# fill before queueing them. SynthCmd_FusedChain expands the CPU fallback and
+# renders every eligible channel directly into its DMEM mix plane before the
+# filter/mix tail. This is deliberately opt-in until replay and hardware
 # measurements prove that the removed CPU work exceeds the larger streaming
 # handoff footprint.
 ifdef AUDIO_RSP_EVENTS
@@ -451,9 +451,6 @@ N64PLAT_SRCS = platform/n64/source/N64Host.cpp \
 # ("rsp"*), so rsp_synth.S needs no special Makefile handling beyond being
 # listed as a source -- see AudioRsp.cpp's DEFINE_RSP_UCODE(rsp_synth).
 N64PLAT_ASM_SRCS = platform/n64/source/rsp_synth.S
-ifdef AUDIO_RSP_EVENTS
-N64PLAT_ASM_SRCS += platform/n64/source/rsp_audio_events.S
-endif
 
 CPP_SRCS = $(CORE_SRCS) $(LODEPNG_SRCS) $(filter %.cpp,$(N64PLAT_SRCS))
 C_SRCS = $(MINIZ_SRCS) $(SIMPLEINI_SRCS) $(filter %.c,$(N64PLAT_SRCS))

@@ -12,9 +12,6 @@
 #include "../../../source/synth.h"
 
 DEFINE_RSP_UCODE(rsp_synth);
-#if defined(FAKE08_AUDIO_RSP_EVENTS)
-DEFINE_RSP_UCODE(rsp_audio_events);
-#endif
 
 #if !defined(FAKE08_AUDIO_DETAIL_PROBE)
 extern "C" void n64_audio_icache_color_pad();
@@ -22,9 +19,6 @@ extern "C" void n64_audio_icache_color_pad();
 
 namespace {
     uint32_t s_synthOverlayId = 0;
-#if defined(FAKE08_AUDIO_RSP_EVENTS)
-    uint32_t s_eventOverlayId = 0;
-#endif
 
     // A/B harness: run the float engine alongside the fixed one and time both.
     // The fixed path was written as an RSP oracle, not as a speed-up, yet it
@@ -929,31 +923,18 @@ namespace {
     constexpr size_t kEventMaxChunks = 32;
 
     // One descriptor per control-rate span. Four independent time-vector
-    // voices fit naturally in 64 bytes; the tail keeps every record 16-byte
-    // aligned so the RSP can fetch it with one DMA and advance by a constant.
+    // voices fit naturally in one 64-byte DMA. SynthCmd_FusedChain expands the
+    // CPU fallback once, overwrites every eligible lane in DMEM, and continues
+    // directly into the effect/mix tail without an intermediate RDRAM plane.
     struct EventChunkDescriptor {
         N64AudioRspOscillatorLane lane[4];
-        uint32_t count;
-        uint32_t reserved[3];
     };
-    static_assert(sizeof(EventChunkDescriptor) == 80,
-                  "must match rsp_audio_events chunk descriptor");
+    static_assert(sizeof(EventChunkDescriptor) == 64,
+                  "must match rsp_synth event sidecar");
 
-    struct EventFillDescriptor {
-        uint32_t stage;
-        uint32_t chunks;
-        uint32_t chunkCount;
-        uint32_t frameCount;
-    };
-    static_assert(sizeof(EventFillDescriptor) == 16,
-                  "must match rsp_audio_events fill descriptor");
-
-    // These planes are deliberately separate from the cache-sized streaming
-    // ring. The event overlay must finish the entire value plane before the
-    // fused overlay starts, so each recorded tail command needs stable input.
-    // This is the architectural A/B arm: if its larger CPU streaming footprint
-    // costs more than the removed waveform/state work, the counters will say
-    // so before we commit to migrating the remaining effects.
+    // A whole fill still needs stable CPU-authored fallback/effect planes while
+    // Draw overlaps the queued RSP work. The generated value lanes no longer
+    // return to this arena: they stay in rsp_synth's native mix buffer.
     struct alignas(16) EventFillArena {
         EffectPair stage[kEventMaxFrames];
         EffectPair reverb1[kEventMaxFrames];
@@ -962,7 +943,6 @@ namespace {
         EffectPair damp2[kEventMaxFrames];
         ChainDescriptor chain[kEventMaxChunks];
         EventChunkDescriptor event[kEventMaxChunks];
-        EventFillDescriptor fill;
     };
     EventFillArena s_eventArena;
     size_t s_eventFramesExpected = 0;
@@ -970,7 +950,6 @@ namespace {
     size_t s_eventChunkCount = 0;
     bool s_eventFillActive = false;
     bool s_eventFillPending = false;
-    bool s_eventAnyLanes = false;
     z8::filter *s_eventPendingF1[4] = {};
     z8::filter *s_eventPendingF2[4] = {};
     uint32_t s_eventFills = 0;
@@ -1761,16 +1740,19 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
     if (s_eventFillActive) {
         EventChunkDescriptor &event = s_eventArena.event[chunk.slot];
         std::memset(&event, 0, sizeof(event));
-        event.count = (uint32_t)len;
         if (oscillatorStage) {
             std::memcpy(event.lane, s_oscillatorLanes,
                         sizeof(event.lane));
             for (int channel = 0; channel < 4; ++channel) {
                 if (event.lane[channel].samples == 0) continue;
-                s_eventAnyLanes = true;
                 ++s_eventLanes;
                 s_eventSamples += event.lane[channel].samples;
             }
+            // High bit marks the sidecar as a four-lane event vector. Physical
+            // RDRAM addresses occupy only the low 24 bits on N64.
+            desc.reserved =
+                ((uint32_t)PhysicalAddr(&event) & 0x00ffffffu)
+                | 0x80000000u;
         }
     } else
 #endif
@@ -1939,25 +1921,15 @@ void n64_audio_rsp_fill_end(z8::filter *const *f1, z8::filter *const *f2) {
                 "RSP event fill recorded %zu/%zu frames",
                 s_eventFrameNext, s_eventFramesExpected);
 
-        s_eventArena.fill.stage =
-            (uint32_t)PhysicalAddr(s_eventArena.stage);
-        s_eventArena.fill.chunks =
-            (uint32_t)PhysicalAddr(s_eventArena.event);
-        s_eventArena.fill.chunkCount = (uint32_t)s_eventChunkCount;
-        s_eventArena.fill.frameCount = (uint32_t)s_eventFrameNext;
         data_cache_hit_writeback_invalidate(
             &s_eventArena.event[0],
             s_eventChunkCount * sizeof(s_eventArena.event[0]));
-        data_cache_hit_writeback_invalidate(
-            &s_eventArena.fill, sizeof(s_eventArena.fill));
 
-        // One event-overlay residency for the complete fill, followed by one
-        // synth-overlay residency for every tail. rspq preserves this order;
-        // no CPU-visible intermediate and no per-chunk overlay ping-pong.
+        // Each fused command expands its fallback, overwrites all eligible
+        // lanes in DMEM, then runs the existing filter/mix tail. Keeping the
+        // complete fill in one overlay removes the event stage's RDRAM
+        // write/read round trip and its overlay switch.
         rspq_highpri_begin();
-        if (s_eventAnyLanes)
-            rspq_write(s_eventOverlayId, 0,
-                       PhysicalAddr(&s_eventArena.fill));
         for (size_t i = 0; i < s_eventChunkCount; ++i)
             rspq_write(s_synthOverlayId, 5,
                        PhysicalAddr(&s_eventArena.chain[i]));
@@ -2019,7 +1991,6 @@ void n64_audio_rsp_reset() {
     s_eventFillActive = false;
     s_eventFillPending = false;
     s_eventFramesExpected = s_eventFrameNext = s_eventChunkCount = 0;
-    s_eventAnyLanes = false;
 #endif
     if (s_liveReverbRing)
         std::memset(s_liveReverbRing, 0,
@@ -2039,9 +2010,6 @@ void n64_audio_rsp_init() {
     // self-contained rather than relying on that as an implicit side effect.
     rspq_init();
     s_synthOverlayId = rspq_overlay_register(&rsp_synth);
-#if defined(FAKE08_AUDIO_RSP_EVENTS)
-    s_eventOverlayId = rspq_overlay_register(&rsp_audio_events);
-#endif
 #if !defined(FAKE08_AUDIO_DETAIL_PROBE)
     // Retains and executes the one-time I-cache color pad documented at its
     // definition in Audio.cpp. Never put this in the per-fill path.
@@ -2139,7 +2107,6 @@ void n64_audio_rsp_event_fill_begin(size_t frames) {
     s_eventFramesExpected = frames;
     s_eventFrameNext = 0;
     s_eventChunkCount = 0;
-    s_eventAnyLanes = false;
     s_eventFillActive = true;
 #else
     (void)frames;

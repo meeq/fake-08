@@ -922,6 +922,10 @@ SynthOscExpand:
     bgtz t8, SynthOscExpand
     nop
 
+    andi t0, s3, 0x80
+    bnez t0, SynthOscEventLanes
+    nop
+
     li a0, %lo(OSC_DESC_BUFFER)
     andi t0, s3, 3
     sll t0, t0, 1
@@ -931,6 +935,33 @@ SynthOscExpand:
     srl a3, s3, 2
     jal SynthOscTimeVoice
     andi a3, a3, 1
+
+    b SynthOscDone
+    nop
+
+SynthOscEventLanes:
+    move s4, zero
+SynthOscEventLaneLoop:
+    sll t0, s4, 4
+    li a0, %lo(OSC_DESC_BUFFER)
+    add a0, a0, t0
+    lbu a2, 14(a0)
+    beqz a2, SynthOscEventNextLane
+    nop
+
+    li a1, %lo(SYNTH_MIX_BUFFER)
+    sll t0, s4, 1
+    add a1, a1, t0
+    lw t0, 0(a0)
+    srl a3, t0, 16
+    jal SynthOscTimeVoice
+    andi a3, a3, 1
+
+SynthOscEventNextLane:
+    addi s4, s4, 1
+    slti t0, s4, 4
+    bnez t0, SynthOscEventLaneLoop
+    nop
 
 SynthOscDone:
     beqz s5, RSPQ_Loop
@@ -1322,8 +1353,10 @@ SynthBiquadLoop:
     #   +00 out       +04 samples    +08 rev1      +12 rev2
     #   +16 damp1     +20 damp2      +24 filter1   +28 filter2
     #   +32 ring-long +36 ring-short +40 packed    +44 oscillator sidecar
-    # The sidecar word packs a 24-bit physical pointer plus the four phase
-    # cycle bits in its high byte. Zero means the ordinary compact stage path.
+    # The sidecar word packs a 24-bit physical pointer plus metadata in its
+    # high byte. Bit 7 selects a 64-byte four-lane event vector; otherwise the
+    # low bits select the legacy single-lane oscillator/effect sidecar. Zero
+    # means the ordinary compact stage path.
     #
     # `packed` is MixBlock's existing distortB:distortA:len word. The CPU
     # splits chunks at both circular-buffer wrap points, so each tap is one
@@ -1345,6 +1378,9 @@ SynthCmd_FusedChain:
     nop
 
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
+    bltz t9, SynthChainEventSidecar
+    nop
+
     # Fetch the optional tail and populate SYNTH_MIX_BUFFER in place. This is
     # the same oscillator body used by command 6's synthetic oracle, but it
     # returns directly to this command's effect tail: no second rspq dispatch,
@@ -1362,6 +1398,23 @@ SynthCmd_FusedChain:
     # four effect helpers can see the selected channel and constant-gain flag.
     sll t0, s3, 8
     or fp, fp, t0
+    move a1, s6
+    li s5, 1
+    j SynthOscPopulate
+    nop
+
+SynthChainEventSidecar:
+    # Four 16-byte oscillator lanes. They are rendered into the native mix
+    # plane immediately after the CPU fallback is expanded, so generated
+    # samples never make a round trip through RDRAM.
+    sll s0, t9, 8
+    srl s0, s0, 8
+    li s4, %lo(OSC_DESC_BUFFER)
+    jal DMAIn
+    li t0, 64 - 1
+    li t4, %lo(CHAIN_DESC_BUFFER)
+    lw s0, 4(t4)
+    li s3, 0x80
     move a1, s6
     li s5, 1
     j SynthOscPopulate
