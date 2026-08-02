@@ -107,6 +107,11 @@ N64_CXXFLAGS += -DLUA_NOHOOKS
 ifdef PROFILE
 N64_CFLAGS += -DLUA_PROFILE
 N64_CXXFLAGS += -DLUA_PROFILE
+# Profiling expands helpers collected ahead of luaV_execute. Let the observer
+# image advance past the shipping cache-color reservation instead of making
+# the linker move backwards; n64.ld still enforces the measured address for
+# every non-profile build.
+LDFLAGS += --defsym=__fake08_relax_lua_layout=1
 ifeq ($(PROFILE),3)
 N64_CFLAGS += -DLUA_PROFILE_PC
 N64_CXXFLAGS += -DLUA_PROFILE_PC

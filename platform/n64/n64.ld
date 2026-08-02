@@ -44,12 +44,15 @@ SECTIONS {
         . = ALIGN(16);
         __lua_hot_begin = .;
         *(.text.lua_hot)
-        /* Keep the interpreter at its measured VR4300 I-cache color even as
-         * out-of-line helpers grow. __text_start is 0x80000400, so +0x1540
-         * preserves luaV_execute at 0x80001940. The assignment fails rather
-         * than silently moving backwards if the preceding hot span outgrows
-         * its reservation. */
-        . = __text_start + 0x1540;
+        /* Keep the shipping interpreter at its measured VR4300 I-cache color
+         * even as out-of-line helpers grow. __text_start is 0x80000400, so
+         * +0x1540 preserves luaV_execute at 0x80001940. Profile builds expand
+         * those helpers and explicitly relax this placement: they are
+         * observers with different code anyway, and must never force ld to
+         * move the location counter backwards. */
+        . = DEFINED(__fake08_relax_lua_layout)
+            ? ALIGN(., 16)
+            : __text_start + 0x1540;
         __lua_execute_begin = .;
         *(.text.lua_execute)
         *(.text.lua_hot_tail)
@@ -74,7 +77,8 @@ SECTIONS {
         __text_end  = .;
     } :main
 
-   ASSERT((__lua_execute_begin & 0x3fff) == 0x1940,
+   ASSERT(DEFINED(__fake08_relax_lua_layout)
+          || (__lua_execute_begin & 0x3fff) == 0x1940,
           "Lua interpreter I-cache color changed; re-profile it")
    ASSERT(__lua_hot_end - __lua_hot_begin <= 0x4000,
           "Lua hot region outgrew the VR4300's 16 KiB I-cache")
