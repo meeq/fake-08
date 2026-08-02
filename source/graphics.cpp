@@ -174,14 +174,27 @@ void Graphics::copySpriteToScreen(
 		return;
 	}
 
-	// Palette and transparency resolved through per-call tables so the inner
-	// loops handle a whole screen byte (two pixels) per write.
+	// Most carts retain PICO-8's identity palette, color-zero transparency,
+	// and full color bitmask. Recognize that compactly after clipping so the
+	// byte loop can avoid four dependent palette loads per pair without
+	// keeping a large derived table in the N64's 8 KiB D-cache.
+	static const uint8_t defaultDrawPalette[16] = {
+		0x10, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+		0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+	};
+	const bool defaultBlit = writeMask == 15 && readMask == 15 &&
+		memcmp(drawState.drawPaletteMap, defaultDrawPalette, 16) == 0;
+
+	// General palette and transparency tables are only needed off the common
+	// path. The inner loops still handle a whole screen byte per write.
 	uint8_t mapped[16];
 	uint8_t omask[16];
-	for (int c = 0; c < 16; c++) {
-		const uint8_t m = drawState.drawPaletteMap[c];
-		mapped[c] = m & 0x0f;
-		omask[c] = (m >> 4) ? 0x00 : 0x0f;
+	if (!defaultBlit) {
+		for (int c = 0; c < 16; c++) {
+			const uint8_t m = drawState.drawPaletteMap[c];
+			mapped[c] = m & 0x0f;
+			omask[c] = (m >> 4) ? 0x00 : 0x0f;
+		}
 	}
 
 	const uint8_t wmB = writeMask * 0x11;
@@ -201,6 +214,16 @@ void Graphics::copySpriteToScreen(
 		auto plotOne = [&](int dx) {
 			const int s = flip_x ? (fbase - dx) : (dx + off);
 			const uint8_t c = (srow[s >> 1] >> ((s & 1) << 2)) & 0x0f;
+			if (defaultBlit) {
+				if (!c) return;
+				uint8_t* p = drow + (dx >> 1);
+				if (dx & 1) {
+					*p = (*p & 0x0f) | (c << 4);
+				} else {
+					*p = (*p & 0xf0) | c;
+				}
+				return;
+			}
 			if (!omask[c]) {
 				return;
 			}
@@ -215,6 +238,16 @@ void Graphics::copySpriteToScreen(
 
 		// low nibble of a byte-path pixel pair is the even (lower) dest pixel
 		auto blendByte = [&](uint8_t pair, uint8_t* dp) {
+			if (defaultBlit) {
+				const uint8_t present =
+					(pair & 0x0f ? 0x0f : 0) | (pair & 0xf0 ? 0xf0 : 0);
+				if (present == 0xff) {
+					*dp = pair;
+				} else if (present) {
+					*dp = (*dp & ~present) | pair;
+				}
+				return;
+			}
 			const uint8_t lo = pair & 0x0f;
 			const uint8_t hi = pair >> 4;
 			const uint8_t opq = omask[lo] | (omask[hi] << 4);

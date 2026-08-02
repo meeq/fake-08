@@ -3050,11 +3050,19 @@ TEST_CASE("sprite blitter matches a pixel-by-pixel reference") {
 
         auto &ds = picoRam.drawState;
         for (int c = 0; c < 16; c++) {
-            const uint8_t mappedColor = next() & 0x0f;
-            const uint8_t transparent = (next() % 4 == 0) ? 0x10 : 0x00;
-            ds.drawPaletteMap[c] = mappedColor | transparent;
+            if (trial % 8 == 0) {
+                // Exercise the N64-oriented identity-palette fast path with
+                // the same random clipping, alignment, and flips as the
+                // general differential test.
+                ds.drawPaletteMap[c] = c | (c == 0 ? 0x10 : 0x00);
+            } else {
+                const uint8_t mappedColor = next() & 0x0f;
+                const uint8_t transparent = (next() % 4 == 0) ? 0x10 : 0x00;
+                ds.drawPaletteMap[c] = mappedColor | transparent;
+            }
         }
-        picoRam.hwState.colorBitmask = (trial % 2 == 0) ? 0xff : (uint8_t)next();
+        picoRam.hwState.colorBitmask =
+            (trial % 8 == 0 || trial % 2 == 0) ? 0xff : (uint8_t)next();
         ds.camera_x = (int16_t)((int)(next() % 41) - 20);
         ds.camera_y = (int16_t)((int)(next() % 41) - 20);
         if (trial % 3 == 0) {
