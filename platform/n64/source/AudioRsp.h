@@ -196,3 +196,27 @@ bool n64_audio_rsp_queue_oscillator_stage(
     const N64AudioRspOscillatorLane lanes[4], size_t count,
     N64AudioRspEffectPair *fallbackStage,
     const N64AudioRspOscillatorEffects *constantEffects = nullptr);
+
+// Chunk-level execution policy for oscillator candidates. The shared audio
+// sequencer produces four lane descriptions without caring whether the live
+// backend can consume all of them. This helper owns the N64-specific choice:
+// it reconstructs short, unsupported, or contended lanes into the compact CPU
+// fallback plane, restores any skipped constant-effect samples, and queues the
+// lanes accepted by the current RSP command.
+//
+// Keeping this policy out of Audio::FillAudioBufferFixed is intentional. A
+// cart with no supported lanes still benefits from contiguous CPU span
+// rendering without pulling RSP candidate/selection policy through the
+// VR4300's direct-mapped I-cache on every channel-sample.
+struct N64AudioRspOscillatorStageResult {
+    bool queued;
+    uint8_t lanes;
+    uint16_t samples;
+};
+
+N64AudioRspOscillatorStageResult
+n64_audio_rsp_prepare_oscillator_stage(
+    N64AudioRspOscillatorLane lanes[4], size_t count,
+    uint8_t rspEligibleMask, N64AudioRspChunk &chunk,
+    int constantEffectLane,
+    const N64AudioRspOscillatorEffects *constantEffects);

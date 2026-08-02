@@ -6,6 +6,10 @@
 
 #include <string>
 
+#if defined(__N64__)
+struct N64AudioRspOscillatorLane;
+#endif
+
 #define MAX_SFX = 64
 #define BYTES_PER_SFX = 68;
 
@@ -250,6 +254,13 @@ class Audio {
     bool advance_steady_sfx_run_fixed(sfx_state_fixed& cur_sfx,
                                       z8::fixed_synth_param& synth,
                                       bool can_loop, size_t samples);
+    bool plan_steady_lane(int channel, size_t samples,
+                          fixed16_t music_offset_step,
+                          bool music_gain_changes,
+                          fixed16_t music_master_gain,
+                          fixed16_t sfx_master_gain,
+                          N64AudioRspOscillatorLane& lane,
+                          bool& rsp_eligible);
 #endif
     void rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_in_range,
                             fixed16_t freq_factor, fixed16_t length, bool is_music,

@@ -1947,6 +1947,158 @@ bool n64_audio_rsp_queue_oscillator_stage(
 #endif
 }
 
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+namespace {
+    __attribute__((noinline))
+    void render_oscillator_lane_to_fallback(
+        N64AudioRspOscillatorLane const &lane, size_t samples,
+        N64AudioRspChunk &chunk, int channel) {
+        z8::fixed_synth_param synth = {};
+        synth.instrument = lane.instrument;
+        synth.filters = lane.filters;
+        for (size_t sample = 0; sample < samples; ++sample) {
+            synth.phi = (fixed16_t)(
+                (uint32_t)lane.phi
+                + (uint32_t)sample * (uint32_t)lane.dphi);
+            fixed16_t const waveform = z8::synth::waveform_fixed(synth);
+            fixed16_t const value = fixed16_clamp(
+                fixed16_mul(waveform, lane.gain),
+                -FIXED16_ONE, FIXED16_ONE);
+            n64_audio_rsp_stage_set(
+                chunk.value, sample, channel, value);
+        }
+    }
+}
+#endif
+
+N64AudioRspOscillatorStageResult
+n64_audio_rsp_prepare_oscillator_stage(
+    N64AudioRspOscillatorLane lanes[4], size_t count,
+    uint8_t rspEligibleMask, N64AudioRspChunk &chunk,
+    int constantEffectLane,
+    const N64AudioRspOscillatorEffects *constantEffects) {
+#if !defined(FAKE08_AUDIO_OSC_KERNEL)
+    (void)lanes;
+    (void)count;
+    (void)rspEligibleMask;
+    (void)chunk;
+    (void)constantEffectLane;
+    (void)constantEffects;
+    return {false, 0, 0};
+#else
+    if (!lanes || count == 0 || count > 32)
+        return {false, 0, 0};
+
+    unsigned laneCount = 0;
+    unsigned sampleCount = 0;
+#if !defined(FAKE08_AUDIO_RSP_EVENTS)
+    int selectedLane = -1;
+#endif
+
+    for (int channel = 0; channel < 4; ++channel) {
+        uint8_t const samples = lanes[channel].samples;
+        if (samples == 0)
+            continue;
+
+        // A short prefix, or a steady instrument the live microcode does not
+        // implement, remains CPU-owned. Both are reconstructed from the same
+        // semantic descriptor; the sequencer no longer revisits every sample
+        // just because the selected execution backend is the VR4300.
+        if (samples != count
+            || (rspEligibleMask & (uint8_t)(1u << channel)) == 0) {
+            render_oscillator_lane_to_fallback(
+                lanes[channel], samples, chunk, channel);
+            lanes[channel].samples = 0;
+            continue;
+        }
+
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+        ++laneCount;
+        sampleCount += samples;
+#else
+        if (selectedLane < 0) {
+            selectedLane = channel;
+            laneCount = 1;
+            sampleCount = (unsigned)count;
+            continue;
+        }
+
+        // The legacy time-vector command spends all eight SIMD lanes on one
+        // voice. Preserve simultaneous candidates in the shared compact
+        // fallback plane rather than invoking the old under-utilised
+        // channel-vector command.
+        render_oscillator_lane_to_fallback(
+            lanes[channel], count, chunk, channel);
+        lanes[channel].samples = 0;
+#endif
+    }
+
+    N64AudioRspOscillatorEffects const *effectSidecar = nullptr;
+#if defined(FAKE08_AUDIO_RSP_EVENTS)
+    // Event descriptors carry all eligible lanes. Effect gains remain in the
+    // ordinary compact planes until the event ABI grows a per-lane constant
+    // sidecar.
+    (void)constantEffectLane;
+    (void)constantEffects;
+#else
+    if (constantEffectLane >= 0 && constantEffects) {
+        if (selectedLane == constantEffectLane) {
+            effectSidecar = constantEffects;
+        } else {
+            // The lane whose repeated effect-plane stores were skipped did not
+            // win the one-voice RSP kernel. Restore those values before the
+            // fused tail consumes the CPU fallback plane.
+            for (size_t sample = 1; sample < count; ++sample) {
+                n64_audio_rsp_stage_reverb(
+                    chunk, sample, constantEffectLane,
+                    constantEffects->reverb1, constantEffects->reverb2);
+                n64_audio_rsp_stage_damp(
+                    chunk, sample, constantEffectLane,
+                    constantEffects->damp1, constantEffects->damp2);
+            }
+        }
+    }
+#endif
+
+    bool const queued = laneCount != 0
+        && n64_audio_rsp_queue_oscillator_stage(
+            lanes, count, chunk.value, effectSidecar);
+    if (!queued) {
+        // The sequencer has already staged zero placeholders for every
+        // descriptor lane. If the live overlay is unavailable (or later grows
+        // another rejection condition), reconstruct all still-RSP-owned lanes
+        // before submitting the fused tail. Backend failure must never turn
+        // into silent audio.
+        for (int channel = 0; channel < 4; ++channel) {
+            uint8_t const samples = lanes[channel].samples;
+            if (samples == 0)
+                continue;
+            render_oscillator_lane_to_fallback(
+                lanes[channel], samples, chunk, channel);
+            lanes[channel].samples = 0;
+        }
+#if !defined(FAKE08_AUDIO_RSP_EVENTS)
+        if (effectSidecar && constantEffectLane >= 0) {
+            for (size_t sample = 1; sample < count; ++sample) {
+                n64_audio_rsp_stage_reverb(
+                    chunk, sample, constantEffectLane,
+                    constantEffects->reverb1, constantEffects->reverb2);
+                n64_audio_rsp_stage_damp(
+                    chunk, sample, constantEffectLane,
+                    constantEffects->damp1, constantEffects->damp2);
+            }
+        }
+#endif
+        return {false, 0, 0};
+    }
+    return {
+        true,
+        (uint8_t)laneCount,
+        (uint16_t)sampleCount,
+    };
+#endif
+}
+
 void n64_audio_rsp_fill_end(z8::filter *const *f1, z8::filter *const *f2) {
 #if defined(FAKE08_AUDIO_RSP_EVENTS)
     if (s_eventFillActive) {

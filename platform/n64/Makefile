@@ -299,11 +299,14 @@ LDFLAGS += --undefined=n64_audio_icache_color_tail
 LDFLAGS += --undefined=n64_audio_detune_layout_pad
 endif
 
-# Lock the measured shipping phase. Observer builds change Audio.o, explicit
-# AUDIO_ICACHE_PAD builds are sweep arms, AUDIO_PROBE removes the window, and
-# PROFILE instruments unrelated hot text; all must remain free to link at
-# deliberately different addresses. Shipping builds still enforce the lock.
-ifeq ($(strip $(PROFILE)$(AUDIO_ARESPROF)$(AUDIO_ICACHE_PAD)$(AUDIO_PROBE)$(AUDIO_RSP_OSC)$(AUDIO_RSP_OSC_KERNEL)$(AUDIO_RSP_EVENTS)$(AUDIO_STEADY_PROBE)$(AUDIO_FASTDIV_PROBE)$(AUDIO_STATEFAST_PROBE)$(AUDIO_RSP_VERIFY)),)
+# The old lock described one particular monolithic FillAudioBufferFixed layout
+# and had become stale enough that an ordinary clean build did not link. The
+# chunk-planner refactor intentionally changes every address it covered, so
+# enforcing those historical values by default would turn a profiling result
+# into a build-system dependency. Keep the script as an explicit audit arm;
+# after the new hot working set stabilizes, a fresh cache-color sweep can update
+# it without making normal builds hostage to yesterday's function sizes.
+ifdef AUDIO_ICACHE_LOCK
 LDFLAGS += --defsym=__fake08_preserve_audio_layout=1
 LDFLAGS += -T$(CURDIR)/audio_icache_layout.ld
 endif
