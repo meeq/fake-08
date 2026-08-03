@@ -148,6 +148,88 @@ step, 7.6% in total frame work, and 6.3% in delivered FPS. Vacay gained another
 positive in frame/FPS. The remaining eight carts in the broad single-pad check
 were neutral. Differential tests exercise all seven nonzero horizontal phases.
 
+## Guarded whole-function paths: handler-call tracing rejected
+
+The LD45 replay showed that numeric loop traces were aimed at the wrong Lua
+shape. In its 6500-6800 slow interval, only about 1% of bytecodes belong to a
+taken backward edge. The native `foreach` implementation repeatedly invokes
+Lua callbacks instead: `updatesaw` accounts for 36% of VM opcodes, `drawsaw`
+26%, `ease` 12%, and collision work 10%. `GETTABLE` alone is 34% of executed
+bytecodes. Optimizing `FORLOOP` cannot cover that workload regardless of how
+good its generated code becomes.
+
+The opt-in `LUA_TRACE_FUNCTIONS=1` prototype records one actual path
+from a hot function entry. Comparisons and tests guard their recorded arm and
+side-exit at the original bytecode; unsupported calls end the prefix. Existing
+numeric array slots and short-string hash nodes are addressed directly behind
+type, bounds, key-identity, and non-nil guards. Hash code reloads `Table::node`
+on every execution, so a resize safely exits instead of retaining a stale
+pointer. Existing numeric writes need no GC barrier; every other mutation uses
+the interpreter. A private `OP_EXTRAARG` at bytecode zero enters the native
+path and is restored on cart reset or a first-operation shape failure.
+
+This is deliberately an alternative to the legacy numeric-loop observer, not
+a second tier layered on top. Both compete for the same 16 KiB direct-mapped
+VR4300 I-cache, and LD45's exact profile gives the loop tier almost no dynamic
+coverage. Generated code has a separate 16 KiB arena; cold recording and
+compilation helpers remain outside the interpreter's reserved hot window.
+
+The first admission rule—32 calls over the life of a prototype—was wrong.
+Once-per-frame helpers eventually became “hot” merely by getting old. In a
+single-pad five-cart A/B this compiled short paths that regressed Lua time by
+1.1% in Bubblegum Spin, 1.6% in Just One Boss, and 2.0% in Vacay Volley. The
+correct signal is call density: the VM now admits a function only after 32
+calls within an eight-frame window, using one frame epoch update rather than a
+timer read at every entry.
+
+With that gate, the same five-cart check became neutral (all Lua-step deltas
+between -0.0% and +0.2%), but the apparent LD45 result exposed two measurement
+bugs. First, a cleanup between control and candidate removed retained legacy
+trace state and changed the D-cache color of Lua profiler storage. Comparing
+across that source change made 3.871 ms appear to become roughly 2.14 ms.
+Second, generated paths bypass `luaprof_op`, so PROFILE=4 charged one global
+counter update per bytecode only to the interpreter arm. Such a build is valid
+for discovering hot bytecode, not timing code that removes dispatch.
+
+The replay oracle now has a timing-only mode: `PROFILE_F`/`PROFILE_N` can be
+used without `PROFILE`, retaining only two COP0 reads around each measured
+frame region. Live traces are execution-disabled automatically in Lua-profile
+builds so opcode and C-call reports cannot silently under-count. With that
+correction, the exact LD45 slow window measured 2.079 ms Lua / 13.132 ms frame
+for the execution-disabled control and 2.078 ms / 13.104 ms live. The linear
+function tier is neutral.
+
+The failure is structural rather than a missing arithmetic micro-optimization.
+LD45's compiled saw callbacks repeatedly side-exit at bytecode offset +4 on an
+early `EQ` or `LT`. The tier therefore removes only four dispatches before
+paying sentinel dispatch, native-state setup, generated prologue/epilogue, and
+the return to the interpreter. A longer recorded tail exists but is usually
+unreachable through the first path guard in the scene that matters.
+
+The next prototype attached one level of rate-gated side traces at those exact
+exits. A side path patches the original comparison PC with its own sentinel,
+so the entry trace can return to normal dispatch and immediately enter the
+alternate continuation without changing Lua frame state. LD45 exercised the
+intended design: the saw callbacks compiled alternate paths at +4 (11 and 17
+operations), and the full replay reached the 6500-6800 oracle interval with
+zero input drift in that interval.
+
+It still did not win. The identical-layout execution-off control measured
+12.900 ms/frame and 2.061 ms in Lua; live entry plus side traces measured
+12.911 ms/frame and 2.063 ms in Lua. Both deltas are a 0.1% regression and
+well inside run noise. Covering the alternate arm did not repay two sentinel
+dispatches, two native entries/returns, and handler calls for the operations
+that were not emitted inline.
+
+The prototype remains opt-in research and is not a shipping default. This
+closes the handler-call trace family, not the whole-function compilation idea.
+A credible next compiler must be a real small CFG baseline tier: emit native
+branches for both hot arms, keep numeric values in registers across blocks,
+and call the interpreter only on a true type/shape side exit. Adding more
+handlers, sentinels, or linear paths cannot create that missing amortization.
+Acceptance still requires timing-only replay A/Bs, multi-pad catalog coverage,
+and exact interpreter profiling in separate execution-disabled builds.
+
 ## What the recent work taught us
 
 The N64 port is not at a universal performance floor, but it is at the floor

@@ -121,6 +121,20 @@ LDFLAGS += --defsym=__fake08_relax_lua_layout=1
 LDFLAGS += --defsym=__fake08_lua_trace_layout=1
 endif
 
+# Record a guarded entry path and one hot side continuation through functions
+# called densely within a short frame window, then patch each path head to a
+# private OP_EXTRAARG sentinel.
+# This replaces the legacy numeric-FOR trace policy rather than combining two
+# interpreter observers. It remains opt-in pending a full multi-pad catalog
+# sweep; use LUA_TRACE_EXEC_OFF=1 for the identical-layout control.
+ifdef LUA_TRACE_FUNCTIONS
+ifndef LUA_TRACE_LIVE
+$(error LUA_TRACE_FUNCTIONS requires LUA_TRACE_LIVE=1)
+endif
+N64_CFLAGS += -DFAKE08_LUA_TRACE_FUNCTIONS
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_FUNCTIONS
+endif
+
 ifdef LUA_TRACE_EXEC_OFF
 ifndef LUA_TRACE_LIVE
 $(error LUA_TRACE_EXEC_OFF requires LUA_TRACE_LIVE=1)
@@ -418,9 +432,18 @@ $(error PROFILE_F/PROFILE_N require REPLAY=1)
 endif
 N64_CFLAGS += -DFAKE08_LUA_PROFILE_REPLAY_F=$(PROFILE_F) -DFAKE08_LUA_PROFILE_REPLAY_N=$(PROFILE_N)
 N64_CXXFLAGS += -DFAKE08_LUA_PROFILE_REPLAY_F=$(PROFILE_F) -DFAKE08_LUA_PROFILE_REPLAY_N=$(PROFILE_N)
+N64_CFLAGS += -DFAKE08_REPLAY_TIMING
+N64_CXXFLAGS += -DFAKE08_REPLAY_TIMING
 else ifdef PROFILE_N
 $(error PROFILE_N requires PROFILE_F)
 endif
+
+# Exact replay-window frame timing without Lua's per-opcode/per-C-call
+# observers. This is the performance oracle for code that bypasses interpreter
+# dispatch (such as generated traces), since PROFILE=4 would otherwise charge
+# one global counter update only to the control arm. Set PROFILE_F/PROFILE_N
+# with no PROFILE value to select this timing-only build; the same timer also
+# accompanies detailed Lua profiles as their whole-frame cross-check.
 
 # Matched cache-color sweep for the two sprite blitters that alternate with
 # luaV_execute during spr()/sspr(). A complementary tail keeps every later

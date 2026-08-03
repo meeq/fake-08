@@ -88,7 +88,12 @@ void Graphics::n64TracePset(int x, int y, bool hasColor, uint8_t col) {
 }
 
 namespace {
-constexpr size_t kArenaBytes = 8 * 1024;
+// Whole-function paths coexist with the original loop traces. Eight KiB was
+// enough for a proof-of-concept loop tier but let once-per-frame _update/_draw
+// prefixes crowd out the much hotter foreach callbacks. This arena is present
+// in both live and matched execution-off builds, so its data layout remains
+// comparable; only published code consumes the additional half.
+constexpr size_t kArenaBytes = 16 * 1024;
 __attribute__((section(".bss.lua_trace_arena"), aligned(32)))
 uint32_t s_codeArena[kArenaBytes / sizeof(uint32_t)];
 size_t s_codeWords;
@@ -333,7 +338,16 @@ void emitTValueCopy(unsigned destinationBase, int16_t destinationOffset,
     emit(encodeSw(kRegT1, destinationBase, destinationOffset + 4));
 }
 
-constexpr size_t kMaxGuardBranches = 256;
+// The arena admission estimate permits at most this many operations, and the
+// most guarded inline operation (an existing numeric table write) emits seven
+// exits. Size the fixup list from those same limits so a valid candidate can
+// never trip a bookkeeping assertion while it is being compiled.
+constexpr size_t kTraceFixedAllowanceWords = 24;
+constexpr size_t kTraceAllowanceWordsPerOp = 48;
+constexpr size_t kMaxTraceOpsByArena =
+    (kArenaBytes / sizeof(uint32_t) - kTraceFixedAllowanceWords) /
+    kTraceAllowanceWordsPerOp;
+constexpr size_t kMaxGuardBranches = kMaxTraceOpsByArena * 7;
 size_t s_guardBranches[kMaxGuardBranches];
 size_t s_guardBranchCount;
 
@@ -440,12 +454,61 @@ bool emitInlineArrayAddress(int16_t tableOffset, unsigned keyOperand) {
     return true;
 }
 
-bool emitInlineGetTable(uint32_t instruction) {
+constexpr uint32_t kArrayTableHint = 0xffffffffu;
+constexpr uint32_t kHashTableHint = 0x80000000u;
+constexpr uint32_t kHashTableIndexMask = 0x7fffffffu;
+
+/* Guard a recorded short-string hash slot. A table resize is harmless: the
+ * node array is reloaded on every execution and the key pointer at the
+ * recorded index must still match before the value is touched. This is a
+ * compact hidden-shape guard without adding a version word to every Table. */
+bool emitInlineHashAddress(int16_t tableOffset, unsigned keyOperand,
+                           uint32_t tableHint) {
+    if ((tableHint & kHashTableHint) == 0 ||
+        tableHint == kArrayTableHint) return false;
+    uint32_t const index = tableHint & kHashTableIndexMask;
+    uint64_t const byteOffset = static_cast<uint64_t>(index) * sizeof(Node);
+    if (byteOffset > 32767u) return false;
+
+    int16_t keyOffset;
+    if (!traceOperandOffset(keyOperand, &keyOffset)) return false;
+    unsigned const keyBase = ISK(keyOperand) ? kRegS2 : kRegS1;
+
+    emit(encodeAddiu(kRegT2, 0, ctb(LUA_TTABLE)));
+    emit(encodeLw(kRegT0, kRegS1, tableOffset + 4));
+    emitGuardBranch(kRegT0);
+    emit(encodeAddiu(kRegT2, 0, ctb(LUA_TSHRSTR)));
+    emit(encodeLw(kRegT0, keyBase, keyOffset + 4));
+    emitGuardBranch(kRegT0);
+
+    emit(encodeLw(kRegT0, kRegS1, tableOffset));
+    emit(encodeLw(kRegT1, kRegT0, offsetof(Table, node)));
+    emit(encodeAddiu(kRegT1, kRegT1, static_cast<int16_t>(byteOffset)));
+    // Interned short strings compare by TString pointer. Keep the live key
+    // pointer in t2 while validating the recorded node's key.
+    emit(encodeLw(kRegT2, keyBase, keyOffset));
+    emit(encodeLw(kRegT0, kRegT1, offsetof(Node, i_key)));
+    emitGuardBranch(kRegT0);
+    emit(encodeAddiu(kRegT2, 0, ctb(LUA_TSHRSTR)));
+    emit(encodeLw(kRegT0, kRegT1, offsetof(Node, i_key) + 4));
+    emitGuardBranch(kRegT0);
+    return true;
+}
+
+bool emitInlineTableAddress(int16_t tableOffset, unsigned keyOperand,
+                            uint32_t tableHint) {
+    if (tableHint == kArrayTableHint)
+        return emitInlineArrayAddress(tableOffset, keyOperand);
+    return emitInlineHashAddress(tableOffset, keyOperand, tableHint);
+}
+
+bool emitInlineGetTable(uint32_t instruction, uint32_t tableHint) {
     int16_t const tableOffset = static_cast<int16_t>(
         GETARG_B(instruction) * sizeof(TValue));
     int16_t const destination = static_cast<int16_t>(
         GETARG_A(instruction) * sizeof(TValue));
-    if (!emitInlineArrayAddress(tableOffset, GETARG_C(instruction)))
+    if (!emitInlineTableAddress(tableOffset, GETARG_C(instruction),
+                                tableHint))
         return false;
     emit(encodeLw(kRegT0, kRegT1, 4));
     emitGuardZero(kRegT0);  // nil preserves __index/metatable semantics
@@ -456,16 +519,17 @@ bool emitInlineGetTable(uint32_t instruction) {
     return true;
 }
 
-bool emitInlineSetTable(uint32_t instruction) {
+bool emitInlineSetTable(uint32_t instruction, uint32_t tableHint) {
     int16_t const tableOffset = static_cast<int16_t>(
         GETARG_A(instruction) * sizeof(TValue));
     int16_t valueOffset;
     if (!traceOperandOffset(GETARG_C(instruction), &valueOffset) ||
-        !emitInlineArrayAddress(tableOffset, GETARG_B(instruction)))
+        !emitInlineTableAddress(tableOffset, GETARG_B(instruction),
+                                tableHint))
         return false;
     unsigned const valueBase = ISK(GETARG_C(instruction)) ? kRegS2 : kRegS1;
     emit(encodeLw(kRegT0, kRegT1, 4));
-    emitGuardZero(kRegT0);  // do not create a new array key in a trace
+    emitGuardZero(kRegT0);  // do not create a new table key in a trace
     emit(encodeAddiu(kRegT2, 0, LUA_TNUMBER));
     emit(encodeLw(kRegT0, valueBase, valueOffset + 4));
     emitGuardBranch(kRegT0);
@@ -478,8 +542,6 @@ bool emitInlineSetTable(uint32_t instruction) {
     emitAdvancePc();
     return true;
 }
-
-constexpr uint32_t kArrayTableHint = 0xffffffffu;
 
 bool emitInlineOpcode(uint32_t instruction, uint32_t tableHint) {
     constexpr int kTValueBytes = sizeof(TValue);
@@ -501,11 +563,11 @@ bool emitInlineOpcode(uint32_t instruction, uint32_t tableHint) {
             return true;
         }
         case OP_GETTABLE:
-            return tableHint == kArrayTableHint &&
-                   emitInlineGetTable(instruction);
+            return tableHint != 0 &&
+                   emitInlineGetTable(instruction, tableHint);
         case OP_SETTABLE:
-            return tableHint == kArrayTableHint &&
-                   emitInlineSetTable(instruction);
+            return tableHint != 0 &&
+                   emitInlineSetTable(instruction, tableHint);
         case OP_ADD:
             return emitInlineAddSub(instruction, false);
         case OP_SUB:
@@ -706,6 +768,106 @@ __attribute__((noinline)) void traceMod(N64LuaTraceState* state,
 __attribute__((noinline)) void traceIDiv(N64LuaTraceState* state,
                                           uint32_t instruction) {
     traceArithmetic<TraceArithmetic::IntegerDivide>(state, instruction);
+}
+
+__attribute__((noinline)) void traceNot(N64LuaTraceState* state,
+                                         uint32_t instruction) {
+    if (state->bailed) return;
+    const TValue* source = traceBase(state) + GETARG_B(instruction);
+    setbvalue(traceBase(state) + GETARG_A(instruction), l_isfalse(source));
+    traceAdvance(state);
+}
+
+__attribute__((noinline)) void traceLoadBool(N64LuaTraceState* state,
+                                              uint32_t instruction) {
+    if (state->bailed) return;
+    setbvalue(traceBase(state) + GETARG_A(instruction),
+              GETARG_B(instruction));
+    state->pc += GETARG_C(instruction) ? 2 : 1;
+}
+
+enum class TraceComparison { Equal, LessThan, LessEqual };
+
+bool traceRawEqual(const TValue* left, const TValue* right, bool* known) {
+    *known = true;
+    if (ttisnumber(left) && ttisnumber(right))
+        return nvalue(left) == nvalue(right);
+    if (!ttisequal(left, right)) return false;
+    if (ttisnil(left)) return true;
+    if (ttisboolean(left)) return bvalue(left) == bvalue(right);
+    if (ttislightuserdata(left)) return pvalue(left) == pvalue(right);
+    if (ttisshrstring(left)) return rawtsvalue(left) == rawtsvalue(right);
+    // Distinct tables/userdata can invoke __eq. Identical objects are always
+    // equal without doing so; everything else side-exits to the interpreter.
+    if (iscollectable(left) && gcvalue(left) == gcvalue(right)) return true;
+    *known = false;
+    return false;
+}
+
+template <TraceComparison Comparison, bool ExpectedTaken>
+TRACE_PIN("compare")
+void traceCompare(N64LuaTraceState* state, uint32_t instruction) {
+    if (state->bailed) return;
+    const TValue* left = traceRK(state, GETARG_B(instruction));
+    const TValue* right = traceRK(state, GETARG_C(instruction));
+    bool condition = false;
+    bool known = true;
+    if constexpr (Comparison == TraceComparison::Equal) {
+        condition = traceRawEqual(left, right, &known);
+    } else {
+        if (!ttisnumber(left) || !ttisnumber(right)) {
+            known = false;
+        } else if constexpr (Comparison == TraceComparison::LessThan) {
+            condition = nvalue(left) < nvalue(right);
+        } else {
+            condition = nvalue(left) <= nvalue(right);
+        }
+    }
+    if (!known || (condition == (GETARG_A(instruction) != 0)) !=
+                      ExpectedTaken) {
+        state->bailed = 1;
+        return;
+    }
+    const Instruction* pc = state->pc;
+    Instruction const jump = pc[1];
+    if (GET_OPCODE(jump) != OP_JMP) {
+        state->bailed = 1;
+        return;
+    }
+    state->pc = ExpectedTaken ? pc + 2 + GETARG_sBx(jump) : pc + 2;
+}
+
+template <bool ExpectedTaken, bool SetValue>
+TRACE_PIN("test")
+void traceTest(N64LuaTraceState* state, uint32_t instruction) {
+    if (state->bailed) return;
+    TValue* base = traceBase(state);
+    const TValue* value = SetValue ? base + GETARG_B(instruction)
+                                   : base + GETARG_A(instruction);
+    bool const skip = GETARG_C(instruction) ? l_isfalse(value)
+                                            : !l_isfalse(value);
+    bool const taken = !skip;
+    if (taken != ExpectedTaken) {
+        state->bailed = 1;
+        return;
+    }
+    const Instruction* pc = state->pc;
+    Instruction const jump = pc[1];
+    if (GET_OPCODE(jump) != OP_JMP) {
+        state->bailed = 1;
+        return;
+    }
+    if constexpr (SetValue) {
+        if (ExpectedTaken)
+            traceCopy(base + GETARG_A(instruction), value);
+    }
+    state->pc = ExpectedTaken ? pc + 2 + GETARG_sBx(jump) : pc + 2;
+}
+
+TRACE_PIN("jump")
+void traceJump(N64LuaTraceState* state, uint32_t instruction) {
+    if (state->bailed) return;
+    state->pc += 1 + GETARG_sBx(instruction);
 }
 
 TRACE_PIN("settable")
@@ -930,6 +1092,7 @@ TraceHandler handlerFor(OpCode opcode) {
     switch (opcode) {
         case OP_MOVE: return &traceMove;
         case OP_LOADK: return &traceLoadK;
+        case OP_LOADBOOL: return &traceLoadBool;
         case OP_GETTABUP: return &traceGetTabUp;
         case OP_GETTABLE: return &traceGetTable;
 #if !defined(FAKE08_LUA_TRACE_SETTABLE_OFF)
@@ -943,6 +1106,7 @@ TraceHandler handlerFor(OpCode opcode) {
         case OP_MOD: return &traceMod;
         case OP_IDIV: return &traceIDiv;
 #endif
+        case OP_NOT: return &traceNot;
         case OP_CALL: return &traceFastCall;
         case OP_FORLOOP: return &traceForLoop;
         default: return nullptr;
@@ -980,6 +1144,52 @@ TraceHandler handlerForInstruction(uint32_t instruction,
     (void)fastCallTarget;
 #endif
     return handlerFor(GET_OPCODE(instruction));
+}
+
+TraceHandler pathHandlerForInstruction(uint32_t instruction,
+                                       const unsigned int* pc,
+                                       const unsigned int* nextPc,
+                                       uintptr_t fastCallTarget) {
+    OpCode const opcode = GET_OPCODE(instruction);
+    if (opcode == OP_EQ || opcode == OP_LT || opcode == OP_LE ||
+        opcode == OP_TEST || opcode == OP_TESTSET) {
+        // JMP A closes upvalues before changing control flow. The initial
+        // path tier has no equivalent helper/state update, so only consume
+        // the ordinary A==0 branch form.
+        if (GET_OPCODE(pc[1]) != OP_JMP || GETARG_A(pc[1]) != 0)
+            return nullptr;
+        const unsigned int* const target = pc + 2 + GETARG_sBx(pc[1]);
+        const unsigned int* const skipped = pc + 2;
+        bool const taken = nextPc == target;
+        if (!taken && nextPc != skipped) return nullptr;
+        if (opcode == OP_EQ)
+            return taken ? &traceCompare<TraceComparison::Equal, true>
+                         : &traceCompare<TraceComparison::Equal, false>;
+        if (opcode == OP_LT)
+            return taken ? &traceCompare<TraceComparison::LessThan, true>
+                         : &traceCompare<TraceComparison::LessThan, false>;
+        if (opcode == OP_LE)
+            return taken ? &traceCompare<TraceComparison::LessEqual, true>
+                         : &traceCompare<TraceComparison::LessEqual, false>;
+        if (opcode == OP_TEST)
+            return taken ? &traceTest<true, false>
+                         : &traceTest<false, false>;
+        return taken ? &traceTest<true, true>
+                     : &traceTest<false, true>;
+    }
+    if (opcode == OP_JMP) {
+        if (GETARG_A(instruction) != 0) return nullptr;
+        return nextPc == pc + 1 + GETARG_sBx(instruction)
+             ? &traceJump : nullptr;
+    }
+    TraceHandler const handler = handlerForInstruction(
+        instruction, fastCallTarget, false);
+    if (handler == nullptr) return nullptr;
+    if (opcode == OP_LOADBOOL) {
+        return nextPc == pc + (GETARG_C(instruction) ? 2 : 1)
+             ? handler : nullptr;
+    }
+    return nextPc == pc + 1 ? handler : nullptr;
 }
 
 #if defined(FAKE08_LUA_TRACE_BENCH)
@@ -1032,7 +1242,8 @@ N64LuaTraceEntry n64_lua_trace_jit_compile(const unsigned int* instructions,
     // Keep entries on separate 32-byte I-cache lines, then append. Rejected
     // or out-of-space compiles leave every published entry callable.
     size_t const blockStart = (s_codeWords + 7) & ~size_t(7);
-    size_t const allowance = 24 + count * 48;
+    size_t const allowance = kTraceFixedAllowanceWords +
+                             count * kTraceAllowanceWordsPerOp;
     if (blockStart + allowance > kArenaBytes / sizeof(uint32_t)) return nullptr;
 
     s_codeWords = blockStart;
@@ -1095,6 +1306,106 @@ N64LuaTraceEntry n64_lua_trace_jit_compile(const unsigned int* instructions,
     return reinterpret_cast<N64LuaTraceEntry>(s_codeArena + blockStart);
 }
 
+N64LuaTraceEntry n64_lua_trace_jit_compile_path(
+    const N64LuaTracePathOp* operations, size_t count,
+    const unsigned int* exitPc) {
+    if (operations == nullptr || exitPc == nullptr || count == 0)
+        return nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        const unsigned int* const nextPc = i + 1 < count
+                                         ? operations[i + 1].pc : exitPc;
+        if (pathHandlerForInstruction(operations[i].instruction,
+                                      operations[i].pc, nextPc,
+                                      operations[i].fastCallTarget) == nullptr)
+            return nullptr;
+    }
+
+    size_t const blockStart = (s_codeWords + 7) & ~size_t(7);
+    size_t const allowance = kTraceFixedAllowanceWords +
+                             count * kTraceAllowanceWordsPerOp;
+    if (blockStart + allowance > kArenaBytes / sizeof(uint32_t)) return nullptr;
+
+    s_codeWords = blockStart;
+    s_guardBranchCount = 0;
+    emitTracePrologue();
+    for (size_t i = 0; i < count; ++i) {
+        N64LuaTracePathOp const& operation = operations[i];
+        const unsigned int* const nextPc = i + 1 < count
+                                         ? operations[i + 1].pc : exitPc;
+        TraceHandler const handler = pathHandlerForInstruction(
+            operation.instruction, operation.pc, nextPc,
+            operation.fastCallTarget);
+        if (!emitInlineOpcode(operation.instruction, operation.tableHint)) {
+            emitHandlerCall(reinterpret_cast<const void*>(handler),
+                            operation.instruction);
+            emit(encodeLw(kRegT0, kRegS0,
+                          offsetof(N64LuaTraceState, bailed)));
+            emitGuardNonZero(kRegT0);
+        }
+    }
+
+    size_t const normalExitBranch = s_codeWords;
+    emit(encodeBeq(0, 0, 0));
+    emit(0);
+    size_t const bailoutWord = s_codeWords;
+    emit(encodeAddiu(kRegT0, 0, 1));
+    emit(encodeSw(kRegT0, kRegS0, offsetof(N64LuaTraceState, bailed)));
+    size_t const cleanupWord = s_codeWords;
+    patchBranch(normalExitBranch, cleanupWord);
+    for (size_t i = 0; i < s_guardBranchCount; ++i)
+        patchBranch(s_guardBranches[i], bailoutWord);
+    emitTraceEpilogue();
+    publish(s_codeArena + blockStart,
+            (s_codeWords - blockStart) * sizeof(uint32_t));
+    s_lastBlockStart = blockStart;
+    s_lastBlockEnd = s_codeWords;
+    return reinterpret_cast<N64LuaTraceEntry>(s_codeArena + blockStart);
+}
+
+bool n64_lua_trace_jit_path_profitable(
+    const N64LuaTracePathOp* operations, size_t count) {
+    if (operations == nullptr || count < 5) return false;
+    size_t inlineOps = 0;
+    size_t handlerOps = 0;
+    for (size_t i = 0; i < count; ++i) {
+        switch (GET_OPCODE(operations[i].instruction)) {
+            case OP_MOVE:
+            case OP_LOADK:
+            case OP_ADD:
+            case OP_SUB:
+                ++inlineOps;
+                break;
+            case OP_GETTABLE:
+            case OP_SETTABLE:
+                if (operations[i].tableHint != 0)
+                    ++inlineOps;
+                else
+                    ++handlerOps;
+                break;
+            case OP_MUL:
+            case OP_DIV:
+            case OP_MOD:
+            case OP_IDIV:
+            case OP_CALL:
+            case OP_EQ:
+            case OP_LT:
+            case OP_LE:
+            case OP_TEST:
+            case OP_TESTSET:
+                ++handlerOps;
+                break;
+            default:
+                ++handlerOps;
+                break;
+        }
+    }
+    // Function paths pay one sentinel dispatch and one native entry instead
+    // of one backedge per whole loop. Require at least two operations that
+    // remain in generated code and enough total work to amortize that entry;
+    // path variability is handled separately by the VM's bailout ratio.
+    return inlineOps >= 2 && inlineOps + handlerOps >= 5;
+}
+
 bool n64_lua_trace_jit_discard(N64LuaTraceEntry entry) {
     if (entry != reinterpret_cast<N64LuaTraceEntry>(
                      s_codeArena + s_lastBlockStart) ||
@@ -1106,7 +1417,11 @@ bool n64_lua_trace_jit_discard(N64LuaTraceEntry entry) {
 }
 
 bool n64_lua_trace_jit_live_enabled() {
-#if defined(FAKE08_LUA_TRACE_EXEC_OFF)
+#if defined(FAKE08_LUA_TRACE_EXEC_OFF) || defined(LUA_PROFILE)
+    // Generated paths do not enter the interpreter's per-opcode observer.
+    // Executing them in a Lua-profile build would under-count exactly the
+    // work the tier removed and make both its attribution and timing lie.
+    // Use PROFILE_F/PROFILE_N without PROFILE for a timing-only replay A/B.
     return false;
 #else
     return true;
@@ -1340,6 +1655,44 @@ void n64_lua_trace_jit_init() {
             "Lua trace JIT new-key SETTABLE did not bail precisely");
 #endif
 
+    // A recorded entity-field lookup may address a short-string hash node
+    // directly. Prove the fast hit, then move the node array as a resize would
+    // and require a precise bailout instead of following the stale address.
+    TString fieldKey = {};
+    fieldKey.tsv.tt = LUA_TSHRSTR;
+    Node fieldNode = {};
+    Node movedNode = {};
+    Table fieldTable = {};
+    setsvalue(nullptr, gkey(&fieldNode), &fieldKey);
+    setnvalue(gval(&fieldNode), lua_Number(37));
+    setnilvalue(gkey(&movedNode));
+    setnilvalue(gval(&movedNode));
+    fieldTable.node = &fieldNode;
+    fieldTable.nodemask = 0;
+    sethvalue(nullptr, &stack[0], &fieldTable);
+    setsvalue(nullptr, &stack[1], &fieldKey);
+    const unsigned int fieldGet[] = {
+        CREATE_ABC(OP_GETTABLE, 2, 0, 1),
+    };
+    N64LuaTracePathOp fieldPath = {
+        fieldGet, fieldGet[0], 0, kHashTableHint
+    };
+    trace = n64_lua_trace_jit_compile_path(
+        &fieldPath, 1, fieldGet + 1);
+    assertf(trace != nullptr, "Lua function trace rejected hash-field probe");
+    state.pc = fieldGet;
+    state.bailed = 0;
+    trace(&state);
+    assertf(!state.bailed && state.pc == fieldGet + 1 &&
+            ttisnumber(&stack[2]) && nvalue(&stack[2]) == lua_Number(37),
+            "Lua function trace hash-field probe failed");
+    fieldTable.node = &movedNode;
+    state.pc = fieldGet;
+    state.bailed = 0;
+    trace(&state);
+    assertf(state.bailed && state.pc == fieldGet,
+            "Lua function trace stale hash shape did not bail precisely");
+
     const unsigned int unsupported[] = { CREATE_ABC(OP_POW, 0, 0, 0) };
     assertf(n64_lua_trace_jit_compile(unsupported, 1) == nullptr,
             "Lua trace JIT accepted unsupported POW");
@@ -1379,6 +1732,60 @@ void n64_lua_trace_jit_init() {
             nvalue(&stack[4]) == lua_Number(3),
             "Lua trace JIT FORLOOP chaining failed at pc %ld",
             (long)(state.pc - countedLoop));
+
+    // Function paths are non-contiguous: a comparison consumes its following
+    // JMP and lands directly on the recorded arm. Prove both the expected arm
+    // and a precise side exit when the same function later chooses another.
+    const unsigned int guardedPathCode[] = {
+        CREATE_ABC(OP_EQ, 1, 0, RKASK(0)),
+        CREATE_ABx(OP_JMP, 0, MAXARG_sBx + 1),
+        CREATE_ABx(OP_LOADK, 1, 1),
+        CREATE_ABC(OP_RETURN, 0, 1, 0),
+    };
+    N64LuaTracePathOp guardedPath = {
+        guardedPathCode, guardedPathCode[0], 0, 0
+    };
+    trace = n64_lua_trace_jit_compile_path(
+        &guardedPath, 1, guardedPathCode + 3);
+    assertf(trace != nullptr, "Lua function trace rejected branch probe");
+    setnvalue(&constants[0], lua_Number(7));
+    setnvalue(&stack[0], lua_Number(7));
+    state.pc = guardedPathCode;
+    state.bailed = 0;
+    trace(&state);
+    assertf(!state.bailed && state.pc == guardedPathCode + 3,
+            "Lua function trace took wrong recorded branch");
+    setnvalue(&stack[0], lua_Number(8));
+    state.pc = guardedPathCode;
+    state.bailed = 0;
+    trace(&state);
+    assertf(state.bailed && state.pc == guardedPathCode,
+            "Lua function trace branch side exit was imprecise");
+
+    // A nonzero JMP A closes upvalues. Reject both a standalone close-jump
+    // and the implicit JMP consumed by a comparison until generated paths
+    // explicitly reproduce luaF_close.
+    const unsigned int closingJumpCode[] = {
+        CREATE_ABx(OP_JMP, 1, MAXARG_sBx),
+    };
+    N64LuaTracePathOp closingJumpPath = {
+        closingJumpCode, closingJumpCode[0], 0, 0
+    };
+    assertf(n64_lua_trace_jit_compile_path(
+                &closingJumpPath, 1, closingJumpCode + 1) == nullptr,
+            "Lua function trace accepted an upvalue-closing JMP");
+    const unsigned int guardedCloseCode[] = {
+        CREATE_ABC(OP_EQ, 1, 0, RKASK(0)),
+        CREATE_ABx(OP_JMP, 1, MAXARG_sBx + 1),
+        CREATE_ABC(OP_RETURN, 0, 1, 0),
+        CREATE_ABC(OP_RETURN, 0, 1, 0),
+    };
+    N64LuaTracePathOp guardedClosePath = {
+        guardedCloseCode, guardedCloseCode[0], 0, 0
+    };
+    assertf(n64_lua_trace_jit_compile_path(
+                &guardedClosePath, 1, guardedCloseCode + 3) == nullptr,
+            "Lua function trace consumed an upvalue-closing branch");
 
     debugf("Lua trace JIT: arena + real bytecodes ok (%lu bytes at %p)\n",
            (unsigned long)kArenaBytes, s_codeArena);

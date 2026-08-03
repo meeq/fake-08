@@ -21,6 +21,17 @@ struct N64LuaTraceState {
 
 using N64LuaTraceEntry = void (*)(N64LuaTraceState*);
 
+// One actually executed operation in a hot function path. Unlike the initial
+// numeric-loop tier these PCs need not be contiguous: comparison bytecodes
+// consume their following JMP, and a recorded path can cross either arm.
+// The compiler borrows this array only while emitting native code.
+struct N64LuaTracePathOp {
+    const unsigned int* pc;
+    unsigned int instruction;
+    uintptr_t fastCallTarget;
+    unsigned int tableHint;
+};
+
 // Initialize the opt-in Lua trace executable arena and prove that emitted
 // VR4300 instructions survive the required D-cache/I-cache publication path
 // and the generated/native ABI works with real TValue bytecode semantics.
@@ -39,6 +50,19 @@ N64LuaTraceEntry n64_lua_trace_jit_compile(const unsigned int* instructions,
                                            size_t count,
                                            const uintptr_t* fastCallTargets = nullptr,
                                            const unsigned int* tableHints = nullptr);
+
+// Compile one observed, guarded path through a repeatedly called Lua
+// function. exitPc is the first bytecode left to the interpreter after the
+// recorded prefix. Conditional outcomes are guarded and side-exit at the
+// original bytecode when the function takes another path.
+N64LuaTraceEntry n64_lua_trace_jit_compile_path(
+    const N64LuaTracePathOp* operations, size_t count,
+    const unsigned int* exitPc);
+
+// Admission policy for function paths. Kept next to the emitter so handler
+// versus inline costs stay consistent with loop-trace profitability.
+bool n64_lua_trace_jit_path_profitable(
+    const N64LuaTracePathOp* operations, size_t count);
 
 // Reclaim a failed speculative trace when it is still the arena's newest
 // allocation. Compilation and the first guarded execution are synchronous,

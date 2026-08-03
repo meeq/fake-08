@@ -113,7 +113,12 @@ static fix32 vmInitialRandomSeed() {
 #include <profile.h>
 #include "../platform/n64/source/AudioRsp.h"
 
-#if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
+#if defined(FAKE08_REPLAY_TIMING)
+#include <libdragon.h>
+#endif
+
+#if (defined(LUA_PROFILE) || defined(FAKE08_REPLAY_TIMING)) && \
+    defined(FAKE08_LUA_PROFILE_REPLAY_F)
 extern "C" volatile uint32_t g_n64_replay_poll;
 #endif
 
@@ -814,6 +819,12 @@ bool Vm::Step(){
     }
 
     _picoFrameCount++;
+#if defined(FAKE08_LUA_TRACE_LIVE)
+    // Function traces are admitted by call density, not lifetime call count:
+    // a once-per-frame helper is old, not hot. Keep the epoch in z8lua so the
+    // entry probe needs no timer read and dense foreach callbacks stand out.
+    luaV_tracejit_frame();
+#endif
     bool ret = false;
     lua_getglobal(_luaState, "__z8_tick");
     int status = lua_pcall(_luaState, 0, 1, 0);
@@ -1165,6 +1176,10 @@ void Vm::GameLoop() {
     #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
     bool luaProfileStarted = false;
     bool luaProfileFinished = false;
+    #endif
+    #if defined(FAKE08_REPLAY_TIMING) && \
+        defined(FAKE08_LUA_PROFILE_REPLAY_F)
+    bool replayFrameTimingStarted = false;
     bool replayFrameTimingFinished = false;
     struct ReplayFrameTiming {
         uint64_t frame = 0;
@@ -1216,11 +1231,27 @@ void Vm::GameLoop() {
             luaProfileStarted && !luaProfileFinished &&
             g_n64_replay_poll < luaProfileEnd;
         if (luaProfileThisStep) luaprof_step_begin();
-        uint32_t const replayFrameStart = luaProfileThisStep
-            ? TICKS_READ() : 0;
-        uint32_t const replayStepStart = replayFrameStart;
         #else
         luaprof_step_begin();
+        #endif
+
+        #if defined(FAKE08_REPLAY_TIMING) && \
+            defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        uint32_t const replayTimingEnd =
+            FAKE08_LUA_PROFILE_REPLAY_F + FAKE08_LUA_PROFILE_REPLAY_N;
+        if (!replayFrameTimingStarted &&
+            g_n64_replay_poll >= FAKE08_LUA_PROFILE_REPLAY_F) {
+            replayFrameTimingStarted = true;
+            debugf("replay frame timing: begin poll=%lu end=%lu\n",
+                   (unsigned long)g_n64_replay_poll,
+                   (unsigned long)replayTimingEnd);
+        }
+        bool const replayTimingThisFrame =
+            replayFrameTimingStarted && !replayFrameTimingFinished &&
+            g_n64_replay_poll < replayTimingEnd;
+        uint32_t const replayFrameStart = replayTimingThisFrame
+            ? TICKS_READ() : 0;
+        uint32_t const replayStepStart = replayFrameStart;
         #endif
 
         //update buttons needs to be callable from the cart, and also flip
@@ -1229,9 +1260,14 @@ void Vm::GameLoop() {
         //UpdateAndDraw();
         Step();
 
+        #if defined(FAKE08_REPLAY_TIMING) && \
+            defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        if (replayTimingThisFrame)
+            replayFrameTiming.step += TICKS_SINCE(replayStepStart);
+        #endif
+
         #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
         if (luaProfileThisStep) {
-            replayFrameTiming.step += TICKS_SINCE(replayStepStart);
             luaprof_step_end();
         }
         #else
@@ -1301,15 +1337,17 @@ void Vm::GameLoop() {
         PROFILE_START(kProfileDraw);
         #endif
 
-        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
-        uint32_t const replayDrawStart = luaProfileThisStep
+        #if defined(FAKE08_REPLAY_TIMING) && \
+            defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        uint32_t const replayDrawStart = replayTimingThisFrame
             ? TICKS_READ() : 0;
         #endif
 
         _host->drawFrame(picoFb, screenPaletteMap, _memory->drawState.drawMode);
 
-        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
-        if (luaProfileThisStep)
+        #if defined(FAKE08_REPLAY_TIMING) && \
+            defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        if (replayTimingThisFrame)
             replayFrameTiming.draw += TICKS_SINCE(replayDrawStart);
         #endif
 
@@ -1373,8 +1411,9 @@ void Vm::GameLoop() {
         }
 #endif
 
-        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
-        if (luaProfileThisStep) {
+        #if defined(FAKE08_REPLAY_TIMING) && \
+            defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        if (replayTimingThisFrame) {
             replayFrameTiming.frame += TICKS_SINCE(replayFrameStart);
             ++replayFrameTiming.frames;
         }
@@ -1385,9 +1424,10 @@ void Vm::GameLoop() {
         profile_next_frame();
         #endif
 
-        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
-        if (luaProfileStarted && !replayFrameTimingFinished
-            && g_n64_replay_poll >= luaProfileEnd) {
+        #if defined(FAKE08_REPLAY_TIMING) && \
+            defined(FAKE08_LUA_PROFILE_REPLAY_F)
+        if (replayFrameTimingStarted && !replayFrameTimingFinished
+            && g_n64_replay_poll >= replayTimingEnd) {
             uint32_t const frames = replayFrameTiming.frames;
             if (frames != 0) {
                 uint32_t const frameTicks =
@@ -1407,6 +1447,9 @@ void Vm::GameLoop() {
             }
             replayFrameTimingFinished = true;
         }
+        #endif
+
+        #if defined(LUA_PROFILE) && defined(FAKE08_LUA_PROFILE_REPLAY_F)
         if (luaProfileStarted && !luaProfileFinished
             && g_n64_replay_poll >= luaProfileEnd) {
             debugf("lua replay profile: end poll=%lu\n",
