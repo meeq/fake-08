@@ -346,6 +346,10 @@ def run_one(
     ]
     if log.exists():
         log.unlink()
+    # Keep launch failures diagnosable: `parse_log` still runs when `open` or
+    # ares exits before connecting stdout, so guarantee that it has an empty
+    # log to parse instead of replacing the real exit status with ENOENT.
+    log.touch()
     if hide_ares and sys.platform == "darwin":
         # Same LaunchServices recipe as the wonderswan tool: -g/-j keep the
         # window hidden and unfocused, -n isolates parallel instances, -W

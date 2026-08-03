@@ -112,6 +112,9 @@ endif
 #   PROFILE=5  PROFILE=2 plus short-string table chain depth and a simulated
 #              node-offset cache. This probe is intentionally heavy: use its
 #              counts, never its Step timing.
+#   PROFILE_PAIRS=1 with PROFILE=2 or 5 ranks exact, statically adjacent
+#              opcode pairs. Its 11 KiB observer matrix is for selecting
+#              superinstructions; never compare its timing with shipping.
 #
 # NOTE make does not track flag changes, so switching PROFILE levels -- or
 # turning it off -- needs a `make clean` first, or you get a ROM whose object
@@ -138,6 +141,14 @@ endif
 ifneq ($(filter $(PROFILE),2 5),)
 N64_CFLAGS += -DLUA_PROFILE_OPCODES
 N64_CXXFLAGS += -DLUA_PROFILE_OPCODES
+endif
+ifdef PROFILE_PAIRS
+ifneq ($(filter $(PROFILE),2 5),)
+N64_CFLAGS += -DLUA_PROFILE_PAIRS
+N64_CXXFLAGS += -DLUA_PROFILE_PAIRS
+else
+$(error PROFILE_PAIRS requires PROFILE=2 or PROFILE=5)
+endif
 endif
 ifdef PROFILE_ALL_OPS
 N64_CFLAGS += -DLUA_PROFILE_ALL_OPS
