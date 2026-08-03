@@ -43,6 +43,30 @@ SECTIONS {
         *(.boot)
         . = ALIGN(16);
         __lua_hot_begin = .;
+        /* Keep the established hot object groups at stable cache colors even
+         * when an optimization shrinks one of them.  On the VR4300, allowing
+         * that shrink to slide every later group can cost far more I-cache
+         * misses than the removed instructions save.  Profile builds relax
+         * the reservations because their instrumentation changes every size
+         * and they are not shipping performance candidates. */
+        *picoluaapi.o(.text.lua_hot)
+        . = DEFINED(__fake08_relax_lua_layout)
+            ? ALIGN(., 16) : __text_start + 0x0520;
+        *ldo.o(.text.lua_hot)
+        . = DEFINED(__fake08_relax_lua_layout)
+            ? ALIGN(., 16) : __text_start + 0x0ac0;
+        *lpico8lib.o(.text.lua_hot)
+        . = DEFINED(__fake08_relax_lua_layout)
+            ? ALIGN(., 16) : __text_start + 0x0da0;
+        *ltable.o(.text.lua_hot)
+        . = DEFINED(__fake08_relax_lua_layout)
+            ? ALIGN(., 16) : __text_start + 0x1020;
+        *lvm.o(.text.lua_hot)
+        . = DEFINED(__fake08_relax_lua_layout)
+            ? ALIGN(., 16) : __text_start + 0x12e0;
+        *lvm.o(.text.lua_hot_settable)
+        /* Catch a newly marked helper so it cannot silently fall into generic
+         * text.  A shipping overflow then fails at the pinned interpreter. */
         *(.text.lua_hot)
         /* Keep the shipping interpreter at its measured VR4300 I-cache color
          * even as out-of-line helpers grow. __text_start is 0x80000400, so
@@ -55,6 +79,11 @@ SECTIONS {
             : __text_start + 0x1540;
         __lua_execute_begin = .;
         *(.text.lua_execute)
+        /* The interpreter's integer-conversion cleanup creates useful free
+         * space inside its I-cache window.  Do not spend that by recoloring
+         * the already replay-swept tail helpers and all generic code. */
+        . = DEFINED(__fake08_relax_lua_layout)
+            ? ALIGN(., 16) : __text_start + 0x3620;
         *(.text.lua_hot_tail)
         __lua_hot_end = .;
         /* The shipping audio path has replay-swept I-cache colors guarded by
@@ -64,9 +93,15 @@ SECTIONS {
          * 16 KiB VR4300 I-cache period here: generic text then starts at the
          * old address plus 0x4000.  Observer/profile builds omit the symbol so
          * their instrumentation does not pay for or depend on this window. */
-        . = DEFINED(__fake08_preserve_audio_layout)
-            ? __text_start + 0x75a0
-            : .;
+        . = DEFINED(__fake08_lock_post_lua_layout)
+            /* One complete I-cache period after the current shipping
+             * interpreter end at 0x80003a04. This lets Lua helper A/Bs change
+             * their own hot window while every later text and data address
+             * stays identical between arms. */
+            ? __text_start + 0x7604
+            : (DEFINED(__fake08_preserve_audio_layout)
+                ? __text_start + 0x75a0
+                : .);
         *(.text)
         *(.text.*)
         KEEP(*(keep.text.*))

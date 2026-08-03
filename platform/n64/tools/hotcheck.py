@@ -10,6 +10,17 @@ from pathlib import Path
 NM = "/Users/cdb/Projects/n64/toolchain/bin/mips64-elf-nm"
 ICACHE_SIZE = 16 * 1024
 MAX_GAP = 32
+# luaV_execute is deliberately pinned at I-cache color 0x1940 by n64.ld.  Its
+# preceding reservation is allowed to grow when an optimization shrinks those
+# helpers; the linker separately fails if they grow past the pinned start or
+# if the complete hot span exceeds I-cache.  Keep a finite ceiling so a
+# missing/mis-sectioned helper still fails this independent audit.
+MAX_EXECUTE_GAP = 256
+RESERVED_GAPS = {
+    # Shrunk hot functions retain their successors' replay-swept cache colors.
+    ("rnd", "luaD_poscall"): 48,
+    ("luaV_gettable", "luaV_settable"): 56,
+}
 HOT_SYMBOLS = (
     "fget",
     "mget",
@@ -126,14 +137,18 @@ def main():
     failures = []
     for left, right in zip(symbols, symbols[1:]):
         gap = right[0] - (left[0] + left[1])
+        max_gap = (
+            MAX_EXECUTE_GAP if right[2] == "luaV_execute"
+            else RESERVED_GAPS.get((left[2], right[2]), MAX_GAP)
+        )
         if gap < 0:
             failures.append(
                 f"{left[2]} and {right[2]} overlap by {-gap} address bytes"
             )
-        elif gap > MAX_GAP:
+        elif gap > max_gap:
             failures.append(
                 f"gap from {left[2]} to {right[2]} is {gap} bytes "
-                f"(maximum {MAX_GAP})"
+                f"(maximum {max_gap})"
             )
 
     first = symbols[0][0]
@@ -168,7 +183,8 @@ def main():
         return 1
 
     print(
-        f"PASS: contiguous (gaps <= {MAX_GAP} bytes), span <= "
+        f"PASS: contiguous (ordinary gaps <= {MAX_GAP} bytes, "
+        f"pre-execute gap <= {MAX_EXECUTE_GAP} bytes), span <= "
         f"{ICACHE_SIZE} bytes, zero pairwise I-cache set overlap"
     )
     return 0

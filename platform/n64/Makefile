@@ -92,11 +92,12 @@ N64_CXXFLAGS += -DLUA_NOHOOKS
 #              hash probe per C call.
 #   PROFILE=2  as 1, plus per-opcode and per-Lua-prototype histograms
 #              (source line ranges identify hot cart entity/update loops).
-#   PROFILE=3  statistical PC sampling of Step(), which subdivides the `vm`
-#              share by function -- resolve the dump with tools/pcprof.py.
-#              Deliberately does NOT enable the level-1 timers: they cost
-#              enough (~7% of Step on a call-heavy cart) to appear in their
-#              own profile as a top-five entry.
+#   PROFILE=3  statistical PC sampling of Step() -- resolve the dump with
+#              tools/pcprof.py. Deliberately has no per-call timers OR exact
+#              opcode/C-call counters: each observer is hot enough to distort
+#              the VR4300 profile it is meant to explain. The summary's exact
+#              ops/ccalls fields are therefore zero; use PROFILE=2 or 4 for
+#              counts and PROFILE=3 strictly for sampled attribution.
 #   PROFILE=4  interval timing and exact opcode/C-call totals only. This is the
 #              low-disturbance arm for matched layout sweeps: no per-C-call
 #              clocks, opcode histogram, or sampling interrupt.
@@ -161,6 +162,14 @@ ifdef LUA_GFX_ICACHE_PAD
 N64_CXXFLAGS += -DFAKE08_LUA_GFX_ICACHE_PAD=$(LUA_GFX_ICACHE_PAD)
 LDFLAGS += --undefined=n64_lua_gfx_icache_pad
 LDFLAGS += --undefined=n64_lua_gfx_icache_tail
+endif
+
+# Controlled Lua-helper experiments need to hold the much larger generic/API
+# region fixed.  This reserves one 16 KiB I-cache period after the shipping
+# interpreter-end anchor; both arms then share all later text, rodata, and data
+# addresses instead of measuring an implementation change plus recoloring.
+ifdef LUA_POST_LAYOUT_LOCK
+LDFLAGS += --defsym=__fake08_lock_post_lua_layout=1
 endif
 
 # `make AUDIO_STRESS=1` forces both dampen stages on, ramping per sample and
