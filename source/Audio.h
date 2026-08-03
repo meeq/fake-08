@@ -261,6 +261,13 @@ class Audio {
                           fixed16_t sfx_master_gain,
                           N64AudioRspOscillatorLane& lane,
                           bool& rsp_eligible);
+    bool plan_custom_steady_lane(int channel, size_t samples,
+                                 fixed16_t music_offset_step,
+                                 bool music_gain_changes,
+                                 fixed16_t music_master_gain,
+                                 fixed16_t sfx_master_gain,
+                                 N64AudioRspOscillatorLane& lane,
+                                 bool& rsp_eligible);
 #endif
     void rebuild_note_cache(sfx_state_fixed& cur_sfx, int note_id, bool note_in_range,
                             fixed16_t freq_factor, fixed16_t length, bool is_music,

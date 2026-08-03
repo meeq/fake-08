@@ -104,6 +104,14 @@ namespace {
     uint32_t s_rspOscKernelSamples = 0;
     uint32_t s_cpuSteadyLanes = 0;
     uint32_t s_cpuSteadySamples = 0;
+    uint32_t s_customSteadyLanes = 0;
+    uint32_t s_customSteadySamples = 0;
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+    uint32_t s_customSteadyInstrument[8] = {};
+    uint32_t s_customSpanReject[6] = {};
+    uint32_t s_customOuterFx[8] = {};
+    uint32_t s_customNestedFx[8] = {};
+#endif
     uint32_t s_rspOscCandidateLanes = 0;
     uint32_t s_rspOscCandidateSamples = 0;
     uint32_t s_rspOscShortLanes = 0;
@@ -145,6 +153,11 @@ namespace {
 #else
     volatile uint8_t g_n64AudioRspBulkAdvance = 1;
 #endif
+#if defined(FAKE08_AUDIO_RSP_CUSTOM_SPAN_OFF)
+    volatile uint8_t g_n64AudioRspCustomSpan = 2;
+#else
+    volatile uint8_t g_n64AudioRspCustomSpan = 1;
+#endif
 #if defined(FAKE08_AUDIO_RSP_FRONT_OFF)
     volatile uint8_t g_n64AudioRspFrontFast = 2;
 #else
@@ -165,6 +178,11 @@ namespace {
 #else
     volatile uint8_t g_n64AudioRspSquare = 1;
 #endif
+#if defined(FAKE08_AUDIO_RSP_TRIANGLE_OFF)
+    volatile uint8_t g_n64AudioRspTriangle = 2;
+#else
+    volatile uint8_t g_n64AudioRspTriangle = 1;
+#endif
 #if defined(FAKE08_AUDIO_RSP_EVENTS)
 #if defined(FAKE08_AUDIO_RSP_EVENT_STATE_OFF)
     volatile uint8_t g_n64AudioRspEventState = 2;
@@ -173,21 +191,24 @@ namespace {
 #endif
 #endif
 
-    inline bool rsp_osc_kernel_supported(uint8_t instrument,
-                                         uint8_t filters) {
+    // Both descriptor planners reject detune before reaching this backend
+    // admission test. Keep that proof at the sequencer boundary instead of
+    // repeating the packed mod-3 lookup here for every channel/chunk.
+    inline bool rsp_osc_kernel_supported_zero_detune(uint8_t instrument,
+                                                     uint8_t filters) {
         // SAW's two-cycle buzz state is carried explicitly by the kernel;
-        // SQUARE and PULSE depend only on fractional phase. The low effect
-        // bits other than buzz are consumed by the later fused effect chain,
-        // not by the waveform. Only detune requires a second oscillator and
-        // therefore remains CPU-owned.
-        constexpr uint64_t packedDetune = UINT64_C(0x4924924924924924);
-        uint8_t const detune =
-            (uint8_t)((packedDetune >> ((filters >> 3) * 2)) & 3u);
+        // plain TRIANGLE, SQUARE, and PULSE depend only on fractional phase.
+        // The low effect bits other than buzz are consumed by the later fused
+        // effect chain, not by the waveform. Only detune requires a second
+        // oscillator and therefore remains CPU-owned.
         if (instrument == z8::synth::INST_SAW
             || instrument == z8::synth::INST_PULSE)
-            return detune == 0;
+            return true;
+        if (instrument == z8::synth::INST_TRIANGLE)
+            return (filters & 0x4) == 0
+                && g_n64AudioRspTriangle == 1;
         if (instrument == z8::synth::INST_SQUARE)
-            return detune == 0 && g_n64AudioRspSquare == 1;
+            return g_n64AudioRspSquare == 1;
         return false;
     }
 }
@@ -1961,6 +1982,45 @@ void n64_audio_fill_profile_end(uint32_t fillStart, size_t frames)
     debugf("audio CPU steady spans: lanes=%lu samples=%lu\n",
         (unsigned long)s_cpuSteadyLanes,
         (unsigned long)s_cpuSteadySamples);
+    debugf("audio custom steady spans: lanes=%lu samples=%lu\n",
+        (unsigned long)s_customSteadyLanes,
+        (unsigned long)s_customSteadySamples);
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+    debugf("audio custom span instruments tri/tilt/saw/square/pulse/organ/noise/phaser: %lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu\n",
+        (unsigned long)s_customSteadyInstrument[0],
+        (unsigned long)s_customSteadyInstrument[1],
+        (unsigned long)s_customSteadyInstrument[2],
+        (unsigned long)s_customSteadyInstrument[3],
+        (unsigned long)s_customSteadyInstrument[4],
+        (unsigned long)s_customSteadyInstrument[5],
+        (unsigned long)s_customSteadyInstrument[6],
+        (unsigned long)s_customSteadyInstrument[7]);
+    debugf("audio custom span rejects state/memo/fx/shape/music/boundary: %lu/%lu/%lu/%lu/%lu/%lu\n",
+        (unsigned long)s_customSpanReject[0],
+        (unsigned long)s_customSpanReject[1],
+        (unsigned long)s_customSpanReject[2],
+        (unsigned long)s_customSpanReject[3],
+        (unsigned long)s_customSpanReject[4],
+        (unsigned long)s_customSpanReject[5]);
+    debugf("audio custom rejected fx outer none/slide/vib/drop/fadein/fadeout/arpfast/arpslow: %lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu\n",
+        (unsigned long)s_customOuterFx[0],
+        (unsigned long)s_customOuterFx[1],
+        (unsigned long)s_customOuterFx[2],
+        (unsigned long)s_customOuterFx[3],
+        (unsigned long)s_customOuterFx[4],
+        (unsigned long)s_customOuterFx[5],
+        (unsigned long)s_customOuterFx[6],
+        (unsigned long)s_customOuterFx[7]);
+    debugf("audio custom rejected fx nested none/slide/vib/drop/fadein/fadeout/arpfast/arpslow: %lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu\n",
+        (unsigned long)s_customNestedFx[0],
+        (unsigned long)s_customNestedFx[1],
+        (unsigned long)s_customNestedFx[2],
+        (unsigned long)s_customNestedFx[3],
+        (unsigned long)s_customNestedFx[4],
+        (unsigned long)s_customNestedFx[5],
+        (unsigned long)s_customNestedFx[6],
+        (unsigned long)s_customNestedFx[7]);
+#endif
     debugf("audio steady bulk advance: runs=%lu samples=%lu rejected=%lu enabled=%u\n",
         (unsigned long)s_rspOscBulkRuns,
         (unsigned long)s_rspOscBulkSamples,
@@ -1995,6 +2055,13 @@ void n64_audio_fill_profile_end(uint32_t fillStart, size_t frames)
         (unsigned)(g_n64AudioRspFrontFast == 1));
     s_rspOscKernelChunks = s_rspOscKernelLanes = s_rspOscKernelSamples = 0;
     s_cpuSteadyLanes = s_cpuSteadySamples = 0;
+    s_customSteadyLanes = s_customSteadySamples = 0;
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+    for (uint32_t &count : s_customSteadyInstrument) count = 0;
+    for (uint32_t &count : s_customSpanReject) count = 0;
+    for (uint32_t &count : s_customOuterFx) count = 0;
+    for (uint32_t &count : s_customNestedFx) count = 0;
+#endif
     s_rspOscCandidateLanes = s_rspOscCandidateSamples = 0;
     s_rspOscShortLanes = s_rspOscShortSamples = 0;
     s_rspOscContendedLanes = s_rspOscContendedSamples = 0;
@@ -2697,8 +2764,12 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
                     sfx_note_cache const &memo = main.note_cache;
                     if (main.sfx < 0)
                         rsp_lane_reject(RspLaneReject::Idle, chunk_len);
-                    else if (memo.custom)
-                        rsp_lane_reject(RspLaneReject::Custom, chunk_len);
+                    else if (memo.custom) {
+                        // Deferred until after the first scalar sample. A
+                        // custom instrument can become one atomic span only
+                        // after both its outer and nested SFX clocks have
+                        // resolved their current notes.
+                    }
                     else if (memo.fx != FX_NO_EFFECT)
                         rsp_lane_reject(RspLaneReject::Effect, chunk_len);
                     else
@@ -2834,6 +2905,34 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             chan_damp1_value = fm.damp1;
             chan_damp2_value = fm.damp2;
             AUDIO_PROBE_MARK(px_decode);
+
+#if defined(__N64__) && defined(FAKE08_AUDIO_OSC_KERNEL) \
+    && !defined(FAKE08_AUDIO_STRESS)
+            if (k == 0 && !rspOscBulkRun[chan]
+                && channel_state.main_sfx.note_cache.custom) {
+                bool rspEligible = false;
+                if (plan_custom_steady_lane(
+                        chan, chunk_len, music_offset_step,
+                        music_gain_changes, music_master_gain,
+                        sfx_master_gain, rspOscLanes[chan],
+                        rspEligible)) {
+                    if (rspEligible)
+                        rspOscEligibleMask |= (uint8_t)(1u << chan);
+                    rspOscNote[chan] =
+                        channel_state.main_sfx.note_cache.note_id;
+                    rspOscExpectedPhi[chan] =
+                        rspOscLanes[chan].phi
+                        + rspOscLanes[chan].dphi;
+                    rspOscBulkRun[chan] = true;
+                    // The shared backend reconstructs CPU-owned custom spans
+                    // or replaces RSP-owned spans before the fused tail sees
+                    // this placeholder.
+                    value = 0;
+                } else {
+                    rsp_lane_reject(RspLaneReject::Custom, chunk_len);
+                }
+            }
+#endif
 
             if (channel_state.fade > 0)
             {
@@ -3385,7 +3484,8 @@ bool Audio::plan_steady_lane(
         rsp_lane_reject(RspLaneReject::Instrument, samples);
         return false;
     }
-    rsp_eligible = rsp_osc_kernel_supported(instrument, filters);
+    rsp_eligible = rsp_osc_kernel_supported_zero_detune(
+        instrument, filters);
 
     fixed16_t const dphi = channelState.main_sfx.note_cache.phi_step;
     lane.phi = synth.phi;
@@ -3452,6 +3552,173 @@ bool Audio::plan_steady_lane(
     lane.samples = (uint8_t)samples;
     ++s_rspOscBulkRuns;
     s_rspOscBulkSamples += samples - 1;
+    return true;
+}
+
+// Collapse a custom instrument's two nested SFX clocks into one descriptor.
+// The first scalar sample has already selected the outer custom note, resolved
+// the nested SFX note and performed harsh-change detection. From that point a
+// run is steady iff both clocks remain in their current no-effect notes. The
+// endpoint checks are completed for both clocks before either is committed,
+// so rejection cannot leave partially advanced authoritative state.
+// This is chunk-level control code, not part of the sample-major working set.
+// Leaving its ~1 KiB body in Audio.o's normal function sequence put it
+// immediately before FillAudioBufferFixed and recolored that 9 KiB loop in the
+// VR4300's direct-mapped I-cache. The cold section is a placement decision,
+// not a frequency claim: one call per custom channel/chunk can afford an I$
+// miss; every channel-sample in the fill loop cannot.
+__attribute__((noinline, section(".fake08_cold")))
+bool Audio::plan_custom_steady_lane(
+    int channel, size_t samples, fixed16_t music_offset_step,
+    bool music_gain_changes, fixed16_t music_master_gain,
+    fixed16_t sfx_master_gain, N64AudioRspOscillatorLane& lane,
+    bool& rsp_eligible)
+{
+    rsp_eligible = false;
+    if (samples <= 1)
+        return false;
+
+    sfxChannel_fixed &channelState =
+        _audioStateFixed._sfxChannels[channel];
+    z8::fixed_synth_param &synth = channelState.last_synth;
+    sfx_state_fixed &main = channelState.main_sfx;
+    sfx_state_fixed &custom = channelState.custom_sfx;
+    sfx_note_cache const &mainMemo = main.note_cache;
+    sfx_note_cache const &customMemo = custom.note_cache;
+
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+    if (channelState.fade > 0 || main.sfx < 0 || custom.sfx < 0)
+        ++s_customSpanReject[0];
+    else if (!mainMemo.valid || !customMemo.valid
+             || mainMemo.note_id != fixed16_to_int(main.offset)
+             || customMemo.note_id != fixed16_to_int(custom.offset))
+        ++s_customSpanReject[1];
+    else if (mainMemo.fx != FX_NO_EFFECT
+             || customMemo.fx != FX_NO_EFFECT) {
+        ++s_customSpanReject[2];
+        ++s_customOuterFx[(uint8_t)mainMemo.fx & 7u];
+        ++s_customNestedFx[(uint8_t)customMemo.fx & 7u];
+    }
+    else if (!mainMemo.custom || customMemo.custom
+             || mainMemo.base_volume <= 0 || customMemo.base_volume <= 0
+             || filter_detune(synth.filters) != 0
+             || synth.instrument >= z8::synth::INST_NOISE)
+        ++s_customSpanReject[3];
+#endif
+
+    if (channelState.fade > 0 || main.sfx < 0 || custom.sfx < 0
+        || !mainMemo.valid || !customMemo.valid
+        || mainMemo.note_id != fixed16_to_int(main.offset)
+        || customMemo.note_id != fixed16_to_int(custom.offset)
+        || mainMemo.fx != FX_NO_EFFECT || customMemo.fx != FX_NO_EFFECT
+        || !mainMemo.custom || customMemo.custom
+        || mainMemo.base_volume <= 0 || customMemo.base_volume <= 0
+        || filter_detune(synth.filters) != 0
+        || synth.instrument >= z8::synth::INST_NOISE)
+        return false;
+
+    // A music fade can stop and relaunch every music channel even though a
+    // nested custom synth currently carries is_music=false. Treat that global
+    // state transition as a boundary, not merely as a gain ramp.
+    if (channelState.is_music && music_gain_changes) {
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        ++s_customSpanReject[4];
+#endif
+        return false;
+    }
+
+    if (channelState.is_music
+        && _audioStateFixed._musicChannel.pattern >= 0
+        && (fixed16_t)(
+            (uint32_t)_audioStateFixed._musicChannel.offset
+            + (uint32_t)music_offset_step * (uint32_t)(samples - 1))
+            >= _audioStateFixed._musicChannel.length) {
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        ++s_customSpanReject[4];
+#endif
+        return false;
+    }
+
+    // Keep the existing runtime A/B control authoritative. In the disabled
+    // arm both the ordinary and nested sequencers must remain sample-owned so
+    // the probe still measures the same architectural boundary.
+    if (g_n64AudioRspBulkAdvance != 1
+        || g_n64AudioRspCustomSpan != 1)
+        return false;
+
+    uint32_t const count = (uint32_t)(samples - 1);
+    auto const endpoint = [count](
+        sfx_state_fixed const &state, sfx_note_cache const &memo,
+        bool canLoop, fixed16_t &nextOffset, fixed16_t &nextTime) {
+        nextOffset = (fixed16_t)(
+            (uint32_t)state.offset
+            + (uint32_t)memo.offset_per_frame * count);
+        nextTime = (fixed16_t)(
+            (uint32_t)state.time
+            + (uint32_t)memo.offset_per_frame * count);
+        return fixed16_to_int(nextOffset) == memo.note_id
+            && !(canLoop && memo.loop_range > 0
+                 && nextOffset >= memo.loop_end)
+            && !(memo.has_end && nextTime >= memo.end_time);
+    };
+
+    fixed16_t mainOffset, mainTime, customOffset, customTime;
+    if (!endpoint(main, mainMemo, channelState.can_loop,
+                  mainOffset, mainTime)
+        || !endpoint(custom, customMemo, true,
+                     customOffset, customTime)) {
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+        ++s_customSpanReject[5];
+#endif
+        return false;
+    }
+
+    lane.phi = synth.phi;
+    lane.dphi = customMemo.phi_step;
+    lane.gain = fixed16_mul(
+        synth.volume,
+        synth.is_music ? music_master_gain : sfx_master_gain);
+    lane.instrument = synth.instrument;
+    lane.filters = synth.filters;
+    lane.samples = (uint8_t)samples;
+    rsp_eligible = rsp_osc_kernel_supported_zero_detune(
+        lane.instrument, lane.filters);
+
+    // Buzzed saw uses one extra unwrapped phase bit. The CPU span renderer
+    // carries it exactly, while the current RSP command only carries the
+    // starting cycle, so retain the state bulk advance but route a crossing
+    // chunk through the CPU backend.
+    if (rsp_eligible && lane.instrument == z8::synth::INST_SAW
+        && (lane.filters & 0x4) != 0) {
+        uint32_t phi = (uint32_t)lane.phi;
+        uint32_t const startPhi = phi;
+        uint32_t const step = (uint32_t)lane.dphi;
+        for (size_t sample = 1; sample < samples; ++sample) {
+            phi += step;
+            if (((phi ^ startPhi) & (uint32_t)FIXED16_ONE) != 0) {
+                rsp_lane_reject(
+                    RspLaneReject::BuzzBoundary, samples - 1);
+                rsp_eligible = false;
+                break;
+            }
+        }
+    }
+
+    main.offset = mainOffset;
+    main.time = mainTime;
+    custom.offset = customOffset;
+    custom.time = customTime;
+    synth.phi = (fixed16_t)(
+        (uint32_t)synth.phi
+        + (uint32_t)customMemo.phi_step * count);
+
+    ++s_rspOscBulkRuns;
+    s_rspOscBulkSamples += count;
+    ++s_customSteadyLanes;
+    s_customSteadySamples += samples;
+#if defined(FAKE08_AUDIO_DETAIL_PROBE)
+    ++s_customSteadyInstrument[lane.instrument];
+#endif
     return true;
 }
 #endif

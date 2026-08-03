@@ -1387,6 +1387,7 @@ namespace {
         constexpr fixed16_t kPhi0 = 12345;
         constexpr fixed16_t kDphi = 1483;
         constexpr OscCase cases[] = {
+            { z8::synth::INST_TRIANGLE, 0, kPhi0,              kDphi, 32, "triangle" },
             { z8::synth::INST_SAW, 0,   kPhi0,                kDphi, 32, "saw" },
             { z8::synth::INST_SAW, 0x4, kPhi0,                kDphi, 32, "saw-buzz-c0" },
             { z8::synth::INST_SAW, 0x4, FIXED16_ONE + kPhi0,  kDphi, 32, "saw-buzz-c1" },

@@ -1004,6 +1004,7 @@ SynthOscTimeVoice:
     srl t8, t8, 3                  # ceil(samples / 8)
 
     # Shared SAW/rectangular-wave constants. fixed16_from_float truncates.
+    vaddc $v05, vzero, K1          # 1.0 high half for plain triangle
     vnor vneghi, vzero, vzero
     vbroadcast $v18, 42795, t0      # 0.653
     vbroadcast $v19, 54394, t0      # 0.83
@@ -1037,6 +1038,9 @@ SynthOscThresholdReady:
 
 SynthOscTimeLoop:
     vaddc vfrac, vphase, voff
+    li t0, SYNTH_INST_TRIANGLE
+    beq t7, t0, SynthOscTimeTriangle
+    nop
     li t0, SYNTH_INST_PULSE
     beq t7, t0, SynthOscTimeRect
     nop
@@ -1075,6 +1079,30 @@ SynthOscTimeLoop:
     vmrg $v23, $v08, $v23
     vmudl vacc, $v23, $v18
     vmadm vacc, $v24, $v18
+    vsar vrlo, COP2_ACC_LO
+    vsar vrhi, COP2_ACC_MD
+    j SynthOscTimeGain
+    nop
+
+SynthOscTimeTriangle:
+    # 0.5 * (1.0 - abs(4*t - 2.0)), matching waveform_fixed's
+    # full Q16.16 intermediate rather than approximating it in one half.
+    vmudn vacc, vfrac, K4
+    vsar $v07, COP2_ACC_LO
+    vsar $v08, COP2_ACC_MD
+    vsubc $v07, $v07, vzero
+    vsub  $v08, $v08, K2
+
+    vsubc $v09, vzero, $v07
+    vsub  $v10, vzero, $v08
+    vlt   vacc, $v08, vzero
+    vmrg  $v08, $v10, $v08
+    vmrg  $v07, $v09, $v07
+
+    vsubc vrlo, vzero, $v07
+    vsub  vrhi, $v05, $v08
+    vmudl vacc, vrlo, K32768
+    vmadm vacc, vrhi, K32768
     vsar vrlo, COP2_ACC_LO
     vsar vrhi, COP2_ACC_MD
     j SynthOscTimeGain
