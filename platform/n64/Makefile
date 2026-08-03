@@ -247,6 +247,14 @@ N64_CFLAGS += -DFAKE08_AUDIO_RSP_VARIABLE_OFF
 N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_VARIABLE_OFF
 endif
 
+# Expensive semantic oracle for the specialized custom-effect table author.
+# This runs the retired generic double-sequencer beside every admitted span;
+# keep it separate from ordinary live RSP output verification and profiling.
+ifdef AUDIO_RSP_VARIABLE_ORACLE
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_VARIABLE_ORACLE
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_VARIABLE_ORACLE
+endif
+
 # Layout-matched control for the samples 2..32 bulk-lane front-half shortcut.
 # As above, both values are nonzero so the switch stays in .data and only its
 # initializer differs between benchmark ROMs.

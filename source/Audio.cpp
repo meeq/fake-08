@@ -3897,8 +3897,6 @@ bool Audio::plan_custom_effect_lane(
     if (firstGain < 0 || firstGain >= FIXED16_ONE)
         return false;
 
-    sfx_state_fixed mainTrial = main;
-    sfx_state_fixed customTrial = custom;
     z8::fixed_synth_param synthTrial = synth;
     variable.phase[0] = (uint16_t)synth.phi;
     variable.gain[0] = (uint16_t)firstGain;
@@ -3908,37 +3906,99 @@ bool Audio::plan_custom_effect_lane(
     int32_t const rateDenom =
         (_memory->hwState.half_rate & (1 << channel)) ? 44100 : 22050;
     fixed16_t const freqBase = key_to_freq_fixed(24);
+    fixed16_t mainFreq = mainMemo.fx == FX_NO_EFFECT
+        ? mainMemo.freq : mainMemo.base_freq;
+    if (mainMemo.fx != FX_NO_EFFECT && halfRate)
+        mainFreq = fixed16_mul(mainFreq, fixed16_from_float(0.5f));
+    fixed16_t const freqFactor = fixed16_div(mainFreq, freqBase);
+
+    // Sample zero has already resolved the nested memo with this outer pitch.
+    // The admitted outer effects change volume only, so its identity remains
+    // invariant for the rest of the chunk. Refuse the span rather than paying
+    // validate/rebuild work in every table entry if that invariant is ever
+    // broken by a new caller or effect.
+    if (customMemo.sfx != custom.sfx
+        || customMemo.freq_factor != freqFactor
+        || customMemo.length != 0
+        || customMemo.rate_denom != rateDenom
+        || customMemo.half_rate != halfRate
+        || customMemo.is_music)
+        return false;
+
+    fixed16_t mainCursor = main.offset;
+    fixed16_t mainClock = main.time;
+    fixed16_t customCursor = custom.offset;
+    fixed16_t customClock = custom.time;
+    fixed16_t const nestedSlideStart =
+        customMemo.fx == FX_SLIDE
+            ? key_to_freq_fixed(custom.prev_key) : 0;
+
+#if defined(FAKE08_AUDIO_RSP_VARIABLE_ORACLE)
+    // The old generic double-sequencer remains the optional semantic oracle.
+    // The shipping path below is intentionally specialized, but every
+    // phase/gain entry and committed clock is checked against the exact code
+    // it replaces before the RSP is allowed to consume the table.
+    sfx_state_fixed mainOracle = main;
+    sfx_state_fixed customOracle = custom;
+    z8::fixed_synth_param synthOracle = synth;
+#endif
 
     for (size_t sample = 1; sample < samples; ++sample) {
-        z8::fixed_synth_param next;
-        next.phi = synthTrial.phi;
-        next.last_advance = synthTrial.last_advance;
-        next.last_sample = synthTrial.last_sample;
-        next.noise_phi_delta = synthTrial.noise_phi_delta;
-        next.noise_scale = synthTrial.noise_scale;
-        next.noise_gain_key = synthTrial.noise_gain_key;
-        next.noise_gain_term = synthTrial.noise_gain_term;
-
-        fixed16_t const mainBaseOffset = mainTrial.offset;
-        update_sfx_state_fixed(
-            mainTrial, next, FIXED16_ONE, channelState.length,
-            channelState.is_music, channelState.can_loop,
-            halfRate, rateDenom);
-        if (next.volume <= 0 || !next.custom
-            || next.instrument != mainMemo.instrument
-            || next.key != mainMemo.key
-            || mainTrial.offset < mainBaseOffset)
+        fixed16_t mainVolume = mainMemo.base_volume;
+        if (mainMemo.fx == FX_FADE_IN)
+            mainVolume = fixed16_mul(
+                mainVolume, fixed16_frac(mainCursor));
+        else if (mainMemo.fx == FX_FADE_OUT)
+            mainVolume = fixed16_mul(
+                mainVolume, FIXED16_ONE - fixed16_frac(mainCursor));
+        if (mainVolume <= 0)
             return false;
 
-        fixed16_t const mainVolume = next.volume;
-        next.phi = synthTrial.phi;
-        fixed16_t const freqFactor = fixed16_div(next.freq, freqBase);
-        validate_note_cache_identity(
-            customTrial, freqFactor, 0, false, halfRate, rateDenom);
-        update_sfx_state_fixed(
-            customTrial, next, freqFactor, 0, false, true,
-            halfRate, rateDenom);
-        next.volume = fixed16_mul(next.volume, mainVolume);
+        fixed16_t nestedVolume = customMemo.base_volume;
+        fixed16_t nestedFreq = customMemo.base_freq;
+        fixed16_t const nestedT = fixed16_frac(customCursor);
+        if (customMemo.fx == FX_SLIDE) {
+            nestedFreq = fixed16_lerp(
+                nestedSlideStart, nestedFreq, nestedT);
+            if (custom.prev_vol > 0)
+                nestedVolume = fixed16_lerp(
+                    custom.prev_vol, nestedVolume, nestedT);
+        } else if (customMemo.fx == FX_FADE_IN) {
+            nestedVolume = fixed16_mul(nestedVolume, nestedT);
+        } else if (customMemo.fx == FX_FADE_OUT) {
+            nestedVolume = fixed16_mul(
+                nestedVolume, FIXED16_ONE - nestedT);
+        }
+        if (customMemo.fx != FX_NO_EFFECT && halfRate)
+            nestedFreq = fixed16_mul(
+                nestedFreq, fixed16_from_float(0.5f));
+        else if (customMemo.fx == FX_NO_EFFECT)
+            nestedFreq = customMemo.freq;
+
+        z8::fixed_synth_param next = synthTrial;
+        next.key = customMemo.key;
+        next.freq = nestedFreq;
+        next.instrument = customMemo.instrument;
+        next.custom = customMemo.custom;
+        next.filters = customMemo.filters;
+        next.volume = fixed16_mul(nestedVolume, mainVolume);
+        next.is_music = customMemo.is_music;
+        fixed16_t const phiStep = customMemo.fx == FX_NO_EFFECT
+            ? customMemo.phi_step
+            : audio_div_positive(nestedFreq, (uint32_t)rateDenom);
+        next.phi = (fixed16_t)(
+            (uint32_t)synthTrial.phi + (uint32_t)phiStep);
+
+        mainCursor = (fixed16_t)(
+            (uint32_t)mainCursor + (uint32_t)mainMemo.offset_per_frame);
+        mainClock = (fixed16_t)(
+            (uint32_t)mainClock + (uint32_t)mainMemo.offset_per_frame);
+        customCursor = (fixed16_t)(
+            (uint32_t)customCursor
+            + (uint32_t)customMemo.offset_per_frame);
+        customClock = (fixed16_t)(
+            (uint32_t)customClock
+            + (uint32_t)customMemo.offset_per_frame);
 
         bool const volumeChanged =
             fixed16_abs(next.volume - synthTrial.volume)
@@ -3966,6 +4026,56 @@ bool Audio::plan_custom_effect_lane(
             return false;
         variable.phase[sample] = (uint16_t)next.phi;
         variable.gain[sample] = (uint16_t)gain;
+
+#if defined(FAKE08_AUDIO_RSP_VARIABLE_ORACLE)
+        z8::fixed_synth_param oracleNext;
+        oracleNext.phi = synthOracle.phi;
+        oracleNext.last_advance = synthOracle.last_advance;
+        oracleNext.last_sample = synthOracle.last_sample;
+        oracleNext.noise_phi_delta = synthOracle.noise_phi_delta;
+        oracleNext.noise_scale = synthOracle.noise_scale;
+        oracleNext.noise_gain_key = synthOracle.noise_gain_key;
+        oracleNext.noise_gain_term = synthOracle.noise_gain_term;
+        fixed16_t const oracleMainBaseOffset = mainOracle.offset;
+        update_sfx_state_fixed(
+            mainOracle, oracleNext, FIXED16_ONE, channelState.length,
+            channelState.is_music, channelState.can_loop,
+            halfRate, rateDenom);
+        fixed16_t const oracleMainVolume = oracleNext.volume;
+        oracleNext.phi = synthOracle.phi;
+        fixed16_t const oracleFreqFactor =
+            fixed16_div(oracleNext.freq, freqBase);
+        validate_note_cache_identity(
+            customOracle, oracleFreqFactor, 0, false,
+            halfRate, rateDenom);
+        update_sfx_state_fixed(
+            customOracle, oracleNext, oracleFreqFactor, 0, false, true,
+            halfRate, rateDenom);
+        oracleNext.volume = fixed16_mul(
+            oracleNext.volume, oracleMainVolume);
+        fixed16_t const oracleGain = fixed16_mul(
+            oracleNext.volume,
+            oracleNext.is_music ? music_master_gain : sfx_master_gain);
+        assertf(
+            mainOracle.offset >= oracleMainBaseOffset
+            && mainOracle.offset == mainCursor
+            && mainOracle.time == mainClock
+            && customOracle.offset == customCursor
+            && customOracle.time == customClock
+            && oracleFreqFactor == freqFactor
+            && oracleNext.key == next.key
+            && oracleNext.freq == next.freq
+            && oracleNext.instrument == next.instrument
+            && oracleNext.custom == next.custom
+            && oracleNext.filters == next.filters
+            && oracleNext.volume == next.volume
+            && oracleNext.phi == next.phi
+            && oracleNext.is_music == next.is_music
+            && oracleGain == gain,
+            "custom variable direct oracle mismatch ch=%d sample=%u",
+            channel, (unsigned)sample);
+        synthOracle = oracleNext;
+#endif
         synthTrial = next;
     }
     for (size_t sample = samples; sample < 32; ++sample) {
@@ -3973,8 +4083,12 @@ bool Audio::plan_custom_effect_lane(
         variable.gain[sample] = 0;
     }
 
-    channelState.main_sfx = mainTrial;
-    channelState.custom_sfx = customTrial;
+    assert(mainCursor == mainOffset && mainClock == mainTime);
+    assert(customCursor == customOffset && customClock == customTime);
+    channelState.main_sfx.offset = mainOffset;
+    channelState.main_sfx.time = mainTime;
+    channelState.custom_sfx.offset = customOffset;
+    channelState.custom_sfx.time = customTime;
     channelState.last_synth = synthTrial;
 
     lane.phi = synth.phi;
