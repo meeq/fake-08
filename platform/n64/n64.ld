@@ -65,6 +65,10 @@ SECTIONS {
         . = DEFINED(__fake08_relax_lua_layout)
             ? ALIGN(., 16) : __text_start + 0x12e0;
         *lvm.o(.text.lua_hot_settable)
+        /* Numeric array lookup fits in the existing slack before the pinned
+         * interpreter. It therefore moves neither established Lua helpers nor
+         * any generic/API text after the Lua window. */
+        *(.text.lua_hot_array)
         /* Catch a newly marked helper so it cannot silently fall into generic
          * text.  A shipping overflow then fails at the pinned interpreter. */
         *(.text.lua_hot)
@@ -76,7 +80,9 @@ SECTIONS {
          * move the location counter backwards. */
         . = DEFINED(__fake08_relax_lua_layout)
             ? ALIGN(., 16)
-            : __text_start + 0x1540;
+            : __text_start + 0x1540
+                + (DEFINED(__fake08_lua_execute_pad)
+                    ? __fake08_lua_execute_pad : 0);
         __lua_execute_begin = .;
         *(.text.lua_execute)
         /* The interpreter's integer-conversion cleanup creates useful free
@@ -116,8 +122,12 @@ SECTIONS {
     } :main
 
    ASSERT(DEFINED(__fake08_relax_lua_layout)
+          || DEFINED(__fake08_lua_execute_pad)
           || (__lua_execute_begin & 0x3fff) == 0x1940,
           "Lua interpreter I-cache color changed; re-profile it")
+   ASSERT(DEFINED(__fake08_lua_execute_pad)
+          ? (__fake08_lua_execute_pad & 31) == 0 : 1,
+          "LUA_EXEC_ICACHE_PAD must be a 32-byte I-cache-line multiple")
    ASSERT(__lua_hot_end - __lua_hot_begin <= 0x4000,
           "Lua hot region outgrew the VR4300's 16 KiB I-cache")
 

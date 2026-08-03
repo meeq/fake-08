@@ -21,7 +21,7 @@ RESERVED_GAPS = {
     ("rnd", "luaD_poscall"): 48,
     ("luaV_gettable", "luaV_settable"): 56,
 }
-HOT_SYMBOLS = (
+REQUIRED_HOT_SYMBOLS = (
     "fget",
     "mget",
     "time",
@@ -41,6 +41,12 @@ HOT_SYMBOLS = (
     "luaV_settable",
     "luaV_execute",
 )
+OPTIONAL_HOT_SYMBOLS = (
+    # Absent only in the explicit LUA_FASTGETARRAY_OFF benchmark arm. When
+    # present it must participate in the same span/overlap checks.
+    "fastgetarray",
+)
+HOT_SYMBOLS = REQUIRED_HOT_SYMBOLS + OPTIONAL_HOT_SYMBOLS
 NM_LINE = re.compile(
     r"^([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([Tt])\s+(.+)$"
 )
@@ -83,6 +89,8 @@ def read_symbols(nm, elf):
     errors = []
     symbols = []
     for expected, matches in candidates.items():
+        if not matches and expected in OPTIONAL_HOT_SYMBOLS:
+            continue
         if not matches:
             errors.append(f"missing marked function: {expected}")
         elif len(matches) != 1:

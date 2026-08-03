@@ -82,6 +82,14 @@ N64_CXXFLAGS += -DLUA_USE_LONGJMP -fno-exceptions
 N64_CFLAGS += -DLUA_NOHOOKS
 N64_CXXFLAGS += -DLUA_NOHOOKS
 
+# Numeric array reads are common in cart entity loops. Keep an explicit off
+# arm for matched catalog A/Bs; make does not track flag changes, so clean or
+# use a distinct BUILD_DIR when switching it.
+ifndef LUA_FASTGETARRAY_OFF
+N64_CFLAGS += -DFAKE08_LUA_FASTGETARRAY
+N64_CXXFLAGS += -DFAKE08_LUA_FASTGETARRAY
+endif
+
 # Lua profiling (libs/z8lua/luaprof.h). Step() is otherwise a single opaque
 # bucket in kProfileStep, which cannot tell a VM problem from a graphics
 # problem. Three levels, each perturbing a different thing -- don't read two
@@ -131,6 +139,10 @@ ifneq ($(filter $(PROFILE),2 5),)
 N64_CFLAGS += -DLUA_PROFILE_OPCODES
 N64_CXXFLAGS += -DLUA_PROFILE_OPCODES
 endif
+ifdef PROFILE_ALL_OPS
+N64_CFLAGS += -DLUA_PROFILE_ALL_OPS
+N64_CXXFLAGS += -DLUA_PROFILE_ALL_OPS
+endif
 ifeq ($(PROFILE),5)
 N64_CFLAGS += -DLUA_PROFILE_TABLES
 N64_CXXFLAGS += -DLUA_PROFILE_TABLES
@@ -162,6 +174,16 @@ ifdef LUA_GFX_ICACHE_PAD
 N64_CXXFLAGS += -DFAKE08_LUA_GFX_ICACHE_PAD=$(LUA_GFX_ICACHE_PAD)
 LDFLAGS += --undefined=n64_lua_gfx_icache_pad
 LDFLAGS += --undefined=n64_lua_gfx_icache_tail
+endif
+
+# Shift only the compact resident interpreter inside its reserved Lua window.
+# The helpers before it and the tail/generic text after it stay fixed, so this
+# isolates VM case color from unrelated code/data layout. Values must be
+# 32-byte multiples and must leave the interpreter below the fixed tail anchor;
+# n64.ld enforces both conditions. This is a sweep control, not a source-level
+# optimization by itself.
+ifdef LUA_EXEC_ICACHE_PAD
+LDFLAGS += --defsym=__fake08_lua_execute_pad=$(LUA_EXEC_ICACHE_PAD)
 endif
 
 # Controlled Lua-helper experiments need to hold the much larger generic/API
