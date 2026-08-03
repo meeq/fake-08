@@ -278,6 +278,11 @@ N64_CFLAGS += -DFAKE08_AUDIO_RSP_TRIANGLE_OFF
 N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_TRIANGLE_OFF
 endif
 
+ifdef AUDIO_RSP_ORGAN_OFF
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_ORGAN_OFF
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_ORGAN_OFF
+endif
+
 # Ares-only cache attribution around the complete fixed-point audio fill.
 # This uses emux profiling opcodes, which intentionally trap on real hardware;
 # it is a layout-sweep diagnostic, never a shipping option. The report splits

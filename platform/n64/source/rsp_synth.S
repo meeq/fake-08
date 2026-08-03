@@ -151,6 +151,12 @@ SynthCmd_Passthrough:
     #   a1: dst RDRAM addr -- 32 bytes: result_hi[8] (int16_t), result_lo[8] (uint16_t)
     #############################################################
 SynthCmd_TestFixedMul:
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    # The fused chain and live oscillator oracles cover this multiply shape.
+    # Retain the command ID, not the superseded standalone test body.
+    j RSPQ_Loop
+    nop
+#else
     move s0, a0
     li s4, %lo(TESTMUL_BUFFER)
     jal DMAIn
@@ -181,6 +187,7 @@ SynthCmd_TestFixedMul:
 
     j RSPQ_Loop
     nop
+#endif
 
     #############################################################
     # SynthCmd_WaveformBlock
@@ -1003,6 +1010,10 @@ SynthOscTimeVoice:
     addi t8, a2, 7
     srl t8, t8, 3                  # ceil(samples / 8)
 
+    li t0, SYNTH_INST_ORGAN
+    beq t7, t0, SynthOscOrganSetup
+    nop
+
     # Shared SAW/rectangular-wave constants. fixed16_from_float truncates.
     vaddc $v05, vzero, K1          # 1.0 high half for plain triangle
     vnor vneghi, vzero, vzero
@@ -1035,9 +1046,25 @@ SynthOscThresholdReady:
     xori t0, t0, 0x8000
     mtc2 t0, $v21.e0
     vor $v21, vzero, $v21.e0
+    j SynthOscTimeLoop
+    nop
+
+SynthOscOrganSetup:
+    # Exact constants shared with the older block-vector organ kernel. The
+    # live planner admits only the plain variant; buzz needs another piecewise
+    # cut and remains on the CPU until it earns its IMEM.
+    vbroadcast $v18, 24, t0
+    vbroadcast $v19, 6, t0
+    vbroadcast $v20, 12, t0
+    vbroadcast $v21, 3, t0
+    vbroadcast $v22, 7282, t0       # fixed16_recip(9.0)
+    vaddc $v05, vzero, K1
 
 SynthOscTimeLoop:
     vaddc vfrac, vphase, voff
+    li t0, SYNTH_INST_ORGAN
+    beq t7, t0, SynthOscTimeOrgan
+    nop
     li t0, SYNTH_INST_TRIANGLE
     beq t7, t0, SynthOscTimeTriangle
     nop
@@ -1081,6 +1108,46 @@ SynthOscTimeLoop:
     vmadm vacc, $v24, $v18
     vsar vrlo, COP2_ACC_LO
     vsar vrhi, COP2_ACC_MD
+    j SynthOscTimeGain
+    nop
+
+SynthOscTimeOrgan:
+    # first = 3 - abs(24*t - 6)
+    vmudn vacc, vfrac, $v18
+    vsar $v23, COP2_ACC_LO
+    vsar $v24, COP2_ACC_MD
+    vsubc $v23, $v23, vzero
+    vsub  $v24, $v24, $v19
+    vsubc $v07, vzero, $v23
+    vsub  $v08, vzero, $v24
+    vlt   vacc, $v24, vzero
+    vmrg  $v24, $v08, $v24
+    vmrg  $v23, $v07, $v23
+    vsubc $v23, vzero, $v23
+    vsub  $v24, $v21, $v24
+
+    # second = 1 - abs(16*t - 12)
+    vmudn vacc, vfrac, K16
+    vsar $v25, COP2_ACC_LO
+    vsar $v26, COP2_ACC_MD
+    vsubc $v25, $v25, vzero
+    vsub  $v26, $v26, $v20
+    vsubc $v07, vzero, $v25
+    vsub  $v08, vzero, $v26
+    vlt   vacc, $v26, vzero
+    vmrg  $v26, $v08, $v26
+    vmrg  $v25, $v07, $v25
+    vsubc $v25, vzero, $v25
+    vsub  $v26, $v05, $v26
+
+    # Splice at t=0.5, then multiply by the oracle's reciprocal of nine.
+    vge   vacc, vfrac, vzero
+    vmrg  vrhi, $v24, $v26
+    vmrg  vrlo, $v23, $v25
+    vmudn vacc, vrlo, $v22
+    vmadh vacc, vrhi, $v22
+    vsar  vrlo, COP2_ACC_MD
+    vsar  vrhi, COP2_ACC_HI
     j SynthOscTimeGain
     nop
 
@@ -1243,6 +1310,12 @@ SynthOscTimeGain:
 .endm
 
 SynthCmd_BiquadBlock:
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    # Live audio enters the in-DMEM SynthChainBiquad helper below. Keeping a
+    # second DMA-in/DMA-out command for startup-only tests wastes scarce IMEM.
+    j RSPQ_Loop
+    nop
+#else
     move s7, a2
     move s8, a3
 
@@ -1371,6 +1444,7 @@ SynthBiquadLoop:
 
     j RSPQ_Loop
     nop
+#endif
 
     #############################################################
     # SynthCmd_FusedChain
@@ -1877,6 +1951,12 @@ SynthChainBiquadStore:
 .endm
 
 SynthCmd_MixBlock:
+#if defined(FAKE08_AUDIO_OSC_KERNEL)
+    # The fused command jumps to SynthMixLoaded with its samples resident.
+    # Preserve the old command number as a stub without retaining its DMA-in.
+    j RSPQ_Loop
+    nop
+#else
     andi s7, a2, 0xFF               # sample count
 
     move s0, a1
@@ -1886,6 +1966,7 @@ SynthCmd_MixBlock:
     # this length has to track the layout, and got left behind when the kernel
     # moved onto the biquad's sample-major form.
     li t0, (SYNTH_MIX_SAMPLES * 32) - 1
+#endif
 
 SynthMixLoaded:
     vbroadcast vposl, 64880, t3         # fixed16_from_float(0.99f)

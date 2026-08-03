@@ -1397,6 +1397,10 @@ namespace {
             { z8::synth::INST_PULSE, 0x4, kPhi0,              kDphi, 32, "pulse-buzz" },
             { z8::synth::INST_SQUARE, 0, kPhi0,               kDphi, 32, "square" },
             { z8::synth::INST_SQUARE, 0x4, kPhi0,             kDphi, 32, "square-buzz" },
+            { z8::synth::INST_ORGAN, 0, kPhi0,                kDphi, 32, "organ" },
+            { z8::synth::INST_ORGAN, 0, 0,                    1,     32, "organ-edge-zero" },
+            { z8::synth::INST_ORGAN, 0, FIXED16_ONE / 2,      1,     32, "organ-edge-half" },
+            { z8::synth::INST_ORGAN, 0, FIXED16_ONE - 16,     1,     32, "organ-edge-wrap" },
             { z8::synth::INST_SAW, 0x4, FIXED16_ONE / 2,      1,     32, "saw-buzz-edge-c0" },
             { z8::synth::INST_SAW, 0x4, FIXED16_ONE * 3 / 2,  1,     32, "saw-buzz-edge-c1" },
         };
@@ -2212,12 +2216,16 @@ void n64_audio_rsp_init() {
 #if defined(FAKE08_AUDIO_RSP_VERIFY)
     data_cache_hit_writeback_invalidate(s_continuityStorage, sizeof(s_continuityStorage));
     s_continuityOut = (uint32_t *)UncachedAddr(s_continuityStorage);
-    n64_audio_rsp_test_fixed_mul();
 #if !defined(FAKE08_AUDIO_OSC_KERNEL)
+    n64_audio_rsp_test_fixed_mul();
     n64_audio_rsp_test_waveforms();
-#endif
     n64_audio_rsp_test_biquad();
     n64_audio_rsp_test_mix();
+#endif
+    // The fused-chain oracle below covers the same multiply, biquad, and mix
+    // arithmetic through the shipping command. Oscillator builds deliberately
+    // retire the duplicate standalone command bodies to reserve IMEM for live
+    // instruments, so only legacy builds run their command-level tests.
     n64_audio_rsp_test_chain();
     n64_audio_rsp_test_damp_ramp();
     n64_audio_rsp_test_chunk_continuity();
@@ -2228,8 +2236,8 @@ void n64_audio_rsp_init() {
 #endif
 #endif
     n64_audio_rsp_test_distort();
-    n64_audio_rsp_benchmark_biquad();
 #if !defined(FAKE08_AUDIO_OSC_KERNEL)
+    n64_audio_rsp_benchmark_biquad();
     n64_audio_rsp_benchmark();
 #endif
 #endif

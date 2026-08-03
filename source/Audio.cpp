@@ -111,6 +111,9 @@ namespace {
     uint32_t s_customSpanReject[6] = {};
     uint32_t s_customOuterFx[8] = {};
     uint32_t s_customNestedFx[8] = {};
+    uint32_t s_customFxInstrument[8] = {};
+    uint32_t s_customShapeReject[6] = {};
+    uint32_t s_customShapeInstrument[8] = {};
 #endif
     uint32_t s_rspOscCandidateLanes = 0;
     uint32_t s_rspOscCandidateSamples = 0;
@@ -183,6 +186,11 @@ namespace {
 #else
     volatile uint8_t g_n64AudioRspTriangle = 1;
 #endif
+#if defined(FAKE08_AUDIO_RSP_ORGAN_OFF)
+    volatile uint8_t g_n64AudioRspOrgan = 2;
+#else
+    volatile uint8_t g_n64AudioRspOrgan = 1;
+#endif
 #if defined(FAKE08_AUDIO_RSP_EVENTS)
 #if defined(FAKE08_AUDIO_RSP_EVENT_STATE_OFF)
     volatile uint8_t g_n64AudioRspEventState = 2;
@@ -209,6 +217,9 @@ namespace {
                 && g_n64AudioRspTriangle == 1;
         if (instrument == z8::synth::INST_SQUARE)
             return g_n64AudioRspSquare == 1;
+        if (instrument == z8::synth::INST_ORGAN)
+            return (filters & 0x4) == 0
+                && g_n64AudioRspOrgan == 1;
         return false;
     }
 }
@@ -2020,6 +2031,31 @@ void n64_audio_fill_profile_end(uint32_t fillStart, size_t frames)
         (unsigned long)s_customNestedFx[5],
         (unsigned long)s_customNestedFx[6],
         (unsigned long)s_customNestedFx[7]);
+    debugf("audio custom rejected fx instruments tri/tilt/saw/square/pulse/organ/noise/phaser: %lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu\n",
+        (unsigned long)s_customFxInstrument[0],
+        (unsigned long)s_customFxInstrument[1],
+        (unsigned long)s_customFxInstrument[2],
+        (unsigned long)s_customFxInstrument[3],
+        (unsigned long)s_customFxInstrument[4],
+        (unsigned long)s_customFxInstrument[5],
+        (unsigned long)s_customFxInstrument[6],
+        (unsigned long)s_customFxInstrument[7]);
+    debugf("audio custom shape reject reasons outer/nested/outer-silent/nested-silent/detune/stateful: %lu/%lu/%lu/%lu/%lu/%lu\n",
+        (unsigned long)s_customShapeReject[0],
+        (unsigned long)s_customShapeReject[1],
+        (unsigned long)s_customShapeReject[2],
+        (unsigned long)s_customShapeReject[3],
+        (unsigned long)s_customShapeReject[4],
+        (unsigned long)s_customShapeReject[5]);
+    debugf("audio custom shape reject instruments tri/tilt/saw/square/pulse/organ/noise/phaser: %lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu\n",
+        (unsigned long)s_customShapeInstrument[0],
+        (unsigned long)s_customShapeInstrument[1],
+        (unsigned long)s_customShapeInstrument[2],
+        (unsigned long)s_customShapeInstrument[3],
+        (unsigned long)s_customShapeInstrument[4],
+        (unsigned long)s_customShapeInstrument[5],
+        (unsigned long)s_customShapeInstrument[6],
+        (unsigned long)s_customShapeInstrument[7]);
 #endif
     debugf("audio steady bulk advance: runs=%lu samples=%lu rejected=%lu enabled=%u\n",
         (unsigned long)s_rspOscBulkRuns,
@@ -2061,6 +2097,9 @@ void n64_audio_fill_profile_end(uint32_t fillStart, size_t frames)
     for (uint32_t &count : s_customSpanReject) count = 0;
     for (uint32_t &count : s_customOuterFx) count = 0;
     for (uint32_t &count : s_customNestedFx) count = 0;
+    for (uint32_t &count : s_customFxInstrument) count = 0;
+    for (uint32_t &count : s_customShapeReject) count = 0;
+    for (uint32_t &count : s_customShapeInstrument) count = 0;
 #endif
     s_rspOscCandidateLanes = s_rspOscCandidateSamples = 0;
     s_rspOscShortLanes = s_rspOscShortSamples = 0;
@@ -3598,12 +3637,22 @@ bool Audio::plan_custom_steady_lane(
         ++s_customSpanReject[2];
         ++s_customOuterFx[(uint8_t)mainMemo.fx & 7u];
         ++s_customNestedFx[(uint8_t)customMemo.fx & 7u];
+        ++s_customFxInstrument[customMemo.instrument & 7u];
     }
     else if (!mainMemo.custom || customMemo.custom
              || mainMemo.base_volume <= 0 || customMemo.base_volume <= 0
              || filter_detune(synth.filters) != 0
-             || synth.instrument >= z8::synth::INST_NOISE)
+             || synth.instrument >= z8::synth::INST_NOISE) {
         ++s_customSpanReject[3];
+        s_customShapeReject[0] += !mainMemo.custom;
+        s_customShapeReject[1] += customMemo.custom;
+        s_customShapeReject[2] += mainMemo.base_volume <= 0;
+        s_customShapeReject[3] += customMemo.base_volume <= 0;
+        s_customShapeReject[4] += filter_detune(synth.filters) != 0;
+        s_customShapeReject[5] +=
+            synth.instrument >= z8::synth::INST_NOISE;
+        ++s_customShapeInstrument[customMemo.instrument & 7u];
+    }
 #endif
 
     if (channelState.fade > 0 || main.sfx < 0 || custom.sfx < 0
