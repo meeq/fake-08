@@ -241,6 +241,12 @@ N64_CFLAGS += -DFAKE08_AUDIO_RSP_CUSTOM_SPAN_OFF
 N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_CUSTOM_SPAN_OFF
 endif
 
+# Layout-matched control for exact variable phase/gain custom spans.
+ifdef AUDIO_RSP_VARIABLE_OFF
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_VARIABLE_OFF
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_VARIABLE_OFF
+endif
+
 # Layout-matched control for the samples 2..32 bulk-lane front-half shortcut.
 # As above, both values are nonzero so the switch stays in .data and only its
 # initializer differs between benchmark ROMs.
@@ -276,6 +282,12 @@ endif
 ifdef AUDIO_RSP_TRIANGLE_OFF
 N64_CFLAGS += -DFAKE08_AUDIO_RSP_TRIANGLE_OFF
 N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_TRIANGLE_OFF
+endif
+
+# Layout-matched control for tilted-saw admission to the time-vector kernel.
+ifdef AUDIO_RSP_TILTED_OFF
+N64_CFLAGS += -DFAKE08_AUDIO_RSP_TILTED_OFF
+N64_CXXFLAGS += -DFAKE08_AUDIO_RSP_TILTED_OFF
 endif
 
 ifdef AUDIO_RSP_ORGAN_OFF

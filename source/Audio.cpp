@@ -106,6 +106,8 @@ namespace {
     uint32_t s_cpuSteadySamples = 0;
     uint32_t s_customSteadyLanes = 0;
     uint32_t s_customSteadySamples = 0;
+    uint32_t s_customVariableLanes = 0;
+    uint32_t s_customVariableSamples = 0;
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
     uint32_t s_customSteadyInstrument[8] = {};
     uint32_t s_customSpanReject[6] = {};
@@ -161,6 +163,11 @@ namespace {
 #else
     volatile uint8_t g_n64AudioRspCustomSpan = 1;
 #endif
+#if defined(FAKE08_AUDIO_RSP_VARIABLE_OFF)
+    volatile uint8_t g_n64AudioRspVariableSpan = 2;
+#else
+    volatile uint8_t g_n64AudioRspVariableSpan = 1;
+#endif
 #if defined(FAKE08_AUDIO_RSP_FRONT_OFF)
     volatile uint8_t g_n64AudioRspFrontFast = 2;
 #else
@@ -185,6 +192,11 @@ namespace {
     volatile uint8_t g_n64AudioRspTriangle = 2;
 #else
     volatile uint8_t g_n64AudioRspTriangle = 1;
+#endif
+#if defined(FAKE08_AUDIO_RSP_TILTED_OFF)
+    volatile uint8_t g_n64AudioRspTiltedSaw = 2;
+#else
+    volatile uint8_t g_n64AudioRspTiltedSaw = 1;
 #endif
 #if defined(FAKE08_AUDIO_RSP_ORGAN_OFF)
     volatile uint8_t g_n64AudioRspOrgan = 2;
@@ -212,6 +224,8 @@ namespace {
         if (instrument == z8::synth::INST_SAW
             || instrument == z8::synth::INST_PULSE)
             return true;
+        if (instrument == z8::synth::INST_TILTED_SAW)
+            return g_n64AudioRspTiltedSaw == 1;
         if (instrument == z8::synth::INST_TRIANGLE)
             return (filters & 0x4) == 0
                 && g_n64AudioRspTriangle == 1;
@@ -1996,6 +2010,10 @@ void n64_audio_fill_profile_end(uint32_t fillStart, size_t frames)
     debugf("audio custom steady spans: lanes=%lu samples=%lu\n",
         (unsigned long)s_customSteadyLanes,
         (unsigned long)s_customSteadySamples);
+    debugf("audio custom variable spans: lanes=%lu samples=%lu enabled=%u\n",
+        (unsigned long)s_customVariableLanes,
+        (unsigned long)s_customVariableSamples,
+        (unsigned)(g_n64AudioRspVariableSpan == 1));
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
     debugf("audio custom span instruments tri/tilt/saw/square/pulse/organ/noise/phaser: %lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu\n",
         (unsigned long)s_customSteadyInstrument[0],
@@ -2092,6 +2110,7 @@ void n64_audio_fill_profile_end(uint32_t fillStart, size_t frames)
     s_rspOscKernelChunks = s_rspOscKernelLanes = s_rspOscKernelSamples = 0;
     s_cpuSteadyLanes = s_cpuSteadySamples = 0;
     s_customSteadyLanes = s_customSteadySamples = 0;
+    s_customVariableLanes = s_customVariableSamples = 0;
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
     for (uint32_t &count : s_customSteadyInstrument) count = 0;
     for (uint32_t &count : s_customSpanReject) count = 0;
@@ -2347,6 +2366,7 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
 #endif
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
     N64AudioRspOscillatorLane rspOscLanes[4] = {};
+    N64AudioRspOscillatorVariableLane rspOscVariable[4];
     uint8_t rspOscEligibleMask = 0;
     int rspOscNote[4] = {-1, -1, -1, -1};
     fixed16_t rspOscExpectedPhi[4] = {};
@@ -2950,11 +2970,19 @@ void Audio::FillAudioBufferFixed(void *audioBuffer, size_t offset, size_t size){
             if (k == 0 && !rspOscBulkRun[chan]
                 && channel_state.main_sfx.note_cache.custom) {
                 bool rspEligible = false;
-                if (plan_custom_steady_lane(
+                bool planned = plan_custom_steady_lane(
                         chan, chunk_len, music_offset_step,
                         music_gain_changes, music_master_gain,
                         sfx_master_gain, rspOscLanes[chan],
-                        rspEligible)) {
+                        rspEligible);
+                if (!planned) {
+                    planned = plan_custom_effect_lane(
+                        chan, chunk_len, music_offset_step,
+                        music_gain_changes, music_master_gain,
+                        sfx_master_gain, rspOscLanes[chan],
+                        rspOscVariable[chan], rspEligible);
+                }
+                if (planned) {
                     if (rspEligible)
                         rspOscEligibleMask |= (uint8_t)(1u << chan);
                     rspOscNote[chan] =
@@ -3244,7 +3272,8 @@ rspOscEffectsDecoded:
         n64_audio_rsp_prepare_oscillator_stage(
             rspOscLanes, chunk_len, rspOscEligibleMask, rsp_chunk,
             rspOscEffectLane,
-            rspOscEffectLane >= 0 ? &rspOscEffects : nullptr);
+            rspOscEffectLane >= 0 ? &rspOscEffects : nullptr,
+            rspOscVariable);
     bool const useOscillatorStage = oscillatorStage.queued;
     if (oscillatorStage.queued) {
         ++s_rspOscKernelChunks;
@@ -3768,6 +3797,197 @@ bool Audio::plan_custom_steady_lane(
 #if defined(FAKE08_AUDIO_DETAIL_PROBE)
     ++s_customSteadyInstrument[lane.instrument];
 #endif
+    return true;
+}
+
+// Effect-driven custom instruments cannot use one constant dphi/gain pair,
+// but their two sequencers can still run once per chunk instead of re-entering
+// the sample-major front half. This first exact form deliberately admits only
+// effects whose outer note keeps a constant pitch; that keeps the nested memo
+// identity stable while covering Lowmemsky's dominant slide/fade material.
+// The CPU authors frac(phi) and gain in channel order, the RSP performs the
+// expensive waveform and scatters directly into its live mix plane.
+__attribute__((noinline, section(".fake08_cold")))
+bool Audio::plan_custom_effect_lane(
+    int channel, size_t samples, fixed16_t music_offset_step,
+    bool music_gain_changes, fixed16_t music_master_gain,
+    fixed16_t sfx_master_gain, N64AudioRspOscillatorLane& lane,
+    N64AudioRspOscillatorVariableLane& variable, bool& rsp_eligible)
+{
+    rsp_eligible = false;
+    if (samples <= 1 || samples > 32
+        || g_n64AudioRspBulkAdvance != 1
+        || g_n64AudioRspCustomSpan != 1
+        || g_n64AudioRspVariableSpan != 1)
+        return false;
+
+    sfxChannel_fixed &channelState =
+        _audioStateFixed._sfxChannels[channel];
+    sfx_state_fixed const &main = channelState.main_sfx;
+    sfx_state_fixed const &custom = channelState.custom_sfx;
+    sfx_note_cache const &mainMemo = main.note_cache;
+    sfx_note_cache const &customMemo = custom.note_cache;
+    z8::fixed_synth_param const &synth = channelState.last_synth;
+
+    auto const outerFxSupported = [](int fx) {
+        return fx == FX_NO_EFFECT || fx == FX_FADE_IN
+            || fx == FX_FADE_OUT;
+    };
+    auto const nestedFxSupported = [](int fx) {
+        return fx == FX_NO_EFFECT || fx == FX_SLIDE
+            || fx == FX_FADE_IN || fx == FX_FADE_OUT;
+    };
+    if (channelState.fade > 0 || main.sfx < 0 || custom.sfx < 0
+        || !mainMemo.valid || !customMemo.valid
+        || mainMemo.note_id != fixed16_to_int(main.offset)
+        || customMemo.note_id != fixed16_to_int(custom.offset)
+        || !mainMemo.custom || customMemo.custom
+        || mainMemo.base_volume <= 0 || customMemo.base_volume <= 0
+        || (mainMemo.fx == FX_NO_EFFECT
+            && customMemo.fx == FX_NO_EFFECT)
+        || !outerFxSupported(mainMemo.fx)
+        || !nestedFxSupported(customMemo.fx)
+        || filter_detune(synth.filters) != 0
+        || synth.instrument >= z8::synth::INST_NOISE
+        || (synth.instrument == z8::synth::INST_SAW
+            && (synth.filters & 0x4) != 0)
+        || (channelState.is_music && music_gain_changes))
+        return false;
+
+    if (channelState.is_music
+        && _audioStateFixed._musicChannel.pattern >= 0
+        && (fixed16_t)(
+            (uint32_t)_audioStateFixed._musicChannel.offset
+            + (uint32_t)music_offset_step * (uint32_t)(samples - 1))
+            >= _audioStateFixed._musicChannel.length)
+        return false;
+
+    uint32_t const count = (uint32_t)(samples - 1);
+    auto const endpoint = [count](
+        sfx_state_fixed const &state, sfx_note_cache const &memo,
+        bool canLoop, fixed16_t &nextOffset, fixed16_t &nextTime) {
+        nextOffset = (fixed16_t)(
+            (uint32_t)state.offset
+            + (uint32_t)memo.offset_per_frame * count);
+        nextTime = (fixed16_t)(
+            (uint32_t)state.time
+            + (uint32_t)memo.offset_per_frame * count);
+        return fixed16_to_int(nextOffset) == memo.note_id
+            && !(canLoop && memo.loop_range > 0
+                 && nextOffset >= memo.loop_end)
+            && !(memo.has_end && nextTime >= memo.end_time);
+    };
+    fixed16_t mainOffset, mainTime, customOffset, customTime;
+    if (!endpoint(main, mainMemo, channelState.can_loop,
+                  mainOffset, mainTime)
+        || !endpoint(custom, customMemo, true,
+                     customOffset, customTime))
+        return false;
+
+    rsp_eligible = rsp_osc_kernel_supported_zero_detune(
+        synth.instrument, synth.filters);
+    if (!rsp_eligible)
+        return false;
+
+    fixed16_t const firstGain = fixed16_mul(
+        synth.volume,
+        synth.is_music ? music_master_gain : sfx_master_gain);
+    // The compact table carries the low half. Zero and 1.0 have the same low
+    // half, so keep exactly-1.0 and any out-of-domain gain on the scalar path.
+    if (firstGain < 0 || firstGain >= FIXED16_ONE)
+        return false;
+
+    sfx_state_fixed mainTrial = main;
+    sfx_state_fixed customTrial = custom;
+    z8::fixed_synth_param synthTrial = synth;
+    variable.phase[0] = (uint16_t)synth.phi;
+    variable.gain[0] = (uint16_t)firstGain;
+
+    bool const halfRate =
+        (_memory->hwState.half_rate & (1 << (channel + 4))) != 0;
+    int32_t const rateDenom =
+        (_memory->hwState.half_rate & (1 << channel)) ? 44100 : 22050;
+    fixed16_t const freqBase = key_to_freq_fixed(24);
+
+    for (size_t sample = 1; sample < samples; ++sample) {
+        z8::fixed_synth_param next;
+        next.phi = synthTrial.phi;
+        next.last_advance = synthTrial.last_advance;
+        next.last_sample = synthTrial.last_sample;
+        next.noise_phi_delta = synthTrial.noise_phi_delta;
+        next.noise_scale = synthTrial.noise_scale;
+        next.noise_gain_key = synthTrial.noise_gain_key;
+        next.noise_gain_term = synthTrial.noise_gain_term;
+
+        fixed16_t const mainBaseOffset = mainTrial.offset;
+        update_sfx_state_fixed(
+            mainTrial, next, FIXED16_ONE, channelState.length,
+            channelState.is_music, channelState.can_loop,
+            halfRate, rateDenom);
+        if (next.volume <= 0 || !next.custom
+            || next.instrument != mainMemo.instrument
+            || next.key != mainMemo.key
+            || mainTrial.offset < mainBaseOffset)
+            return false;
+
+        fixed16_t const mainVolume = next.volume;
+        next.phi = synthTrial.phi;
+        fixed16_t const freqFactor = fixed16_div(next.freq, freqBase);
+        validate_note_cache_identity(
+            customTrial, freqFactor, 0, false, halfRate, rateDenom);
+        update_sfx_state_fixed(
+            customTrial, next, freqFactor, 0, false, true,
+            halfRate, rateDenom);
+        next.volume = fixed16_mul(next.volume, mainVolume);
+
+        bool const volumeChanged =
+            fixed16_abs(next.volume - synthTrial.volume)
+                > fixed16_from_float(0.1f);
+        bool const instrumentChanged =
+            next.instrument != synthTrial.instrument;
+        bool frequencyChanged = false;
+        if (!volumeChanged && !instrumentChanged
+            && next.freq != synthTrial.freq) {
+            fixed16_t const threshold = fixed16_mul(
+                std::min(next.freq, synthTrial.freq),
+                fixed16_from_float(0.01f));
+            frequencyChanged =
+                fixed16_abs(next.freq - synthTrial.freq) > threshold;
+        }
+        if (volumeChanged || instrumentChanged || frequencyChanged
+            || next.instrument != synth.instrument
+            || next.filters != synth.filters)
+            return false;
+
+        fixed16_t const gain = fixed16_mul(
+            next.volume,
+            next.is_music ? music_master_gain : sfx_master_gain);
+        if (gain < 0 || gain >= FIXED16_ONE)
+            return false;
+        variable.phase[sample] = (uint16_t)next.phi;
+        variable.gain[sample] = (uint16_t)gain;
+        synthTrial = next;
+    }
+    for (size_t sample = samples; sample < 32; ++sample) {
+        variable.phase[sample] = 0;
+        variable.gain[sample] = 0;
+    }
+
+    channelState.main_sfx = mainTrial;
+    channelState.custom_sfx = customTrial;
+    channelState.last_synth = synthTrial;
+
+    lane.phi = synth.phi;
+    lane.dphi = 0;
+    lane.gain = 0;
+    lane.instrument = synth.instrument;
+    lane.filters = synth.filters;
+    lane.samples = (uint8_t)samples;
+    lane.reserved = 1;
+    ++s_rspOscBulkRuns;
+    s_rspOscBulkSamples += count;
+    ++s_customVariableLanes;
+    s_customVariableSamples += samples;
     return true;
 }
 #endif

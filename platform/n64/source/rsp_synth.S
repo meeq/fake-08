@@ -947,26 +947,44 @@ SynthOscExpand:
     nop
 
 SynthOscEventLanes:
-    move s4, zero
+    move s3, zero
 SynthOscEventLaneLoop:
-    sll t0, s4, 4
+    sll t0, s3, 4
     li a0, %lo(OSC_DESC_BUFFER)
     add a0, a0, t0
     lbu a2, 14(a0)
     beqz a2, SynthOscEventNextLane
     nop
 
+    lbu t0, 15(a0)
+    beqz t0, SynthOscEventTableReady
+    nop
+    li t4, %lo(CHAIN_DESC_BUFFER)
+    lw s0, 44(t4)
+    sll s0, s0, 8
+    srl s0, s0, 8
+    sll t0, s3, 7
+    add s0, s0, t0
+    addi s0, s0, 64
+    li s4, %lo(BIQUAD_DAMP_BUFFER)
+    jal DMAIn
+    li t0, 128 - 1
+SynthOscEventTableReady:
     li a1, %lo(SYNTH_MIX_BUFFER)
-    sll t0, s4, 1
+    sll t0, s3, 1
     add a1, a1, t0
     lw t0, 0(a0)
     srl a3, t0, 16
-    jal SynthOscTimeVoice
     andi a3, a3, 1
+    lbu t0, 15(a0)
+    sll t0, t0, 1
+    or a3, a3, t0
+    jal SynthOscTimeVoice
+    andi a3, a3, 3
 
 SynthOscEventNextLane:
-    addi s4, s4, 1
-    slti t0, s4, 4
+    addi s3, s3, 1
+    slti t0, s3, 4
     bnez t0, SynthOscEventLaneLoop
     nop
 
@@ -982,6 +1000,9 @@ SynthOscDone:
     #############################################################
 SynthOscTimeVoice:
     # frac(phi + lane*dphi), then advance the vector by 8*dphi per group.
+    andi t6, a3, 2
+    bnez t6, SynthOscVariableInputs
+    nop
     li t4, %lo(SYNTH_LANE_INDEX)
     lqv vidx, 0x00,t4
     lhu t0, 6(a0)
@@ -1003,7 +1024,18 @@ SynthOscTimeVoice:
     lhu t0, 10(a0)
     mtc2 t0, $v28.e0
     vor $v28, vzero, $v28.e0
+    j SynthOscInputsReady
+    nop
 
+SynthOscVariableInputs:
+    li t4, %lo(BIQUAD_DAMP_BUFFER)
+    lqv vphase, 0x00,t4
+    vxor voff, voff, voff
+    vxor vstep, vstep, vstep
+    vxor $v27, $v27, $v27
+    lqv $v28, 0x40,t4
+
+SynthOscInputsReady:
     lbu t7, 12(a0)                 # instrument
     lbu t9, 13(a0)
     andi t9, t9, SYNTH_FILTER_BUZZ
@@ -1012,6 +1044,9 @@ SynthOscTimeVoice:
 
     li t0, SYNTH_INST_ORGAN
     beq t7, t0, SynthOscOrganSetup
+    nop
+    li t0, SYNTH_INST_TILTED_SAW
+    beq t7, t0, SynthOscTiltedSawSetup
     nop
 
     # Shared SAW/rectangular-wave constants. fixed16_from_float truncates.
@@ -1059,11 +1094,43 @@ SynthOscOrganSetup:
     vbroadcast $v21, 3, t0
     vbroadcast $v22, 7282, t0       # fixed16_recip(9.0)
     vaddc $v05, vzero, K1
+    j SynthOscTimeLoop
+    nop
+
+SynthOscTiltedSawSetup:
+    # Exact reciprocal decomposition from the retired block-vector kernel.
+    # The integer and unsigned fractional halves avoid an RSP divide while
+    # preserving fixed16_mul's truncation exactly.
+    bnez t9, SynthOscTiltedSawBuzzSetup
+    nop
+    li t0, 57344                    # a = 0.875
+    vbroadcast $v18, 1, t2
+    vbroadcast $v19, 9362, t2
+    vbroadcast $v20, 8, t2
+    vbroadcast $v21, 0, t2
+    j SynthOscTiltedSawCommonSetup
+    nop
+SynthOscTiltedSawBuzzSetup:
+    li t0, 63897                    # a = 0.975
+    vbroadcast $v18, 1, t2
+    vbroadcast $v19, 1681, t2
+    vbroadcast $v20, 39, t2
+    vbroadcast $v21, 64576, t2
+SynthOscTiltedSawCommonSetup:
+    xori t0, t0, 0x8000
+    mtc2 t0, $v13.e0
+    vor $v13, vzero, $v13.e0
+    vaddc $v05, vzero, K1
+    j SynthOscTimeLoop
+    nop
 
 SynthOscTimeLoop:
     vaddc vfrac, vphase, voff
     li t0, SYNTH_INST_ORGAN
     beq t7, t0, SynthOscTimeOrgan
+    nop
+    li t0, SYNTH_INST_TILTED_SAW
+    beq t7, t0, SynthOscTimeTiltedSaw
     nop
     li t0, SYNTH_INST_TRIANGLE
     beq t7, t0, SynthOscTimeTriangle
@@ -1106,6 +1173,46 @@ SynthOscTimeLoop:
     vmrg $v23, $v08, $v23
     vmudl vacc, $v23, $v18
     vmadm vacc, $v24, $v18
+    vsar vrlo, COP2_ACC_LO
+    vsar vrhi, COP2_ACC_MD
+    j SynthOscTimeGain
+    nop
+
+SynthOscTimeTiltedSaw:
+    # u = 2*t, then multiply by split 1/a without losing the low half.
+    vmudn vacc, vfrac, K2
+    vsar $v07, COP2_ACC_LO
+    vsar $v08, COP2_ACC_MD
+    vmudl vacc, $v07, $v19
+    vmadm vacc, $v08, $v19
+    vmadn vacc, $v07, $v18
+    vmadh vacc, $v08, $v18
+    vsar $v23, COP2_ACC_LO
+    vsar $v24, COP2_ACC_MD
+
+    # w = 2*(1-t), then multiply by split 1/(1-a).
+    vsubc $v09, vzero, vfrac
+    vsub  $v10, $v05, vzero
+    vmudn vacc, $v09, K2
+    vmadh vacc, $v10, K2
+    vsar $v09, COP2_ACC_LO
+    vsar $v10, COP2_ACC_MD
+    vmudl vacc, $v09, $v21
+    vmadm vacc, $v10, $v21
+    vmadn vacc, $v09, $v20
+    vmadh vacc, $v10, $v20
+    vsar $v25, COP2_ACC_LO
+    vsar $v26, COP2_ACC_MD
+
+    # Select at unsigned t<a, subtract 1.0, and multiply by 0.5.
+    vxor vtbias, vfrac, K32768
+    vlt  vacc, vtbias, $v13
+    vmrg vrhi, $v24, $v26
+    vmrg vrlo, $v23, $v25
+    vsubc vrlo, vrlo, vzero
+    vsub  vrhi, vrhi, $v05
+    vmudl vacc, vrlo, K32768
+    vmadm vacc, vrhi, K32768
     vsar vrlo, COP2_ACC_LO
     vsar vrhi, COP2_ACC_MD
     j SynthOscTimeGain
@@ -1210,10 +1317,21 @@ SynthOscTimeGain:
     ssv vrlo.e7, 0x070,a1
 
     addi a1, a1, 128
-    vaddc vphase, vphase, vstep
     addi t8, t8, -1
-    bgtz t8, SynthOscTimeLoop
+    blez t8, SynthOscTimeReturn
     nop
+    beqz t6, SynthOscTimeAdvanceConstant
+    nop
+    addi t4, t4, 16
+    lqv vphase, 0x00,t4
+    lqv $v28, 0x40,t4
+    j SynthOscTimeLoop
+    nop
+SynthOscTimeAdvanceConstant:
+    vaddc vphase, vphase, vstep
+    j SynthOscTimeLoop
+    nop
+SynthOscTimeReturn:
     jr ra
     nop
 #endif

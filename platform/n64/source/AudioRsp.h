@@ -77,6 +77,16 @@ struct N64AudioRspOscillatorLane {
 static_assert(sizeof(N64AudioRspOscillatorLane) == 16,
               "oscillator lane descriptor must remain DMA-friendly");
 
+// Exact per-sample inputs for an effect-driven stateless oscillator. The
+// admitted waveforms consume only frac(phi), and custom-instrument gain is
+// non-negative and below 1.0, so the observed low halves preserve every bit.
+struct N64AudioRspOscillatorVariableLane {
+    uint16_t phase[32];
+    uint16_t gain[32];
+};
+static_assert(sizeof(N64AudioRspOscillatorVariableLane) == 128,
+              "variable oscillator lane must fit one compact DMA");
+
 // Constant effect gains for a steady oscillator lane. The fused command
 // scatters these into the selected channel after each compact effect-plane
 // DMA, avoiding one CPU staging write per active plane and sample.
@@ -195,7 +205,8 @@ bool n64_audio_rsp_wait_waveform(int slot, fixed16_t *out, size_t count);
 bool n64_audio_rsp_queue_oscillator_stage(
     const N64AudioRspOscillatorLane lanes[4], size_t count,
     N64AudioRspEffectPair *fallbackStage,
-    const N64AudioRspOscillatorEffects *constantEffects = nullptr);
+    const N64AudioRspOscillatorEffects *constantEffects = nullptr,
+    const N64AudioRspOscillatorVariableLane *variableLanes = nullptr);
 
 // Chunk-level execution policy for oscillator candidates. The shared audio
 // sequencer produces four lane descriptions without caring whether the live
@@ -219,4 +230,5 @@ n64_audio_rsp_prepare_oscillator_stage(
     N64AudioRspOscillatorLane lanes[4], size_t count,
     uint8_t rspEligibleMask, N64AudioRspChunk &chunk,
     int constantEffectLane,
-    const N64AudioRspOscillatorEffects *constantEffects);
+    const N64AudioRspOscillatorEffects *constantEffects,
+    const N64AudioRspOscillatorVariableLane *variableLanes = nullptr);

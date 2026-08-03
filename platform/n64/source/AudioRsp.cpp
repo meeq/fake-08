@@ -124,6 +124,7 @@ namespace {
     // voice and copies its 16-byte descriptor into the cache-colored staging
     // arena consumed at the head of SynthCmd_FusedChain.
     alignas(16) N64AudioRspOscillatorLane s_oscillatorLanes[4];
+    alignas(16) N64AudioRspOscillatorVariableLane s_oscillatorVariable[4];
     uint8_t s_oscillatorCycleMask = 0;
     N64AudioRspOscillatorEffects s_oscillatorEffects = {};
     bool s_oscillatorEffectsValid = false;
@@ -921,8 +922,9 @@ namespace {
     // directly into the effect/mix tail without an intermediate RDRAM plane.
     struct EventChunkDescriptor {
         N64AudioRspOscillatorLane lane[4];
+        N64AudioRspOscillatorVariableLane variable[4];
     };
-    static_assert(sizeof(EventChunkDescriptor) == 64,
+    static_assert(sizeof(EventChunkDescriptor) == 576,
                   "must match rsp_synth event sidecar");
 
     // The five CPU-authored planes below already live in the cache-coloured
@@ -1221,6 +1223,8 @@ namespace {
     // as a large difference rather than a rounding one.
     void n64_audio_rsp_test_chunk_continuity() {
         constexpr int kChunks = kContinuityChunks;
+        constexpr uint8_t kDistortA = 0b0101;
+        constexpr uint8_t kDistortB = 0b1010;
         static z8::filter d1[4], d2[4];
         for (int chan = 0; chan < 4; chan++) {
             d1[chan].init(z8::filter::type::highshelf, 2400.0f, 1.0f, -6.0f);
@@ -1290,7 +1294,7 @@ namespace {
                 }
             }
             n64_audio_rsp_submit_chunk(
-                chunk, kMixSamples, 0, 0,
+                chunk, kMixSamples, kDistortA, kDistortB,
                 &s_continuityOut[c * kMixSamples]);
         }
         rspq_highpri_sync();
@@ -1327,7 +1331,16 @@ namespace {
                     x = fixed16_lerp(x, c1[chan].run_fixed(x), damps[c][i][chan][0]);
                     x = fixed16_lerp(x, c2[chan].run_fixed(x), damps[c][i][chan][1]);
                     fixed16_t xc = fixed16_clamp(x, fixed16_from_float(-0.99f), fixed16_from_float(0.99f));
-                    mix += (int16_t)fixed16_trunc(fixed16_mul(fixed16_from_int(32767), xc));
+                    int16_t cs = (int16_t)fixed16_trunc(
+                        fixed16_mul(fixed16_from_int(32767), xc));
+                    if (kDistortA & (1 << chan)) {
+                        int32_t mag = cs < 0 ? -(int32_t)cs : (int32_t)cs;
+                        mag &= 0xf000;
+                        cs = (int16_t)(cs < 0 ? -mag : mag);
+                    } else if (kDistortB & (1 << chan)) {
+                        cs = (int16_t)(cs & 0xf007);
+                    }
+                    mix += cs;
                 }
                 int32_t sm = mix < -32767 ? -32767 : (mix > 32767 ? 32767 : mix);
                 uint32_t expected = ((uint32_t)(uint16_t)sm << 16) | (uint16_t)sm;
@@ -1340,7 +1353,7 @@ namespace {
                 if (d > maxDiff) maxDiff = d;
             }
         }
-        debugf("RSP fused reverb/filter/mix: %u/%u frames match CPU oracle across %d chunks (max diff %d)\n",
+        debugf("RSP fused reverb/filter/distort/mix: %u/%u frames match CPU oracle across %d chunks (max diff %d)\n",
             (unsigned)(kChunks * kMixSamples - failures), (unsigned)(kChunks * kMixSamples),
             kChunks, maxDiff);
 
@@ -1397,6 +1410,10 @@ namespace {
             { z8::synth::INST_PULSE, 0x4, kPhi0,              kDphi, 32, "pulse-buzz" },
             { z8::synth::INST_SQUARE, 0, kPhi0,               kDphi, 32, "square" },
             { z8::synth::INST_SQUARE, 0x4, kPhi0,             kDphi, 32, "square-buzz" },
+            { z8::synth::INST_TILTED_SAW, 0, kPhi0,          kDphi, 32, "tiltsaw" },
+            { z8::synth::INST_TILTED_SAW, 0x4, kPhi0,        kDphi, 32, "tiltsaw-buzz" },
+            { z8::synth::INST_TILTED_SAW, 0, 57344,          1,     32, "tiltsaw-edge-plain" },
+            { z8::synth::INST_TILTED_SAW, 0x4, 63897,        1,     32, "tiltsaw-edge-buzz" },
             { z8::synth::INST_ORGAN, 0, kPhi0,                kDphi, 32, "organ" },
             { z8::synth::INST_ORGAN, 0, 0,                    1,     32, "organ-edge-zero" },
             { z8::synth::INST_ORGAN, 0, FIXED16_ONE / 2,      1,     32, "organ-edge-half" },
@@ -1573,8 +1590,18 @@ namespace {
                 lanes[chan].instrument = instruments[chan];
                 lanes[chan].samples = (uint8_t)len;
             }
+            N64AudioRspOscillatorVariableLane variable[4] = {};
+            lanes[0].instrument = z8::synth::INST_TILTED_SAW;
+            lanes[0].phi = lanes[0].dphi = lanes[0].gain = 0;
+            lanes[0].reserved = 1;
+            for (size_t i = 0; i < len; ++i) {
+                variable[0].phase[i] = (uint16_t)(
+                    12345 + (base + i) * 1709);
+                variable[0].gain[i] = (uint16_t)(
+                    FIXED16_ONE / 2 + (fixed16_t)i * 123);
+            }
             bool const queued = n64_audio_rsp_queue_oscillator_stage(
-                lanes, len, chunk.value);
+                lanes, len, chunk.value, nullptr, variable);
             assertf(queued, "RSP event-stream test rejected mixed lanes");
             n64_audio_rsp_submit_chunk(
                 chunk, len, 0, 0, &out[base], queued);
@@ -1681,8 +1708,16 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
                 if (oscillatorStage
                     && k < s_oscillatorLanes[chan].samples) {
                     z8::fixed_synth_param synth = {};
-                    synth.phi = s_oscillatorLanes[chan].phi
-                        + (fixed16_t)k * s_oscillatorLanes[chan].dphi;
+                    fixed16_t gain = s_oscillatorLanes[chan].gain;
+                    if (s_oscillatorLanes[chan].reserved != 0) {
+                        synth.phi =
+                            s_oscillatorVariable[chan].phase[k];
+                        gain = s_oscillatorVariable[chan].gain[k];
+                    } else {
+                        synth.phi = s_oscillatorLanes[chan].phi
+                            + (fixed16_t)k
+                                * s_oscillatorLanes[chan].dphi;
+                    }
                     synth.instrument =
                         s_oscillatorLanes[chan].instrument;
                     synth.filters = s_oscillatorLanes[chan].filters;
@@ -1690,7 +1725,7 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
                         z8::synth::waveform_fixed(synth);
                     value[k][chan] = fixed16_clamp(
                         fixed16_mul(waveform,
-                                    s_oscillatorLanes[chan].gain),
+                                    gain),
                         -FIXED16_ONE, FIXED16_ONE);
                 }
 #endif
@@ -1787,13 +1822,21 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
                 if (event.lane[channel].samples == 0) continue;
                 ++s_eventLanes;
                 s_eventSamples += event.lane[channel].samples;
+                if (event.lane[channel].reserved != 0) {
+                    event.variable[channel] =
+                        s_oscillatorVariable[channel];
+                    data_cache_hit_writeback_invalidate(
+                        &event.variable[channel],
+                        sizeof(event.variable[channel]));
+                }
             }
             // High bit marks the sidecar as a four-lane event vector. Physical
             // RDRAM addresses occupy only the low 24 bits on N64.
             desc.reserved =
                 ((uint32_t)PhysicalAddr(&event) & 0x00ffffffu)
                 | 0x80000000u;
-            data_cache_hit_writeback_invalidate(&event, sizeof(event));
+            data_cache_hit_writeback_invalidate(
+                event.lane, sizeof(event.lane));
         }
     } else
 #endif
@@ -1908,12 +1951,14 @@ bool n64_audio_rsp_wait_waveform(int slot, fixed16_t *out, size_t count) {
 bool n64_audio_rsp_queue_oscillator_stage(
     const N64AudioRspOscillatorLane lanes[4], size_t count,
     N64AudioRspEffectPair *fallbackStage,
-    const N64AudioRspOscillatorEffects *constantEffects) {
+    const N64AudioRspOscillatorEffects *constantEffects,
+    const N64AudioRspOscillatorVariableLane *variableLanes) {
 #if !defined(FAKE08_AUDIO_OSC_KERNEL)
     (void)lanes;
     (void)count;
     (void)fallbackStage;
     (void)constantEffects;
+    (void)variableLanes;
     return false;
 #else
     if (!lanes || !fallbackStage || count == 0 || count > 32 ||
@@ -1926,6 +1971,9 @@ bool n64_audio_rsp_queue_oscillator_stage(
         if (lanes[chan].samples != 0 && lanes[chan].samples != count)
             return false;
         if (lanes[chan].samples != 0) {
+            if (lanes[chan].reserved > 1
+                || (lanes[chan].reserved != 0 && !variableLanes))
+                return false;
             multiple |= any;
             any = true;
         }
@@ -1941,6 +1989,12 @@ bool n64_audio_rsp_queue_oscillator_stage(
     if (!any || multiple) return false;
 #endif
     std::memcpy(s_oscillatorLanes, lanes, sizeof(s_oscillatorLanes));
+    if (variableLanes) {
+        for (int channel = 0; channel < 4; ++channel) {
+            if (lanes[channel].reserved == 0) continue;
+            s_oscillatorVariable[channel] = variableLanes[channel];
+        }
+    }
     s_oscillatorCycleMask = cycleMask;
     s_oscillatorEffectsValid = constantEffects != nullptr;
     if (constantEffects) s_oscillatorEffects = *constantEffects;
@@ -1957,17 +2011,24 @@ namespace {
     __attribute__((noinline))
     void render_oscillator_lane_to_fallback(
         N64AudioRspOscillatorLane const &lane, size_t samples,
-        N64AudioRspChunk &chunk, int channel) {
+        N64AudioRspChunk &chunk, int channel,
+        N64AudioRspOscillatorVariableLane const *variable) {
         z8::fixed_synth_param synth = {};
         synth.instrument = lane.instrument;
         synth.filters = lane.filters;
         for (size_t sample = 0; sample < samples; ++sample) {
-            synth.phi = (fixed16_t)(
-                (uint32_t)lane.phi
-                + (uint32_t)sample * (uint32_t)lane.dphi);
+            fixed16_t gain = lane.gain;
+            if (lane.reserved != 0 && variable) {
+                synth.phi = variable->phase[sample];
+                gain = variable->gain[sample];
+            } else {
+                synth.phi = (fixed16_t)(
+                    (uint32_t)lane.phi
+                    + (uint32_t)sample * (uint32_t)lane.dphi);
+            }
             fixed16_t const waveform = z8::synth::waveform_fixed(synth);
             fixed16_t const value = fixed16_clamp(
-                fixed16_mul(waveform, lane.gain),
+                fixed16_mul(waveform, gain),
                 -FIXED16_ONE, FIXED16_ONE);
             n64_audio_rsp_stage_set(
                 chunk.value, sample, channel, value);
@@ -1981,7 +2042,8 @@ n64_audio_rsp_prepare_oscillator_stage(
     N64AudioRspOscillatorLane lanes[4], size_t count,
     uint8_t rspEligibleMask, N64AudioRspChunk &chunk,
     int constantEffectLane,
-    const N64AudioRspOscillatorEffects *constantEffects) {
+    const N64AudioRspOscillatorEffects *constantEffects,
+    const N64AudioRspOscillatorVariableLane *variableLanes) {
 #if !defined(FAKE08_AUDIO_OSC_KERNEL)
     (void)lanes;
     (void)count;
@@ -1989,6 +2051,7 @@ n64_audio_rsp_prepare_oscillator_stage(
     (void)chunk;
     (void)constantEffectLane;
     (void)constantEffects;
+    (void)variableLanes;
     return {false, 0, 0};
 #else
     if (!lanes || count == 0 || count > 32)
@@ -2012,7 +2075,8 @@ n64_audio_rsp_prepare_oscillator_stage(
         if (samples != count
             || (rspEligibleMask & (uint8_t)(1u << channel)) == 0) {
             render_oscillator_lane_to_fallback(
-                lanes[channel], samples, chunk, channel);
+                lanes[channel], samples, chunk, channel,
+                variableLanes ? &variableLanes[channel] : nullptr);
             lanes[channel].samples = 0;
             continue;
         }
@@ -2033,7 +2097,8 @@ n64_audio_rsp_prepare_oscillator_stage(
         // fallback plane rather than invoking the old under-utilised
         // channel-vector command.
         render_oscillator_lane_to_fallback(
-            lanes[channel], count, chunk, channel);
+            lanes[channel], count, chunk, channel,
+            variableLanes ? &variableLanes[channel] : nullptr);
         lanes[channel].samples = 0;
 #endif
     }
@@ -2067,7 +2132,7 @@ n64_audio_rsp_prepare_oscillator_stage(
 
     bool const queued = laneCount != 0
         && n64_audio_rsp_queue_oscillator_stage(
-            lanes, count, chunk.value, effectSidecar);
+            lanes, count, chunk.value, effectSidecar, variableLanes);
     if (!queued) {
         // The sequencer has already staged zero placeholders for every
         // descriptor lane. If the live overlay is unavailable (or later grows
@@ -2079,7 +2144,8 @@ n64_audio_rsp_prepare_oscillator_stage(
             if (samples == 0)
                 continue;
             render_oscillator_lane_to_fallback(
-                lanes[channel], samples, chunk, channel);
+                lanes[channel], samples, chunk, channel,
+                variableLanes ? &variableLanes[channel] : nullptr);
             lanes[channel].samples = 0;
         }
 #if !defined(FAKE08_AUDIO_RSP_EVENTS)
@@ -2221,13 +2287,15 @@ void n64_audio_rsp_init() {
     n64_audio_rsp_test_waveforms();
     n64_audio_rsp_test_biquad();
     n64_audio_rsp_test_mix();
-#endif
-    // The fused-chain oracle below covers the same multiply, biquad, and mix
-    // arithmetic through the shipping command. Oscillator builds deliberately
-    // retire the duplicate standalone command bodies to reserve IMEM for live
-    // instruments, so only legacy builds run their command-level tests.
     n64_audio_rsp_test_chain();
     n64_audio_rsp_test_damp_ramp();
+    n64_audio_rsp_test_distort();
+#endif
+    // The fused-chain oracle below covers the same multiply, biquad, mix, and
+    // distort arithmetic through the shipping command. Oscillator builds
+    // deliberately retire the duplicate standalone command bodies to reserve
+    // IMEM for live instruments, so only legacy builds run their command-level
+    // tests.
     n64_audio_rsp_test_chunk_continuity();
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
     n64_audio_rsp_test_oscillator_stage();
@@ -2235,7 +2303,6 @@ void n64_audio_rsp_init() {
     n64_audio_rsp_test_event_stream();
 #endif
 #endif
-    n64_audio_rsp_test_distort();
 #if !defined(FAKE08_AUDIO_OSC_KERNEL)
     n64_audio_rsp_benchmark_biquad();
     n64_audio_rsp_benchmark();
