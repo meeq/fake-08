@@ -109,7 +109,12 @@ SECTIONS {
                 ? __text_start + 0x75a0
                 : .);
         *(.text)
-        *(.text.*)
+        /* LUA_TRACE_JIT calls a handful of handlers on every traced opcode.
+         * Do not let unrelated generic-text growth recolor them in the
+         * VR4300's direct-mapped I-cache. The live experiment moves the whole
+         * JIT object to the next 16 KiB boundary after ordinary text; padding
+         * sweeps below one cache period are then absorbed before it. */
+        *(EXCLUDE_FILE (*LuaTraceJit.o) .text.*)
         KEEP(*(keep.text.*))
         /* Rare VM/library fallbacks are explicitly kept out of the VR4300
          * hot-loop cache colors above. */
@@ -117,6 +122,51 @@ SECTIONS {
         *(.init)
         *(.fini)
         *(.gnu.linkonce.t.*)
+        /* Both print implementations remain present in live and control
+         * builds. The full 16 KiB reservation makes offset sweeps invisible
+         * to every subsequent VR4300 I-cache color (and to data placement). */
+        . = DEFINED(__fake08_print_layout) ? ALIGN(0x4000) : ALIGN(., 16);
+        __lua_print_base = .;
+        . = DEFINED(__fake08_print_layout)
+            ? __lua_print_base + __fake08_print_offset : .;
+        KEEP(*picoluaapi.o(.lua_print.ordinary))
+        KEEP(*picoluaapi.o(.lua_print.fast))
+        __lua_print_end = .;
+        . = DEFINED(__fake08_print_layout)
+            ? __lua_print_base + 0x4000 : .;
+        . = DEFINED(__fake08_lua_trace_layout) ? ALIGN(0x4000) : .;
+        __lua_trace_base = .;
+        /* Stable colors for the handler/API working set. These offsets are
+         * the winning Lemmings replay layout; named input sections prevent a
+         * new cold helper from silently recoloring every hot handler. */
+        . = DEFINED(__fake08_lua_trace_layout)
+            ? __lua_trace_base + 0x04e0 : .;
+        *LuaTraceJit.o(.lua_trace.forloop)
+        . = DEFINED(__fake08_lua_trace_layout)
+            ? __lua_trace_base + 0x0b00 : .;
+        *LuaTraceJit.o(.lua_trace.settable)
+        . = DEFINED(__fake08_lua_trace_layout)
+            ? __lua_trace_base + 0x0ce0 : .;
+        *LuaTraceJit.o(.lua_trace.tableread)
+        . = DEFINED(__fake08_lua_trace_layout)
+            ? __lua_trace_base + 0x0ec0 : .;
+        *LuaTraceJit.o(.lua_trace.gettable)
+        . = DEFINED(__fake08_lua_trace_layout)
+            ? __lua_trace_base + 0x1000 : .;
+        *LuaTraceJit.o(.lua_trace.gettabup)
+        . = DEFINED(__fake08_lua_trace_layout)
+            ? __lua_trace_base + 0x1460 : .;
+        *LuaTraceJit.o(.lua_trace.pset)
+        . = DEFINED(__fake08_lua_trace_layout)
+            ? __lua_trace_base + 0x1660 : .;
+        *LuaTraceJit.o(.lua_trace.fastcall)
+        . = DEFINED(__fake08_lua_trace_layout)
+            ? __lua_trace_base + 0x1900 : .;
+        *LuaTraceJit.o(.lua_trace.psetcall)
+        . = DEFINED(__fake08_lua_trace_layout)
+            ? __lua_trace_base + 0x2000 : .;
+        *LuaTraceJit.o(.text.*)
+        *LuaTraceJit.o(.lua_trace.*)
         . = ALIGN(16);
         __text_end  = .;
     } :main
@@ -130,6 +180,10 @@ SECTIONS {
           "LUA_EXEC_ICACHE_PAD must be a 32-byte I-cache-line multiple")
    ASSERT(__lua_hot_end - __lua_hot_begin <= 0x4000,
           "Lua hot region outgrew the VR4300's 16 KiB I-cache")
+   ASSERT((__fake08_print_offset & 31) == 0,
+          "PRINT_FAST_OFFSET must be a 32-byte I-cache-line multiple")
+   ASSERT(__lua_print_end <= __lua_print_base + 0x4000,
+          "print entry points overflowed their 16 KiB color window")
 
    .eh_frame_hdr : { *(.eh_frame_hdr) }
    .eh_frame : { 
@@ -258,6 +312,15 @@ SECTIONS {
     }
 
     /* Small data END */
+
+    /* Generated traces execute from this BSS arena. Its I-cache color is as
+     * important as the static handlers above; ordinary text/data growth must
+     * not silently move it onto the VM/API working set. */
+    . = DEFINED(__fake08_lua_trace_layout)
+        ? ALIGN(0x4000) + 0x2d40 : .;
+    .lua_trace_arena (NOLOAD) : {
+        *LuaTraceJit.o(.bss.lua_trace_arena)
+    }
 
     . = ALIGN(8);
     .bss : {

@@ -435,6 +435,56 @@ static int callfast(lua_State *L, lua_FastFunction f) {
   return f(L, L->ci->func + 2, nargs);
 }
 
+TEST_CASE("fast print preserves ordinary print semantics") {
+  PicoRam picoRam;
+  picoRam.Reset();
+  Audio* audio = new Audio(&picoRam);
+  std::string fontdata = get_font_data();
+  Graphics* graphics = new Graphics(fontdata, &picoRam);
+  Input* input = new Input(&picoRam);
+  StubHost* stubHost = new StubHost();
+  Vm* vm = new Vm(stubHost, &picoRam, graphics, input, audio);
+  initPicoApi(&picoRam, graphics, input, vm, audio);
+  lua_State* L = luaL_newstate();
+  lua_FastFunction const fastPrint =
+      static_cast<lua_FastFunction>(print);
+
+  SUBCASE("numbers are formatted without allocating a Lua string") {
+    lua_pushnil(L);
+    lua_pushnumber(L, 12.5);
+    REQUIRE_EQ(callfast(L, fastPrint), 1);
+    CHECK_EQ((int)lua_tonumber(L, 1), 16);
+    CHECK_EQ(picoRam.drawState.text_x, 0);
+    CHECK_EQ(picoRam.drawState.text_y, 6);
+  }
+
+  SUBCASE("embedded NUL stops at the same byte and returns its x") {
+    lua_pushnil(L);
+    lua_pushlstring(L, "ab\0cd", 5);
+    REQUIRE_EQ(callfast(L, fastPrint), 1);
+    CHECK_EQ((int)lua_tonumber(L, 1), 8);
+    CHECK_EQ(picoRam.drawState.text_x, 8);
+    CHECK_EQ(picoRam.drawState.text_y, 0);
+  }
+
+  SUBCASE("coordinate strings retain Lua numeric coercion") {
+    lua_pushnil(L);
+    lua_pushstring(L, "a");
+    lua_pushstring(L, "8");
+    lua_pushstring(L, "9");
+    REQUIRE_EQ(callfast(L, fastPrint), 1);
+    CHECK_EQ((int)lua_tonumber(L, 1), 12);
+    CHECK_EQ(picoRam.drawState.text_y, 15);
+  }
+
+  lua_close(L);
+  delete vm;
+  delete audio;
+  delete graphics;
+  delete input;
+  delete stubHost;
+}
+
 
 // picoluaapi.cpp reads its arguments through the inline accessors in
 // libs/z8lua/luafastarg.h rather than through lapi.c. Those are meant to be

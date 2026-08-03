@@ -21,6 +21,7 @@ CFLAGS	:=	-g -Wall -Wno-deprecated -ffunction-sections -std=c++17 \
 			$(DEFINES)
 
 CFLAGS	+=	$(INCLUDE) -DVER_STR=\"$(APP_VERSION)\"
+CFLAGS += -DFAKE08_GFX_CPU_CMDS
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fexceptions 
 #-std=gnu++11 was used before... not sure of difference

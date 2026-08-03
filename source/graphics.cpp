@@ -4,6 +4,7 @@
 #include <string.h>
 #include <string>
 #include <algorithm>
+#include <climits>
 #include <vector>
 #include <tuple>
 using namespace std;
@@ -18,12 +19,510 @@ using namespace std;
 
 #include "logger.h"
 
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+#include "../platform/n64/source/GraphicsRsp.h"
+#endif
+
 #include <fix32.h>
 using namespace z8;
+
+namespace {
+#if defined(__N64__)
+volatile uint8_t g_rectSolidFastMode =
+#if defined(FAKE08_RECT_SOLID_FAST_OFF)
+    2;
+#else
+    1;
+#endif
+#else
+constexpr uint8_t g_rectSolidFastMode = 1;
+#endif
+
+#if defined(__N64__)
+volatile uint8_t g_lineDirectFastMode =
+#if defined(FAKE08_LINE_DIRECT_FAST_OFF)
+    2;
+#else
+    1;
+#endif
+#else
+constexpr uint8_t g_lineDirectFastMode = 1;
+#endif
+
+#if defined(FAKE08_GFX_CPU_CMDS)
+#if defined(__N64__)
+volatile uint8_t g_cpuCommandDefaultMode =
+#if defined(FAKE08_GFX_CPU_CMDS_OFF)
+    2;
+#else
+    1;
+#endif
+#else
+constexpr uint8_t g_cpuCommandDefaultMode = 2;
+#endif
+#endif
+
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+#if defined(__N64__)
+volatile uint8_t g_spriteBatchDefaultMode =
+#if defined(FAKE08_GFX_SPRITE_BATCH_OFF)
+	2;
+#else
+	1;
+#endif
+#else
+constexpr uint8_t g_spriteBatchDefaultMode = 2;
+#endif
+#endif
+
+#if defined(__N64__)
+volatile uint8_t g_mapTileKernelDefaultMode =
+#if defined(FAKE08_MAP_TILE_KERNEL_OFF)
+	2;
+#else
+	1;
+#endif
+#else
+constexpr uint8_t g_mapTileKernelDefaultMode = 1;
+#endif
+
+#if defined(__N64__)
+volatile uint8_t g_mapPhasedTileKernelDefaultMode =
+#if defined(FAKE08_MAP_PHASED_TILE_OFF)
+	2;
+#else
+	1;
+#endif
+#else
+constexpr uint8_t g_mapPhasedTileKernelDefaultMode = 1;
+#endif
+
+#if defined(__N64__)
+volatile uint8_t g_mapDirectReadDefaultMode =
+#if defined(FAKE08_MAP_DIRECT_READ_OFF)
+	2;
+#else
+	1;
+#endif
+#else
+constexpr uint8_t g_mapDirectReadDefaultMode = 1;
+#endif
+
+static bool picoRangesOverlap(int address, int length,
+                              int regionAddress, int regionLength) {
+	if (length <= 0 || regionLength <= 0) return false;
+	const int64_t end = (int64_t)address + (int64_t)length;
+	const int64_t regionEnd = (int64_t)regionAddress + regionLength;
+	return (int64_t)address < regionEnd && end > regionAddress;
+}
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+enum CensusOp : uint8_t {
+	CensusCls,
+	CensusPset,
+	CensusHLine,
+	CensusVLine,
+	CensusDLine,
+	CensusRectFill,
+	CensusBlit,
+	CensusOpCount,
+};
+
+enum CensusBarrier : uint8_t {
+	CensusBarrierFrame,
+	CensusBarrierPget,
+	CensusBarrierMemoryRead,
+	CensusBarrierFramebufferWrite,
+	CensusBarrierSourceWrite,
+	CensusBarrierMapping,
+	CensusBarrierUnsupported,
+	CensusBarrierCount,
+};
+
+enum CensusFallback : uint8_t {
+	CensusFallbackText,
+	CensusFallbackStretch,
+	CensusFallbackShape,
+	CensusFallbackTline,
+	CensusFallbackAlias,
+	CensusFallbackCount,
+};
+
+enum CensusStateDomain : uint8_t {
+	CensusStateFill = 1,
+	CensusStateBlit = 2,
+	CensusStateAll = CensusStateFill | CensusStateBlit,
+};
+
+struct CensusOpStats {
+	uint32_t calls;
+	uint32_t eligible;
+	uint64_t pixels;
+	uint64_t eligiblePixels;
+	uint32_t bytes;
+};
+
+struct CensusFallbackStats {
+	uint32_t calls;
+	uint64_t pixels;
+};
+
+struct CensusQueue {
+	uint32_t bytes;
+	uint32_t commands;
+	uint32_t highWater;
+	uint32_t fullFlushes;
+};
+
+struct GraphicsCommandCensus {
+	CensusOpStats ops[CensusOpCount];
+	uint32_t barriers[CensusBarrierCount];
+	uint32_t forcedBarriers[CensusBarrierCount];
+	uint32_t barrierCommands;
+	uint32_t barrierBytes;
+	uint32_t batchHistogram[257];
+	uint32_t batches;
+	uint32_t batchedCommands;
+	uint32_t commandsInBatches16;
+	uint32_t commandsInBatches32;
+	uint32_t frames;
+	uint32_t framesWithoutMidBarrier;
+	uint32_t midBarriersThisFrame;
+	uint32_t unsupportedCalls;
+	CensusFallbackStats fallbacks[CensusFallbackCount];
+	uint32_t submitStateChanges;
+	uint32_t rasterStateChanges;
+	uint32_t stateRecords;
+	uint32_t stateBytes;
+	uint32_t clsDroppedCommands;
+	uint32_t psetMergeCandidates;
+	uint32_t rectMergeCandidates;
+	uint32_t sourceAliases;
+	uint32_t pendingBlits;
+	uint8_t dirtyState;
+	uint32_t materialGeneration;
+	CensusQueue queues[3];
+	bool lastValid;
+	CensusOp lastOp;
+	int lastX1, lastY1, lastX2, lastY2;
+	uint32_t lastMaterialGeneration;
+};
+
+static GraphicsCommandCensus g_commandCensus;
+static constexpr uint32_t kCensusQueueCapacity[3] = { 1024, 2048, 4096 };
+static constexpr uint32_t kCensusOpBytes[CensusOpCount] = {
+	8, 8, 8, 8, 8, 8, 16
+};
+
+static uint32_t censusClampPixels(uint64_t pixels) {
+	return pixels > UINT32_MAX ? UINT32_MAX : (uint32_t)pixels;
+}
+
+static uint64_t censusMagnitude(int64_t value) {
+	return value < 0 ? (uint64_t)-value : (uint64_t)value;
+}
+
+static uint32_t censusArea(int64_t width, int64_t height) {
+	if (width <= 0 || height <= 0) return 0;
+	return censusClampPixels((uint64_t)width * (uint64_t)height);
+}
+
+static void censusReset() {
+	memset(&g_commandCensus, 0, sizeof(g_commandCensus));
+	g_commandCensus.dirtyState = CensusStateAll;
+}
+
+static uint32_t censusBatchPercentile(unsigned numerator,
+                                      unsigned denominator) {
+	if (g_commandCensus.batches == 0) return 0;
+	uint32_t target = (g_commandCensus.batches * numerator + denominator - 1)
+	                / denominator;
+	uint32_t seen = 0;
+	for (uint32_t commands = 0; commands < 257; ++commands) {
+		seen += g_commandCensus.batchHistogram[commands];
+		if (seen >= target) return commands;
+	}
+	return 256;
+}
+
+static void censusRecordBatch(uint32_t commands) {
+	if (commands == 0) return;
+	++g_commandCensus.batchHistogram[commands < 256 ? commands : 256];
+	++g_commandCensus.batches;
+	g_commandCensus.batchedCommands += commands;
+	if (commands >= 16) g_commandCensus.commandsInBatches16 += commands;
+	if (commands >= 32) g_commandCensus.commandsInBatches32 += commands;
+}
+
+static void censusClearPending() {
+	for (CensusQueue &queue : g_commandCensus.queues) {
+		queue.bytes = 0;
+		queue.commands = 0;
+	}
+	g_commandCensus.pendingBlits = 0;
+	g_commandCensus.lastValid = false;
+	g_commandCensus.dirtyState = CensusStateAll;
+}
+
+static void censusBarrier(CensusBarrier reason) {
+	++g_commandCensus.barriers[reason];
+	CensusQueue const &primary = g_commandCensus.queues[2];
+	if (primary.commands != 0) {
+		++g_commandCensus.forcedBarriers[reason];
+		g_commandCensus.barrierCommands += primary.commands;
+		g_commandCensus.barrierBytes += primary.bytes;
+		censusRecordBatch(primary.commands);
+		if (reason != CensusBarrierFrame)
+			++g_commandCensus.midBarriersThisFrame;
+	}
+	censusClearPending();
+}
+
+static void censusMarkSubmitState() {
+	++g_commandCensus.submitStateChanges;
+}
+
+static void censusMarkRasterState(uint8_t domains) {
+	++g_commandCensus.rasterStateChanges;
+	g_commandCensus.dirtyState |= domains;
+	++g_commandCensus.materialGeneration;
+}
+
+static void censusAddBytes(uint32_t bytes, CensusOp op) {
+	for (int i = 0; i < 3; ++i) {
+		CensusQueue &queue = g_commandCensus.queues[i];
+		if (queue.commands != 0 && queue.bytes + bytes > kCensusQueueCapacity[i]) {
+			++queue.fullFlushes;
+			if (i == 2) {
+				censusRecordBatch(queue.commands);
+				g_commandCensus.pendingBlits = 0;
+				g_commandCensus.lastValid = false;
+				g_commandCensus.dirtyState = CensusStateAll;
+			}
+			queue.bytes = 0;
+			queue.commands = 0;
+		}
+		queue.bytes += bytes;
+		++queue.commands;
+		queue.highWater = max(queue.highWater, queue.bytes);
+	}
+	if (op == CensusBlit) ++g_commandCensus.pendingBlits;
+}
+
+static void censusCommand(CensusOp op, bool eligible, uint32_t pixels,
+	                      int x1, int y1, int x2, int y2) {
+	CensusOpStats &stats = g_commandCensus.ops[op];
+	++stats.calls;
+	stats.pixels += pixels;
+	if (!eligible) {
+		if (op == CensusBlit) {
+			++g_commandCensus.sourceAliases;
+			++g_commandCensus.fallbacks[CensusFallbackAlias].calls;
+			g_commandCensus.fallbacks[CensusFallbackAlias].pixels += pixels;
+		}
+		censusBarrier(CensusBarrierUnsupported);
+		return;
+	}
+	++stats.eligible;
+	stats.eligiblePixels += pixels;
+
+	if (op == CensusCls) {
+		g_commandCensus.clsDroppedCommands +=
+			g_commandCensus.queues[2].commands;
+		for (CensusQueue &queue : g_commandCensus.queues) {
+			queue.bytes = 0;
+			queue.commands = 0;
+		}
+		g_commandCensus.pendingBlits = 0;
+		g_commandCensus.lastValid = false;
+		g_commandCensus.dirtyState = CensusStateAll;
+	}
+
+	uint8_t const requiredState = op == CensusBlit ? CensusStateBlit
+	                            : op == CensusCls ? 0 : CensusStateFill;
+	uint32_t stateBytes = 0;
+	if (g_commandCensus.dirtyState & requiredState) {
+		// Fill material is pen + two mapped colors + pattern + masks. A blit
+		// needs the complete 16-entry mapped/transparency palette.
+		stateBytes = requiredState == CensusStateBlit ? 24 : 12;
+		++g_commandCensus.stateRecords;
+		g_commandCensus.stateBytes += stateBytes;
+		g_commandCensus.dirtyState &= ~requiredState;
+	}
+
+	if (g_commandCensus.lastValid &&
+	    g_commandCensus.lastMaterialGeneration ==
+	        g_commandCensus.materialGeneration) {
+		if (op == CensusPset && g_commandCensus.lastOp == CensusPset &&
+		    y1 == g_commandCensus.lastY1 &&
+		    x1 == g_commandCensus.lastX2 + 1)
+			++g_commandCensus.psetMergeCandidates;
+		if (op == CensusRectFill &&
+		    g_commandCensus.lastOp == CensusRectFill) {
+			bool const horizontal = y1 == g_commandCensus.lastY1 &&
+				y2 == g_commandCensus.lastY2 &&
+				x1 <= g_commandCensus.lastX2 + 1 &&
+				x2 >= g_commandCensus.lastX1 - 1;
+			bool const vertical = x1 == g_commandCensus.lastX1 &&
+				x2 == g_commandCensus.lastX2 &&
+				y1 <= g_commandCensus.lastY2 + 1 &&
+				y2 >= g_commandCensus.lastY1 - 1;
+			if (horizontal || vertical)
+				++g_commandCensus.rectMergeCandidates;
+		}
+	}
+
+	uint32_t const bytes = kCensusOpBytes[op] + stateBytes;
+	stats.bytes += bytes;
+	censusAddBytes(bytes, op);
+	g_commandCensus.lastValid = true;
+	g_commandCensus.lastOp = op;
+	g_commandCensus.lastX1 = x1;
+	g_commandCensus.lastY1 = y1;
+	g_commandCensus.lastX2 = x2;
+	g_commandCensus.lastY2 = y2;
+	g_commandCensus.lastMaterialGeneration =
+		g_commandCensus.materialGeneration;
+}
+
+static void censusUnsupported(CensusFallback kind, uint32_t pixels) {
+	++g_commandCensus.unsupportedCalls;
+	++g_commandCensus.fallbacks[kind].calls;
+	g_commandCensus.fallbacks[kind].pixels += pixels;
+	censusBarrier(CensusBarrierUnsupported);
+}
+
+static void censusDump() {
+	uint32_t commandCalls = 0, eligible = 0, bytes = 0;
+	uint64_t eligiblePixels = 0, fallbackPixels = 0;
+	for (CensusOpStats const &op : g_commandCensus.ops) {
+		commandCalls += op.calls;
+		eligible += op.eligible;
+		bytes += op.bytes;
+		eligiblePixels += op.eligiblePixels;
+	}
+	for (CensusFallbackStats const &fallback : g_commandCensus.fallbacks)
+		fallbackPixels += fallback.pixels;
+	uint32_t const stage1 = g_commandCensus.ops[CensusCls].eligible +
+		g_commandCensus.ops[CensusPset].eligible +
+		g_commandCensus.ops[CensusHLine].eligible +
+		g_commandCensus.ops[CensusVLine].eligible +
+		g_commandCensus.ops[CensusRectFill].eligible;
+	uint32_t const noMidPct = g_commandCensus.frames == 0 ? 0 :
+		(100 * g_commandCensus.framesWithoutMidBarrier) /
+		g_commandCensus.frames;
+	uint32_t const batch16Pct = g_commandCensus.batchedCommands == 0 ? 0 :
+		(100 * g_commandCensus.commandsInBatches16) /
+		g_commandCensus.batchedCommands;
+	uint32_t const batch32Pct = g_commandCensus.batchedCommands == 0 ? 0 :
+		(100 * g_commandCensus.commandsInBatches32) /
+		g_commandCensus.batchedCommands;
+	uint64_t const allPixels = eligiblePixels + fallbackPixels;
+	uint32_t const eligiblePixelPct = allPixels == 0 ? 0 :
+		(uint32_t)(100 * eligiblePixels / allPixels);
+
+	Logger_Write(
+		"gfxcmd census: frames=%lu calls=%lu eligible=%lu stage1=%lu "
+		"pixels=%llu/%llu(%lu%%) bytes=%lu batches=%lu p10=%lu median=%lu "
+		"batch16=%lu%% batch32=%lu%% no_mid=%lu%%\n",
+		(unsigned long)g_commandCensus.frames,
+		(unsigned long)(commandCalls + g_commandCensus.unsupportedCalls),
+		(unsigned long)eligible, (unsigned long)stage1,
+		(unsigned long long)eligiblePixels, (unsigned long long)allPixels,
+		(unsigned long)eligiblePixelPct, (unsigned long)bytes,
+		(unsigned long)g_commandCensus.batches,
+		(unsigned long)censusBatchPercentile(1, 10),
+		(unsigned long)censusBatchPercentile(1, 2),
+		(unsigned long)batch16Pct, (unsigned long)batch32Pct,
+		(unsigned long)noMidPct);
+	Logger_Write(
+		"gfxcmd ops: cls=%lu/%lu pset=%lu/%lu hline=%lu/%lu "
+		"vline=%lu/%lu dline=%lu/%lu rectfill=%lu/%lu blit=%lu/%lu "
+		"fallback=%lu\n",
+		(unsigned long)g_commandCensus.ops[CensusCls].calls,
+		(unsigned long)g_commandCensus.ops[CensusCls].eligible,
+		(unsigned long)g_commandCensus.ops[CensusPset].calls,
+		(unsigned long)g_commandCensus.ops[CensusPset].eligible,
+		(unsigned long)g_commandCensus.ops[CensusHLine].calls,
+		(unsigned long)g_commandCensus.ops[CensusHLine].eligible,
+		(unsigned long)g_commandCensus.ops[CensusVLine].calls,
+		(unsigned long)g_commandCensus.ops[CensusVLine].eligible,
+		(unsigned long)g_commandCensus.ops[CensusDLine].calls,
+		(unsigned long)g_commandCensus.ops[CensusDLine].eligible,
+		(unsigned long)g_commandCensus.ops[CensusRectFill].calls,
+		(unsigned long)g_commandCensus.ops[CensusRectFill].eligible,
+		(unsigned long)g_commandCensus.ops[CensusBlit].calls,
+		(unsigned long)g_commandCensus.ops[CensusBlit].eligible,
+		(unsigned long)g_commandCensus.unsupportedCalls);
+	Logger_Write(
+		"gfxcmd fallbacks: text=%lu/%llu stretch=%lu/%llu shape=%lu/%llu "
+		"tline=%lu/%llu alias=%lu/%llu\n",
+		(unsigned long)g_commandCensus.fallbacks[CensusFallbackText].calls,
+		(unsigned long long)g_commandCensus.fallbacks[CensusFallbackText].pixels,
+		(unsigned long)g_commandCensus.fallbacks[CensusFallbackStretch].calls,
+		(unsigned long long)g_commandCensus.fallbacks[CensusFallbackStretch].pixels,
+		(unsigned long)g_commandCensus.fallbacks[CensusFallbackShape].calls,
+		(unsigned long long)g_commandCensus.fallbacks[CensusFallbackShape].pixels,
+		(unsigned long)g_commandCensus.fallbacks[CensusFallbackTline].calls,
+		(unsigned long long)g_commandCensus.fallbacks[CensusFallbackTline].pixels,
+		(unsigned long)g_commandCensus.fallbacks[CensusFallbackAlias].calls,
+		(unsigned long long)g_commandCensus.fallbacks[CensusFallbackAlias].pixels);
+	Logger_Write(
+		"gfxcmd barriers: frame=%lu/%lu pget=%lu/%lu memread=%lu/%lu "
+		"fbwrite=%lu/%lu sourcewrite=%lu/%lu mapping=%lu/%lu "
+		"fallback=%lu/%lu forced_cmds=%lu forced_bytes=%lu\n",
+		(unsigned long)g_commandCensus.barriers[CensusBarrierFrame],
+		(unsigned long)g_commandCensus.forcedBarriers[CensusBarrierFrame],
+		(unsigned long)g_commandCensus.barriers[CensusBarrierPget],
+		(unsigned long)g_commandCensus.forcedBarriers[CensusBarrierPget],
+		(unsigned long)g_commandCensus.barriers[CensusBarrierMemoryRead],
+		(unsigned long)g_commandCensus.forcedBarriers[CensusBarrierMemoryRead],
+		(unsigned long)g_commandCensus.barriers[CensusBarrierFramebufferWrite],
+		(unsigned long)g_commandCensus.forcedBarriers[CensusBarrierFramebufferWrite],
+		(unsigned long)g_commandCensus.barriers[CensusBarrierSourceWrite],
+		(unsigned long)g_commandCensus.forcedBarriers[CensusBarrierSourceWrite],
+		(unsigned long)g_commandCensus.barriers[CensusBarrierMapping],
+		(unsigned long)g_commandCensus.forcedBarriers[CensusBarrierMapping],
+		(unsigned long)g_commandCensus.barriers[CensusBarrierUnsupported],
+		(unsigned long)g_commandCensus.forcedBarriers[CensusBarrierUnsupported],
+		(unsigned long)g_commandCensus.barrierCommands,
+		(unsigned long)g_commandCensus.barrierBytes);
+	Logger_Write(
+		"gfxcmd queues: q1_full=%lu q1_hi=%lu q2_full=%lu q2_hi=%lu "
+		"q4_full=%lu q4_hi=%lu state=%lu/%lu submit_state=%lu "
+		"raster_state=%lu cls_drop=%lu pset_merge=%lu rect_merge=%lu "
+		"source_alias=%lu\n",
+		(unsigned long)g_commandCensus.queues[0].fullFlushes,
+		(unsigned long)g_commandCensus.queues[0].highWater,
+		(unsigned long)g_commandCensus.queues[1].fullFlushes,
+		(unsigned long)g_commandCensus.queues[1].highWater,
+		(unsigned long)g_commandCensus.queues[2].fullFlushes,
+		(unsigned long)g_commandCensus.queues[2].highWater,
+		(unsigned long)g_commandCensus.stateRecords,
+		(unsigned long)g_commandCensus.stateBytes,
+		(unsigned long)g_commandCensus.submitStateChanges,
+		(unsigned long)g_commandCensus.rasterStateChanges,
+		(unsigned long)g_commandCensus.clsDroppedCommands,
+		(unsigned long)g_commandCensus.psetMergeCandidates,
+		(unsigned long)g_commandCensus.rectMergeCandidates,
+		(unsigned long)g_commandCensus.sourceAliases);
+}
+#endif
+}
 
 //call initialize to make sure defaults are correct
 Graphics::Graphics(std::string fontdata, PicoRam* memory) {
 	_memory = memory;
+
+#if defined(FAKE08_GFX_CPU_CMDS)
+	_cpuCommandsEnabled = g_cpuCommandDefaultMode == 1;
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	_spriteBatchEnabled = g_spriteBatchDefaultMode == 1;
+#endif
+#endif
+	_mapTileKernelEnabled = g_mapTileKernelDefaultMode == 1;
+	_mapPhasedTileKernelEnabled = g_mapPhasedTileKernelDefaultMode == 1;
+	_mapDirectReadEnabled = g_mapDirectReadDefaultMode == 1;
 
 	_mapGeometry.key = -1;
 
@@ -33,12 +532,16 @@ Graphics::Graphics(std::string fontdata, PicoRam* memory) {
 	clip();
 	pal();
 	color();
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusReset();
+#endif
 }
 
 // Upper memory mapping: 0x80->0x8000, 0xA0->0xA000, 0xC0->0xC000, 0xE0->0xE000
 // Mapping values are in 256-byte increments, userData starts at 0x8000
 // offset = (mapping << 8) - 0x8000 = (mapping - 0x80) << 8
-uint8_t* Graphics::GetP8FrameBuffer(){
+uint8_t* Graphics::GetP8FrameBufferRaw(){
 	uint8_t mapping = _memory->hwState.screenDataMemMapping;
 	if (mapping == 0) {
 		return _memory->spriteSheetData;
@@ -52,8 +555,27 @@ uint8_t* Graphics::GetP8FrameBuffer(){
 	return _memory->screenBuffer;
 }
 
+uint8_t* Graphics::GetP8FrameBuffer(){
+#if defined(FAKE08_GFX_CPU_CMDS)
+	flushCpuCommands();
+#endif
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+	n64_graphics_rsp_sync_for_cpu();
+#endif
+	return GetP8FrameBufferRaw();
+}
+
 uint8_t* Graphics::GetP8SpriteSheetBuffer(){
 	uint8_t mapping = _memory->hwState.spriteSheetMemMapping;
+#if defined(FAKE08_GFX_CPU_CMDS)
+	int const sourceBase = mapping == 0 ? 0 : mapping == 0x60 ? 0x6000
+	                     : mapping >= 0x80 ? (int)mapping << 8 : 0;
+	cpuCommandMemoryRead(sourceBase, 0x2000);
+#endif
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+	if (mapping == 0x60)
+		n64_graphics_rsp_sync_for_cpu();
+#endif
 	if (mapping == 0) {
 		return _memory->spriteSheetData;
 	} else if (mapping == 0x60) {
@@ -68,6 +590,290 @@ uint8_t* Graphics::GetP8SpriteSheetBuffer(){
 uint8_t* Graphics::GetScreenPaletteMap(){
 	return _memory->drawState.screenPaletteMap;
 }
+
+uint32_t Graphics::classifyMemoryRange(int address, int length) const {
+	if (length <= 0) return GraphicsMemoryNone;
+
+	auto mappedBase = [](uint8_t mapping, int ordinaryBase) {
+		if (mapping == 0x00) return 0x0000;
+		if (mapping == 0x60) return 0x6000;
+		if (mapping >= 0x80) return (int)mapping << 8;
+		return ordinaryBase;
+	};
+
+	uint32_t regions = GraphicsMemoryNone;
+	int const framebuffer = mappedBase(
+		_memory->hwState.screenDataMemMapping, 0x6000);
+	int const spriteSource = mappedBase(
+		_memory->hwState.spriteSheetMemMapping, 0x0000);
+	if (picoRangesOverlap(address, length, framebuffer, 0x2000))
+		regions |= GraphicsMemoryFramebuffer;
+	if (picoRangesOverlap(address, length, spriteSource, 0x2000))
+		regions |= GraphicsMemorySpriteSource;
+
+	// Submission-only state is consumed while normalizing commands. Raster
+	// state must be serialized for replay. Keep screen palette separate: it is
+	// consumed by Host::drawFrame after all commands have materialized pixels.
+	if (picoRangesOverlap(address, length, 0x5f20, 0x11) ||
+	    picoRangesOverlap(address, length, 0x5f35, 0x0b))
+		regions |= GraphicsMemorySubmitState;
+	if (picoRangesOverlap(address, length, 0x5f00, 0x10) ||
+	    picoRangesOverlap(address, length, 0x5f25, 0x01) ||
+	    picoRangesOverlap(address, length, 0x5f31, 0x04) ||
+	    picoRangesOverlap(address, length, 0x5f5e, 0x01))
+		regions |= GraphicsMemoryRasterState;
+	if (picoRangesOverlap(address, length, 0x5f10, 0x10))
+		regions |= GraphicsMemoryScreenPalette;
+	if (picoRangesOverlap(address, length, 0x5f54, 0x02))
+		regions |= GraphicsMemoryMapping;
+	return regions;
+}
+
+#if defined(FAKE08_GFX_CPU_CMDS)
+bool Graphics::cpuSolidMaterial(uint8_t &mappedColor) const {
+	if (!_cpuCommandsEnabled || _cpuCommandReplay ||
+	    _memory->hwState.colorBitmask != 0xff ||
+	    _memory->drawState.fillPattern[0] != 0 ||
+	    _memory->drawState.fillPattern[1] != 0)
+		return false;
+	mappedColor = _memory->drawState.drawPaletteMap[
+		_memory->drawState.color & 0x0f] & 0x0f;
+	return true;
+}
+
+bool Graphics::cpuQueueCommand(CpuCommandType type, int x1, int y1,
+	                            int x2, int y2, uint8_t color) {
+	if (x1 < -32768 || x1 > 32767 || y1 < -32768 || y1 > 32767 ||
+	    x2 < -32768 || x2 > 32767 || y2 < -32768 || y2 > 32767)
+		return false;
+	if (_cpuCommandCount == kCpuCommandCapacity)
+		flushCpuCommands();
+	CpuCommand &command = _cpuCommands[_cpuCommandCount++];
+	command.x1 = (int16_t)x1;
+	command.y1 = (int16_t)y1;
+	command.x2 = (int16_t)x2;
+	command.y2 = (int16_t)y2;
+	command.type = type;
+	command.color = color & 0x0f;
+	return true;
+}
+
+bool Graphics::cpuQueueSolid(CpuCommandType type, int x1, int y1,
+	                          int x2, int y2) {
+	uint8_t color;
+	return cpuSolidMaterial(color) &&
+	       cpuQueueCommand(type, x1, y1, x2, y2, color);
+}
+
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+bool Graphics::cpuQueueSprite(int sprite, int x, int y) {
+	if (!_spriteBatchEnabled || _spriteBatchReplay ||
+	    sprite < -32768 || sprite > 32767 ||
+	    x < -32768 || x > 32767 || y < -32768 || y > 32767)
+		return false;
+	// Keep the submission footprint bounded to six cache lines. A larger queue
+	// extends the phase but starts displacing the VM state it is meant to keep
+	// hot; the typed trace ceiling test selected 32 as the conservative chunk.
+	if (_spriteCommandCount == 32) flushSpriteCommands();
+	SpriteBatchItem &item = _spriteCommands[_spriteCommandCount++];
+	item.sprite = (int16_t)sprite;
+	item.x = (int16_t)x;
+	item.y = (int16_t)y;
+	return true;
+}
+
+void Graphics::flushSpriteCommands() {
+	if (_spriteCommandCount == 0 || _spriteBatchReplay) return;
+	_spriteBatchReplay = true;
+	for (unsigned i = 0; i < _spriteCommandCount; ++i) {
+		SpriteBatchItem const &item = _spriteCommands[i];
+		spr(item.sprite, item.x, item.y,
+		    fix32(1), fix32(1), false, false);
+	}
+	_spriteCommandCount = 0;
+	_spriteBatchReplay = false;
+}
+#endif
+
+void Graphics::cpuQueueCls(uint8_t color) {
+	// CLS overwrites every pixel in the active destination, so all older
+	// deferred pixel work is dead. Observation/mapping barriers have already
+	// materialized work that could not legally be discarded.
+	_cpuCommandCount = 0;
+	cpuQueueCommand(CpuCommandCls, 0, 0, 127, 127, color);
+}
+
+void Graphics::cpuReplaySolidHLine(uint8_t *screen, int x1, int x2,
+	                                int y, uint8_t color) {
+	if (x1 > x2) std::swap(x1, x2);
+	uint8_t *const row = screen + (y << 6);
+	if (x1 == x2) {
+		uint8_t &pixel = row[x1 >> 1];
+		pixel = (x1 & 1) ? (uint8_t)((pixel & 0x0f) | (color << 4))
+		                 : (uint8_t)((pixel & 0xf0) | color);
+		return;
+	}
+	if (x1 & 1) {
+		uint8_t &pixel = row[x1 >> 1];
+		pixel = (uint8_t)((pixel & 0x0f) | (color << 4));
+		++x1;
+	}
+	if ((x2 & 1) == 0) {
+		uint8_t &pixel = row[x2 >> 1];
+		pixel = (uint8_t)((pixel & 0xf0) | color);
+		--x2;
+	}
+	if (x1 <= x2)
+		memset(row + (x1 >> 1), color * 0x11, (size_t)(x2 - x1 + 1) >> 1);
+}
+
+void Graphics::cpuReplaySolidVLine(uint8_t *screen, int y1, int y2,
+	                                int x, uint8_t color) {
+	if (y1 > y2) std::swap(y1, y2);
+	uint8_t const keepMask = (x & 1) ? 0x0f : 0xf0;
+	uint8_t const nibble = (x & 1) ? (uint8_t)(color << 4) : color;
+	for (int y = y1; y <= y2; ++y) {
+		uint8_t &pixel = screen[(y << 6) | (x >> 1)];
+		pixel = (uint8_t)((pixel & keepMask) | nibble);
+	}
+}
+
+void Graphics::flushCpuCommands() {
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	flushSpriteCommands();
+#endif
+	if (_cpuCommandCount == 0 || _cpuCommandReplay) return;
+	_cpuCommandReplay = true;
+	uint8_t *const screen = GetP8FrameBufferRaw();
+	for (unsigned i = 0; i < _cpuCommandCount; ++i) {
+		CpuCommand const &command = _cpuCommands[i];
+		switch ((CpuCommandType)command.type) {
+		case CpuCommandCls:
+			memset(screen, command.color * 0x11, 0x2000);
+			break;
+		case CpuCommandPset:
+			cpuReplaySolidHLine(screen, command.x1, command.x1,
+			                        command.y1, command.color);
+			break;
+		case CpuCommandHLine:
+			cpuReplaySolidHLine(screen, command.x1, command.x2,
+			                        command.y1, command.color);
+			break;
+		case CpuCommandVLine:
+			cpuReplaySolidVLine(screen, command.y1, command.y2,
+			                        command.x1, command.color);
+			break;
+		case CpuCommandLine: {
+			int x = command.x1, y = command.y1;
+			int const xEnd = command.x2, yEnd = command.y2;
+			int const dx = abs(xEnd - x), sx = x < xEnd ? 1 : -1;
+			int const dy = -abs(yEnd - y), sy = y < yEnd ? 1 : -1;
+			int err = dx + dy;
+			for (;;) {
+				cpuReplaySolidHLine(screen, x, x, y, command.color);
+				if (x == xEnd && y == yEnd) break;
+				int const e2 = err * 2;
+				if (e2 >= dy) { err += dy; x += sx; }
+				if (e2 <= dx) { err += dx; y += sy; }
+			}
+			break;
+		}
+		case CpuCommandRectFill:
+			for (int y = command.y1; y <= command.y2; ++y)
+				cpuReplaySolidHLine(screen, command.x1, command.x2,
+				                        y, command.color);
+			break;
+		}
+	}
+	_cpuCommandCount = 0;
+	_cpuCommandReplay = false;
+}
+
+void Graphics::discardCpuCommands() {
+	_cpuCommandCount = 0;
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	_spriteCommandCount = 0;
+#endif
+}
+
+void Graphics::cpuCommandMemoryRead(int address, int length) {
+	if (classifyMemoryRange(address, length) & GraphicsMemoryFramebuffer)
+		flushCpuCommands();
+}
+
+void Graphics::cpuCommandMemoryWrite(int address, int length) {
+	uint32_t const regions = classifyMemoryRange(address, length);
+	uint32_t flushRegions = GraphicsMemoryFramebuffer | GraphicsMemoryMapping;
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	if (_spriteBatchEnabled)
+		flushRegions |= GraphicsMemorySpriteSource |
+		                GraphicsMemorySubmitState |
+		                GraphicsMemoryRasterState;
+#endif
+	if (regions & flushRegions)
+		flushCpuCommands();
+}
+
+void Graphics::setCpuCommandsEnabled(bool enabled) {
+	if (_cpuCommandsEnabled == enabled) return;
+	flushCpuCommands();
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	if (enabled) _spriteBatchEnabled = false;
+#endif
+	_cpuCommandsEnabled = enabled;
+}
+
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+void Graphics::setSpriteBatchEnabled(bool enabled) {
+	if (_spriteBatchEnabled == enabled) return;
+	flushCpuCommands();
+	if (enabled) _cpuCommandsEnabled = false;
+	_spriteBatchEnabled = enabled;
+}
+#endif
+#endif
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+void Graphics::n64CommandCensusMemoryRead(int address, int length) {
+	uint32_t const regions = classifyMemoryRange(address, length);
+	if (regions & GraphicsMemoryFramebuffer)
+		censusBarrier(CensusBarrierMemoryRead);
+}
+
+void Graphics::n64CommandCensusMemoryWrite(int address, int length) {
+	uint32_t const regions = classifyMemoryRange(address, length);
+	if (regions & GraphicsMemoryMapping) {
+		censusBarrier(CensusBarrierMapping);
+	} else if (regions & GraphicsMemoryFramebuffer) {
+		censusBarrier(CensusBarrierFramebufferWrite);
+	} else if ((regions & GraphicsMemorySpriteSource) &&
+	           g_commandCensus.pendingBlits != 0) {
+		censusBarrier(CensusBarrierSourceWrite);
+	}
+	if (regions & GraphicsMemorySubmitState)
+		censusMarkSubmitState();
+	if (regions & GraphicsMemoryRasterState)
+		censusMarkRasterState(CensusStateAll);
+}
+
+void Graphics::n64CommandCensusEndFrame() {
+	censusBarrier(CensusBarrierFrame);
+	++g_commandCensus.frames;
+	if (g_commandCensus.midBarriersThisFrame == 0)
+		++g_commandCensus.framesWithoutMidBarrier;
+	g_commandCensus.midBarriersThisFrame = 0;
+#if defined(FAKE08_GFX_CMD_CENSUS_DUMP_FRAMES)
+	constexpr uint32_t kDumpFrames = FAKE08_GFX_CMD_CENSUS_DUMP_FRAMES;
+#else
+	constexpr uint32_t kDumpFrames = 128;
+#endif
+	static_assert(kDumpFrames > 0, "graphics census cadence must be positive");
+	if (g_commandCensus.frames >= kDumpFrames) {
+		censusDump();
+		censusReset();
+	}
+}
+#endif
 
 #if defined(__N64__) && defined(FAKE08_LUA_GFX_ICACHE_PAD)
 // Sweep only the blitters' VR4300 I-cache color. The equal-and-opposite tail
@@ -103,7 +909,6 @@ void Graphics::copySpriteToScreen(
 
 	auto &drawState = _memory->drawState;
 	auto &hwState = _memory->hwState;
-	uint8_t *screenBuffer = GetP8FrameBuffer();
 	
 	const uint8_t writeMask = hwState.colorBitmask & 15;
 	const uint8_t readMask = hwState.colorBitmask >> 4;
@@ -205,6 +1010,38 @@ void Graphics::copySpriteToScreen(
 	const int fbase = spr_x + spr_w - 1 + scr_x;
 	const int dxStart = scr_x + x0;
 	const int dxEnd = scr_x + x1;
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	uint8_t *const censusFramebuffer = GetP8FrameBufferRaw();
+	uintptr_t const sourceBegin = (uintptr_t)spritebuffer;
+	uintptr_t const sourceEnd = sourceBegin + 0x2000;
+	uintptr_t const destBegin = (uintptr_t)censusFramebuffer;
+	uintptr_t const destEnd = destBegin + 0x2000;
+	bool const sourceAliasesDestination =
+		sourceBegin < destEnd && sourceEnd > destBegin;
+	censusCommand(CensusBlit, !sourceAliasesDestination,
+	              (uint32_t)(x1 - x0) * (uint32_t)(y1 - y0),
+	              dxStart, scr_y + y0, dxEnd - 1, scr_y + y1 - 1);
+#endif
+
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+	if (defaultBlit && _memory->hwState.screenDataMemMapping == 0x60 &&
+	    _memory->hwState.spriteSheetMemMapping == 0) {
+		const int sourceX = flip_x
+			? spr_x + spr_w - 1 - x0
+			: spr_x + x0;
+		const int sourceY = flip_y
+			? spr_y + spr_h - 1 - y0
+			: spr_y + y0;
+		n64_graphics_rsp_blit_sprite(spritebuffer, GetP8FrameBufferRaw(),
+		                             sourceX, sourceY,
+		                             dxStart, scr_y + y0,
+		                             x1 - x0, y1 - y0, flip_x, flip_y);
+		return;
+	}
+#endif
+
+	uint8_t *screenBuffer = GetP8FrameBuffer();
 
 	for (int y = y0; y < y1; y++) {
 		const int sy = flip_y ? (spr_y + spr_h - 1 - y) : (spr_y + y);
@@ -595,6 +1432,9 @@ int Graphics::clampYCoordToClip(int y) {
 
 void Graphics::_safeSetPixelFromPen(int x, int y) {
 	if (isWithinClip(x, y)){
+#if defined(FAKE08_GFX_CPU_CMDS)
+		if (cpuQueueSolid(CpuCommandPset, x, y, x, y)) return;
+#endif
 		_setPixelFromPen(x, y);
 	}
 }
@@ -683,8 +1523,30 @@ void Graphics::cls() {
 
 void Graphics::cls(uint8_t color) {
 	color = color & 15;
-	uint8_t val = color << 4 | color;
-	memset(GetP8FrameBuffer(), val, sizeof(_memory->screenBuffer));
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusCommand(CensusCls, true, 128u * 128u, 0, 0, 127, 127);
+#endif
+
+#if defined(FAKE08_GFX_CPU_CMDS)
+	bool const cpuQueued = _cpuCommandsEnabled && !_cpuCommandReplay;
+	if (cpuQueued) cpuQueueCls(color);
+#else
+	constexpr bool cpuQueued = false;
+#endif
+
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+	if (!cpuQueued && _memory->hwState.screenDataMemMapping == 0x60) {
+		n64_graphics_rsp_fill_rect(GetP8FrameBufferRaw(), 0, 0, 127, 127,
+		                           color);
+	} else
+#endif
+	{
+		if (!cpuQueued) {
+			uint8_t val = color << 4 | color;
+			memset(GetP8FrameBuffer(), val, sizeof(_memory->screenBuffer));
+		}
+	}
 
 	_memory->drawState.text_x = 0;
 	_memory->drawState.text_y = 0;
@@ -693,6 +1555,9 @@ void Graphics::cls(uint8_t color) {
 	_memory->drawState.clip_yb = 0;
 	_memory->drawState.clip_xe = 128;
 	_memory->drawState.clip_ye = 128;
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusMarkSubmitState();
+#endif
 }
 
 void Graphics::pset(int x, int y){
@@ -705,11 +1570,20 @@ void Graphics::pset(int x, int y, uint8_t col){
 	applyCameraToPoint(&x, &y);
 
 	if (isWithinClip(x, y)){
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+		censusCommand(CensusPset, true, 1, x, y, x, y);
+#endif
+#if defined(FAKE08_GFX_CPU_CMDS)
+		if (cpuQueueSolid(CpuCommandPset, x, y, x, y)) return;
+#endif
 		_setPixelFromPen(x, y);
 	}
 }
 
 uint8_t Graphics::pget(int x, int y){
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusBarrier(CensusBarrierPget);
+#endif
 	applyCameraToPoint(&x, &y);
 
 	if (isOnScreen(x, y)){
@@ -727,6 +1601,10 @@ uint8_t Graphics::color(uint8_t col){
 	uint8_t prev = _memory->drawState.color;
 
 	_memory->drawState.color = col;
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	if (prev != col) censusMarkRasterState(CensusStateFill);
+#endif
 
 	return prev;
 }
@@ -763,14 +1641,13 @@ void Graphics::line (int x1, int y1, int x2, int y2){
 void Graphics::_private_h_line(int x1, int x2, int y){
 	auto &drawState = _memory->drawState;
 	auto &hwState = _memory->hwState;
-	uint8_t * screenBuffer = GetP8FrameBuffer();
 
 	if (!(y >= drawState.clip_yb && y < drawState.clip_ye)) {
 		return;
 	}
 
 	if ((x1 < drawState.clip_xb && x2 < drawState.clip_xb) ||
-		(x1 > drawState.clip_xe && x2 > drawState.clip_xe)) {
+		(x1 >= drawState.clip_xe && x2 >= drawState.clip_xe)) {
 			return;
 	}
 
@@ -784,15 +1661,27 @@ void Graphics::_private_h_line(int x1, int x2, int y){
 		(int)drawState.clip_xb,
 		(int)drawState.clip_xe - 1);
 
+#if defined(FAKE08_GFX_CPU_CMDS)
+	if (cpuQueueSolid(CpuCommandHLine, minx, y, maxx, y)) return;
+#endif
+
 	bool canmemset = hwState.colorBitmask == 0xff && 
 		drawState.fillPattern[0] == 0 && 
 		drawState.fillPattern[1] == 0 &&
 		maxx - minx > 1;
 
 	if (canmemset) {
+		uint8_t color = getDrawPalMappedColor(drawState.color);
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+		if (_memory->hwState.screenDataMemMapping == 0x60) {
+			n64_graphics_rsp_fill_rect(GetP8FrameBufferRaw(), minx, y,
+			                           maxx, y, color);
+			return;
+		}
+#endif
+		uint8_t * screenBuffer = GetP8FrameBuffer();
 		//zepto 8 adapted otimized line draw with memset
 		uint8_t *p = screenBuffer + (y*64);
-        uint8_t color = getDrawPalMappedColor(drawState.color);
 
         if (minx & 1)
         {
@@ -820,14 +1709,13 @@ void Graphics::_private_h_line(int x1, int x2, int y){
 void Graphics::_private_v_line (int y1, int y2, int x){
 	auto &drawState = _memory->drawState;
 	auto &hwState = _memory->hwState;
-	uint8_t * screenBuffer = GetP8FrameBuffer();
 
 	if (!(x >= drawState.clip_xb && x < drawState.clip_xe)) {
 		return;
 	}
 
 	if ((y1 < drawState.clip_yb && y2 < drawState.clip_yb) ||
-		(y1 > drawState.clip_ye && y2 > drawState.clip_ye)) {
+		(y1 >= drawState.clip_ye && y2 >= drawState.clip_ye)) {
 			return;
 	}
 
@@ -840,6 +1728,12 @@ void Graphics::_private_v_line (int y1, int y2, int x){
 		std::min(y1, y2),
 		(int)drawState.clip_yb,
 		(int)drawState.clip_ye - 1);
+
+#if defined(FAKE08_GFX_CPU_CMDS)
+	if (cpuQueueSolid(CpuCommandVLine, x, miny, x, maxy)) return;
+#endif
+
+	uint8_t * screenBuffer = GetP8FrameBuffer();
 
 	bool skipPen = hwState.colorBitmask == 0xff && 
 		drawState.fillPattern[0] == 0 && 
@@ -874,6 +1768,27 @@ void Graphics::line(int x0, int y0, int x1, int y1, uint8_t col) {
 
 	color(col);
 
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	CensusOp const censusOp = x0 == x1 ? CensusVLine
+	                        : y0 == y1 ? CensusHLine : CensusDLine;
+	int const censusMinX = max(min(x0, x1), (int)_memory->drawState.clip_xb);
+	int const censusMaxX = min(max(x0, x1), (int)_memory->drawState.clip_xe - 1);
+	int const censusMinY = max(min(y0, y1), (int)_memory->drawState.clip_yb);
+	int const censusMaxY = min(max(y0, y1), (int)_memory->drawState.clip_ye - 1);
+	if (censusMinX <= censusMaxX && censusMinY <= censusMaxY) {
+		uint32_t const pixels = (uint32_t)max(abs(x1 - x0), abs(y1 - y0)) + 1;
+		censusCommand(censusOp, true, pixels,
+		              censusMinX, censusMinY, censusMaxX, censusMaxY);
+	}
+#endif
+
+#if defined(FAKE08_GFX_CPU_CMDS)
+	if (x0 != x1 && y0 != y1 &&
+	    isWithinClip(x0, y0) && isWithinClip(x1, y1) &&
+	    cpuQueueSolid(CpuCommandLine, x0, y0, x1, y1))
+		return;
+#endif
+
 	//vertical line
 	if (x0 == x1) {
 		_private_v_line(y0, y1, x0);
@@ -887,6 +1802,40 @@ void Graphics::line(int x0, int y0, int x1, int y1, uint8_t col) {
 		int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
 		int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
 		int err = dx + dy, e2; /* error value e_xy */
+
+		if (g_lineDirectFastMode == 1 &&
+		    _memory->hwState.colorBitmask == 0xff) {
+			auto &drawState = _memory->drawState;
+			uint8_t *const screen = GetP8FrameBuffer();
+			uint16_t const pattern = (uint16_t)drawState.fillPattern[0] |
+			                         ((uint16_t)drawState.fillPattern[1] << 8);
+			uint8_t const primary = getDrawPalMappedColor(drawState.color);
+			uint8_t const alternate =
+				getDrawPalMappedColor(drawState.color >> 4);
+			bool const transparent =
+				(drawState.fillPatternTransparencyBit & 1) != 0;
+
+			for (;;) {
+				if (x0 >= drawState.clip_xb && x0 < drawState.clip_xe &&
+				    y0 >= drawState.clip_yb && y0 < drawState.clip_ye) {
+					int const bit = 15 - ((x0 & 3) + 4 * (y0 & 3));
+					bool const alt = ((pattern >> bit) & 1) != 0;
+					if (!(alt && transparent)) {
+						uint8_t const c = alt ? alternate : primary;
+						uint8_t &pixel = screen[(y0 << 6) | (x0 >> 1)];
+						pixel = (x0 & 1)
+							? (uint8_t)((pixel & 0x0f) | (c << 4))
+							: (uint8_t)((pixel & 0xf0) | c);
+					}
+				}
+				if (x0 == x1 && y0 == y1)
+					break;
+				e2 = 2 * err;
+				if (e2 >= dy) { err += dy; x0 += sx; }
+				if (e2 <= dx) { err += dx; y0 += sy; }
+			}
+			return;
+		}
 
 		for (;;) { /* loop */
 			_safeSetPixelFromPen(x0, y0);
@@ -929,6 +1878,12 @@ fix32 getTlineMask(uint8_t dim){
 
 //ported from zepto 8 impl
 void Graphics::tline(int x0, int y0, int x1, int y1, fix32 mx, fix32 my, fix32 mdx, fix32 mdy){
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusUnsupported(CensusFallbackTline,
+	                  censusClampPixels(max(
+	                      censusMagnitude((int64_t)x1 - x0),
+	                      censusMagnitude((int64_t)y1 - y0)) + 1));
+#endif
 	applyCameraToPoint(&x0, &y0);
 	applyCameraToPoint(&x1, &y1);
 
@@ -1015,6 +1970,10 @@ void Graphics::circ(int ox, int oy, int r){
 }
 
 void Graphics::circ(int ox, int oy, int r, uint8_t col){
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusUnsupported(CensusFallbackShape,
+	                  r < 0 ? 0 : censusClampPixels(8ull * ((uint64_t)r + 1)));
+#endif
 	color(col);
 
 	applyCameraToPoint(&ox, &oy);
@@ -1116,6 +2075,18 @@ void Graphics::_invertedCircfill(int ox, int oy, int r, uint8_t col){
 }
 
 void Graphics::circfill(int ox, int oy, int r, uint8_t col){
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	bool const censusInverted =
+		(_memory->drawState.colorSettingFlag & 0x02) != 0;
+	uint32_t const censusPixels = censusInverted
+		? censusArea((int64_t)_memory->drawState.clip_xe -
+		                 _memory->drawState.clip_xb,
+		             (int64_t)_memory->drawState.clip_ye -
+		                 _memory->drawState.clip_yb)
+		: r < 0 ? 0 : censusClampPixels(
+		      3ull * (uint64_t)r * (uint64_t)r + 1);
+	censusUnsupported(CensusFallbackShape, censusPixels);
+#endif
 	// Check if inverted fill mode is enabled (bit 1 of colorSettingFlag at 0x5f34)
 	bool invertedFill = (_memory->drawState.colorSettingFlag & 0x02) != 0;
 
@@ -1155,6 +2126,12 @@ void Graphics::oval(int x0, int y0, int x1, int y1) {
 
 //https://stackoverflow.com/a/8448181
 void Graphics::oval(int x0, int y0, int x1, int y1, uint8_t col) {
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusUnsupported(CensusFallbackShape,
+	                  censusClampPixels(2ull * (
+	                      censusMagnitude((int64_t)x1 - x0) +
+	                      censusMagnitude((int64_t)y1 - y0) + 2)));
+#endif
 	color(col);
 
 	applyCameraToPoint(&x0, &y0);
@@ -1250,6 +2227,12 @@ void Graphics::ovalfill(int x0, int y0, int x1, int y1) {
 
 //https://stackoverflow.com/a/8448181
 void Graphics::ovalfill(int x0, int y0, int x1, int y1, uint8_t col){
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusUnsupported(CensusFallbackShape,
+	                  censusClampPixels(
+	                      (censusMagnitude((int64_t)x1 - x0) + 1) *
+	                      (censusMagnitude((int64_t)y1 - y0) + 1) * 3 / 4));
+#endif
 	color(col);
 
 	applyCameraToPoint(&x0, &y0);
@@ -1356,6 +2339,12 @@ void Graphics::rect(int x1, int y1, int x2, int y2) {
 }
 
 void Graphics::rect(int x1, int y1, int x2, int y2, uint8_t col) {
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusUnsupported(CensusFallbackShape,
+	                  censusClampPixels(2ull * (
+	                      censusMagnitude((int64_t)x2 - x1) +
+	                      censusMagnitude((int64_t)y2 - y1) + 2)));
+#endif
 	_memory->drawState.color = col;
 
 	//applyCameraToPoint(&x1, &y1);
@@ -1392,7 +2381,13 @@ void Graphics::rectfill(int x1, int y1, int x2, int y2) {
 void Graphics::rectfill(int x1, int y1, int x2, int y2, uint8_t col) {
 	auto &drawState = _memory->drawState;
 
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	uint8_t const previousColor = drawState.color;
+#endif
 	drawState.color = col;
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	if (previousColor != col) censusMarkRasterState(CensusStateFill);
+#endif
 
 	//applyCameraToPoint(&x1, &y1);
 	x1 -= drawState.camera_x;
@@ -1413,6 +2408,154 @@ void Graphics::rectfill(int x1, int y1, int x2, int y2, uint8_t col) {
 		y1 = y2;
 		y2 = temp;
 	}
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	int const censusX1 = max(x1, (int)drawState.clip_xb);
+	int const censusX2 = min(x2, (int)drawState.clip_xe - 1);
+	int const censusY1 = max(y1, (int)drawState.clip_yb);
+	int const censusY2 = min(y2, (int)drawState.clip_ye - 1);
+	if (censusX1 <= censusX2 && censusY1 <= censusY2) {
+		censusCommand(CensusRectFill, true,
+		              (uint32_t)(censusX2 - censusX1 + 1) *
+		              (uint32_t)(censusY2 - censusY1 + 1),
+		              censusX1, censusY1, censusX2, censusY2);
+	}
+#endif
+
+#if defined(FAKE08_GFX_CPU_CMDS)
+	int const cpuX1 = max(x1, (int)drawState.clip_xb);
+	int const cpuX2 = min(x2, (int)drawState.clip_xe - 1);
+	int const cpuY1 = max(y1, (int)drawState.clip_yb);
+	int const cpuY2 = min(y2, (int)drawState.clip_ye - 1);
+	if (cpuX1 <= cpuX2 && cpuY1 <= cpuY2 &&
+	    cpuQueueSolid(CpuCommandRectFill,
+	                  cpuX1, cpuY1, cpuX2, cpuY2))
+		return;
+#endif
+
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+	if (_memory->hwState.screenDataMemMapping == 0x60 &&
+	    _memory->hwState.colorBitmask == 0xff &&
+	    drawState.fillPattern[0] == 0 && drawState.fillPattern[1] == 0 &&
+	    x2 >= drawState.clip_xb && x1 < drawState.clip_xe &&
+	    y2 >= drawState.clip_yb && y1 < drawState.clip_ye) {
+		x1 = clamp(x1, (int)drawState.clip_xb, (int)drawState.clip_xe - 1);
+		x2 = clamp(x2, (int)drawState.clip_xb, (int)drawState.clip_xe - 1);
+		y1 = clamp(y1, (int)drawState.clip_yb, (int)drawState.clip_ye - 1);
+		y2 = clamp(y2, (int)drawState.clip_yb, (int)drawState.clip_ye - 1);
+		n64_graphics_rsp_fill_rect(GetP8FrameBufferRaw(), x1, y1, x2, y2,
+		                           getDrawPalMappedColor(drawState.color));
+		return;
+	}
+#endif
+
+    /* Solid rects are the common case. Clip the rectangle once instead of
+    ** calling _private_h_line for every requested row (including arbitrarily
+    ** many rows above/below the screen), and map the pen once. */
+    if (g_rectSolidFastMode == 1 &&
+        _memory->hwState.colorBitmask == 0xff &&
+        drawState.fillPattern[0] == 0 && drawState.fillPattern[1] == 0) {
+        if (x2 < drawState.clip_xb || x1 >= drawState.clip_xe ||
+            y2 < drawState.clip_yb || y1 >= drawState.clip_ye)
+            return;
+
+        x1 = clamp(x1, (int)drawState.clip_xb, (int)drawState.clip_xe - 1);
+        x2 = clamp(x2, (int)drawState.clip_xb, (int)drawState.clip_xe - 1);
+        y1 = clamp(y1, (int)drawState.clip_yb, (int)drawState.clip_ye - 1);
+        y2 = clamp(y2, (int)drawState.clip_yb, (int)drawState.clip_ye - 1);
+
+        uint8_t *const screen = GetP8FrameBuffer();
+        uint8_t const color = getDrawPalMappedColor(drawState.color);
+        uint8_t const packed = (uint8_t)(color * 0x11);
+        bool const leftHalf = (x1 & 1) != 0;
+        bool const rightHalf = (x2 & 1) == 0;
+        int const middleX = x1 + (leftHalf ? 1 : 0);
+        int const middleEnd = x2 - (rightHalf ? 1 : 0);
+        int const middleBytes = middleEnd >= middleX
+            ? (middleEnd - middleX + 1) >> 1 : 0;
+
+        for (int y = y1; y <= y2; ++y) {
+            uint8_t *const row = screen + (y << 6);
+            if (x1 == x2) {
+                uint8_t &pixel = row[x1 >> 1];
+                pixel = (x1 & 1) ? (uint8_t)((pixel & 0x0f) | (color << 4))
+                                 : (uint8_t)((pixel & 0xf0) | color);
+                continue;
+            }
+            if (leftHalf) {
+                uint8_t &pixel = row[x1 >> 1];
+                pixel = (uint8_t)((pixel & 0x0f) | (color << 4));
+            }
+            if (middleBytes > 0)
+                memset(row + (middleX >> 1), packed, (size_t)middleBytes);
+            if (rightHalf) {
+                uint8_t &pixel = row[x2 >> 1];
+                pixel = (uint8_t)((pixel & 0xf0) | color);
+            }
+        }
+        return;
+    }
+
+    /* A patterned fill repeats every four pixels. Precompute the two packed
+    ** bytes for each of its four rows, including transparent alternate-color
+    ** nibbles, then operate on two pixels at a time. */
+    if (g_rectSolidFastMode == 1 &&
+        _memory->hwState.colorBitmask == 0xff) {
+        if (x2 < drawState.clip_xb || x1 >= drawState.clip_xe ||
+            y2 < drawState.clip_yb || y1 >= drawState.clip_ye)
+            return;
+
+        x1 = clamp(x1, (int)drawState.clip_xb, (int)drawState.clip_xe - 1);
+        x2 = clamp(x2, (int)drawState.clip_xb, (int)drawState.clip_xe - 1);
+        y1 = clamp(y1, (int)drawState.clip_yb, (int)drawState.clip_ye - 1);
+        y2 = clamp(y2, (int)drawState.clip_yb, (int)drawState.clip_ye - 1);
+
+        uint16_t const pattern = (uint16_t)drawState.fillPattern[0] |
+                                 ((uint16_t)drawState.fillPattern[1] << 8);
+        uint8_t const primary = getDrawPalMappedColor(drawState.color);
+        uint8_t const alternate = getDrawPalMappedColor(drawState.color >> 4);
+        bool const transparent =
+            (drawState.fillPatternTransparencyBit & 1) != 0;
+        uint8_t value[4][2];
+        uint8_t mask[4][2];
+        for (int py = 0; py < 4; ++py) {
+            for (int phase = 0; phase < 2; ++phase) {
+                uint8_t v = 0;
+                uint8_t m = 0;
+                for (int nibble = 0; nibble < 2; ++nibble) {
+                    int const px = phase * 2 + nibble;
+                    int const bit = 15 - (px + py * 4);
+                    bool const alt = ((pattern >> bit) & 1) != 0;
+                    if (!(alt && transparent)) {
+                        uint8_t const c = alt ? alternate : primary;
+                        v |= (uint8_t)(c << (nibble * 4));
+                        m |= (uint8_t)(0x0f << (nibble * 4));
+                    }
+                }
+                value[py][phase] = v;
+                mask[py][phase] = m;
+            }
+        }
+
+        int const firstByte = x1 >> 1;
+        int const lastByte = x2 >> 1;
+        uint8_t *const screen = GetP8FrameBuffer();
+        for (int y = y1; y <= y2; ++y) {
+            uint8_t *const row = screen + (y << 6);
+            int const py = y & 3;
+            for (int b = firstByte; b <= lastByte; ++b) {
+                uint8_t m = mask[py][b & 1];
+                if (b == firstByte && (x1 & 1)) m &= 0xf0;
+                if (b == lastByte && !(x2 & 1)) m &= 0x0f;
+                uint8_t const v = value[py][b & 1];
+                if (m == 0xff)
+                    row[b] = v;
+                else if (m != 0)
+                    row[b] = (uint8_t)((row[b] & ~m) | (v & m));
+            }
+        }
+        return;
+    }
 
 	for (int y = y1; y <= y2; y++) {
 		_private_h_line(x1, x2, y);
@@ -1492,6 +2635,12 @@ void Graphics::rrect(int x, int y, int w, int h, int r, uint8_t col) {
 		return;
 	}
 
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusUnsupported(CensusFallbackShape,
+	                  censusClampPixels(2ull *
+	                      ((uint64_t)max(w, 0) + (uint64_t)max(h, 0))));
+#endif
+
 	applyCameraToPoint(&x, &y);
 
 	for (int row = 0; row < h; row++) {
@@ -1562,6 +2711,11 @@ void Graphics::rrectfill(int x, int y, int w, int h, int r, uint8_t col) {
 		return;
 	}
 
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusUnsupported(CensusFallbackShape,
+	                  censusArea(max(w, 0), max(h, 0)));
+#endif
+
 	applyCameraToPoint(&x, &y);
 
 	for (int row = 0; row < h; row++) {
@@ -1612,6 +2766,13 @@ fix32 Graphics::fillp(fix32 pat) {
 	_memory->drawState.fillPattern[1] = patByte1;
 
 	_memory->drawState.fillPatternTransparencyBit = patTranspByte & 1;
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	int32_t const next = (_memory->drawState.fillPattern[0] << 16)
+	                   | (_memory->drawState.fillPattern[1] << 24)
+	                   | (_memory->drawState.fillPatternTransparencyBit << 8);
+	if (next != prev) censusMarkRasterState(CensusStateFill);
+#endif
 
 	return z8::fix32::frombits(prev);
 }
@@ -1684,7 +2845,6 @@ std::tuple<int, int> Graphics::drawCharacterFromBytes(
 	uint8_t printMode,
 	uint8_t charWidth,
 	uint8_t charHeight) {
-	
 	applyCameraToPoint(&x, &y);
 	uint8_t *screenBuffer = GetP8FrameBuffer();
 	
@@ -1745,6 +2905,11 @@ std::tuple<int, int> Graphics::drawCharacterFromBytes(
 	if (rx0 >= rx1 || ry0 >= ry1) {
 		return retVal;
 	}
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusUnsupported(CensusFallbackText,
+	                  (uint32_t)(rx1 - rx0) * (uint32_t)(ry1 - ry0));
+#endif
 
 	//at most 16 dest columns, so at most 9 screen bytes
 	const int firstByte = (x + rx0) >> 1;
@@ -1828,11 +2993,26 @@ void Graphics::spr(
 	bool flip_x = false,
 	bool flip_y = false) 
 {
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	if (w == fix32(1) && h == fix32(1) && !flip_x && !flip_y &&
+	    cpuQueueSprite(n, x, y))
+		return;
+#endif
 	int spr_x = (n % 16) * 8;
 	int spr_y = (n / 16) * 8;
 	int16_t spr_w = (int16_t)(w * (fix32)8);
 	int16_t spr_h = (int16_t)(h * (fix32)8);
 	copySpriteToScreen(GetP8SpriteSheetBuffer(), x, y, spr_x, spr_y, spr_w, spr_h, flip_x, flip_y);
+}
+
+void Graphics::drawSpriteBatch(const SpriteBatchItem* items, unsigned count) {
+	if (items == nullptr || count == 0) return;
+	// Keep the mature byte blitter authoritative. The trace-side win under test
+	// is coarse phase separation: collect compact calls while the VM is hot,
+	// then run sprites consecutively while the graphics code is hot.
+	for (unsigned i = 0; i < count; ++i)
+		spr(items[i].sprite, items[i].x, items[i].y,
+		    fix32(1), fix32(1), false, false);
 }
 
 void Graphics::sspr(
@@ -1847,6 +3027,12 @@ void Graphics::sspr(
         bool flip_x = false,
         bool flip_y = false)
 {
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusUnsupported(CensusFallbackStretch,
+	                  censusClampPixels(
+	                      censusMagnitude((int64_t)dw) *
+	                      censusMagnitude((int64_t)dh)));
+#endif
 	copyStretchSpriteToScreen(GetP8SpriteSheetBuffer(), sx, sy, sw, sh, dx, dy, dw, dh, flip_x, flip_y);
 }
 
@@ -1873,6 +3059,18 @@ void Graphics::fset(uint8_t n, uint8_t v){
 
 uint8_t Graphics::sget(uint8_t x, uint8_t y){
 	if (IS_VALID_SPR_IDX(x, y)) {
+#if (defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)) || \
+    defined(FAKE08_GFX_CPU_CMDS)
+		uint8_t const mapping = _memory->hwState.spriteSheetMemMapping;
+		int const base = mapping == 0 ? 0 : mapping == 0x60 ? 0x6000
+		               : mapping >= 0x80 ? (int)mapping << 8 : 0;
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+		n64CommandCensusMemoryRead(base + ((int)y << 6) + (x >> 1), 1);
+#endif
+#if defined(FAKE08_GFX_CPU_CMDS)
+		cpuCommandMemoryRead(base + ((int)y << 6) + (x >> 1), 1);
+#endif
+#endif
 		return getPixelNibble(x, y, GetP8SpriteSheetBuffer());
 	}
 	return 0;
@@ -1880,6 +3078,21 @@ uint8_t Graphics::sget(uint8_t x, uint8_t y){
 
 void Graphics::sset(uint8_t x, uint8_t y, uint8_t c){
 	if (IS_VALID_SPR_IDX(x, y)) {
+#if (defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)) || \
+    defined(FAKE08_GFX_CPU_CMDS)
+		uint8_t const mapping = _memory->hwState.spriteSheetMemMapping;
+		int const base = mapping == 0 ? 0 : mapping == 0x60 ? 0x6000
+		               : mapping >= 0x80 ? (int)mapping << 8 : 0;
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+		n64CommandCensusMemoryWrite(base + ((int)y << 6) + (x >> 1), 1);
+#endif
+#if defined(FAKE08_GFX_CPU_CMDS)
+		cpuCommandMemoryWrite(base + ((int)y << 6) + (x >> 1), 1);
+#endif
+#endif
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+		n64_graphics_rsp_sync_for_cpu();
+#endif
 		setPixelNibble(x, y, c, GetP8SpriteSheetBuffer());
 	}
 	return;
@@ -1892,8 +3105,16 @@ std::tuple<int16_t, int16_t> Graphics::camera() {
 std::tuple<int16_t, int16_t> Graphics::camera(int16_t x, int16_t y) {
 	std::tuple<int16_t, int16_t> prev (_memory->drawState.camera_x, _memory->drawState.camera_y);
 
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	if (get<0>(prev) != x || get<1>(prev) != y) flushCpuCommands();
+#endif
+
 	_memory->drawState.camera_x = x;
 	_memory->drawState.camera_y = y;
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	if (get<0>(prev) != x || get<1>(prev) != y) censusMarkSubmitState();
+#endif
 
 	return prev;
 }
@@ -1912,10 +3133,27 @@ std::tuple<uint8_t, uint8_t, uint8_t, uint8_t> Graphics::clip(int x, int y, int 
 
 	int xe = x + w;
 	int ye = y + h;
-	_memory->drawState.clip_xb = clampCoordToScreenDims(x);
-	_memory->drawState.clip_yb = clampCoordToScreenDims(y);
-	_memory->drawState.clip_xe = clampCoordToScreenDims(xe);
-	_memory->drawState.clip_ye = clampCoordToScreenDims(ye);
+	uint8_t const xb = clampCoordToScreenDims(x);
+	uint8_t const yb = clampCoordToScreenDims(y);
+	uint8_t const clippedXe = clampCoordToScreenDims(xe);
+	uint8_t const clippedYe = clampCoordToScreenDims(ye);
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	if (get<0>(prev) != xb || get<1>(prev) != clippedXe ||
+	    get<2>(prev) != yb || get<3>(prev) != clippedYe)
+		flushCpuCommands();
+#endif
+	_memory->drawState.clip_xb = xb;
+	_memory->drawState.clip_yb = yb;
+	_memory->drawState.clip_xe = clippedXe;
+	_memory->drawState.clip_ye = clippedYe;
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	if (get<0>(prev) != _memory->drawState.clip_xb ||
+	    get<1>(prev) != _memory->drawState.clip_xe ||
+	    get<2>(prev) != _memory->drawState.clip_yb ||
+	    get<3>(prev) != _memory->drawState.clip_ye)
+		censusMarkSubmitState();
+#endif
 
 	return prev;
 }
@@ -1976,6 +3214,14 @@ void Graphics::mset(int celx, int cely, uint8_t snum){
 	const int idx = cely * geo.mapW + celx;
 
 	if (geo.bigMap){
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+		n64CommandCensusMemoryWrite(
+			((int)_memory->hwState.mapMemMapping << 8) + idx, 1);
+#endif
+#if defined(FAKE08_GFX_CPU_CMDS)
+		cpuCommandMemoryWrite(
+			((int)_memory->hwState.mapMemMapping << 8) + idx, 1);
+#endif
 		_memory->userData[geo.bigMapOffset + idx] = snum;
 	}
 	else {
@@ -1983,6 +3229,12 @@ void Graphics::mset(int celx, int cely, uint8_t snum){
 			_memory->mapData[idx] = snum;
 		}
 		else if (idx < 8192) {
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+			n64CommandCensusMemoryWrite(idx, 1);
+#endif
+#if defined(FAKE08_GFX_CPU_CMDS)
+			cpuCommandMemoryWrite(idx, 1);
+#endif
 			_memory->spriteSheetData[idx] = snum;
 		}
 	}
@@ -1993,6 +3245,8 @@ void Graphics::map(int celx, int cely, int sx, int sy, int celw, int celh) {
 }
 
 void Graphics::map(int celx, int cely, int sx, int sy, int celw, int celh, uint8_t layer) {
+	if (celw <= 0 || celh <= 0) return;
+
 	// Walk only the cells that can land inside the clip rectangle. The cells
 	// outside it were never drawn -- copySpriteToScreen threw them away -- but
 	// reaching that decision cost an mget, usually an fget, and a call whose
@@ -2012,35 +3266,177 @@ void Graphics::map(int celx, int cely, int sx, int sy, int celw, int celh, uint8
 	// sx/sy and the camera are independent and either may be negative; a
 	// degenerate clip (xb >= xe, or the zeroed state before the first cls)
 	// falls out as an empty range, which is what the per-sprite test did too.
-	auto floorDiv8 = [](int a) { return a >= 0 ? a / 8 : -((-a + 7) / 8); };
-	auto ceilDiv8 = [](int a) { return a >= 0 ? (a + 7) / 8 : -((-a) / 8); };
+	// Do the once-per-call inverse transform at full coordinate width. Lua
+	// numbers can reach either int limit, where sx-camera and the old -INT_MIN
+	// division formulas overflow before clipping has a chance to reject them.
+	// Quotient/remainder forms avoid negating the dividend as well.
+	auto floorDiv8 = [](int64_t a) {
+		int64_t const q = a / 8;
+		return q - (a % 8 < 0);
+	};
+	auto ceilDiv8 = [](int64_t a) {
+		int64_t const q = a / 8;
+		return q + (a % 8 > 0);
+	};
 
 	const auto &drawState = _memory->drawState;
 
-	const int baseX = sx - drawState.camera_x;
-	const int baseY = sy - drawState.camera_y;
+	const int64_t baseX = (int64_t)sx - drawState.camera_x;
+	const int64_t baseY = (int64_t)sy - drawState.camera_y;
 
-	int xStart = ceilDiv8(drawState.clip_xb - baseX - 7);
-	int yStart = ceilDiv8(drawState.clip_yb - baseY - 7);
-	int xEnd = floorDiv8(drawState.clip_xe - baseX - 1);
-	int yEnd = floorDiv8(drawState.clip_ye - baseY - 1);
+	int64_t xStartWide = ceilDiv8((int64_t)drawState.clip_xb - baseX - 7);
+	int64_t yStartWide = ceilDiv8((int64_t)drawState.clip_yb - baseY - 7);
+	int64_t xEndWide = floorDiv8((int64_t)drawState.clip_xe - baseX - 1);
+	int64_t yEndWide = floorDiv8((int64_t)drawState.clip_ye - baseY - 1);
 
-	if (xStart < 0) xStart = 0;
-	if (yStart < 0) yStart = 0;
-	if (xEnd > celw - 1) xEnd = celw - 1;
-	if (yEnd > celh - 1) yEnd = celh - 1;
+	if (xStartWide < 0) xStartWide = 0;
+	if (yStartWide < 0) yStartWide = 0;
+	if (xEndWide > (int64_t)celw - 1) xEndWide = (int64_t)celw - 1;
+	if (yEndWide > (int64_t)celh - 1) yEndWide = (int64_t)celh - 1;
+	if (xStartWide > xEndWide || yStartWide > yEndWide) return;
+
+	// map() is also the producer for the complete tile-address run. Resolve its
+	// geometry and clip the source rectangle once rather than calling mget()
+	// through a bounds/mapping helper for every visible cell. Reads still occur
+	// immediately before each draw, in row-major order, so framebuffer/sprite
+	// aliases retain their observable self-modifying behavior.
+	MapGeometry const &mapGeo = getMapGeometry();
+	if (_mapDirectReadEnabled) {
+		// Cart coordinates are normally tiny. Keep that path in 32-bit MIPS
+		// arithmetic, but use widened bounds for hostile numeric arguments so
+		// negating INT_MIN cannot invoke signed overflow.
+		if (celx >= -32768 && celx <= 32767 &&
+		    cely >= -32768 && cely <= 32767) {
+			if (xStartWide < -celx) xStartWide = -celx;
+			if (yStartWide < -cely) yStartWide = -cely;
+			if (xEndWide > mapGeo.mapW - celx - 1)
+				xEndWide = mapGeo.mapW - celx - 1;
+			if (yEndWide > mapGeo.mapH - cely - 1)
+				yEndWide = mapGeo.mapH - cely - 1;
+		} else {
+			int64_t const sourceXStart = -(int64_t)celx;
+			int64_t const sourceYStart = -(int64_t)cely;
+			int64_t const sourceXEnd = (int64_t)mapGeo.mapW - celx - 1;
+			int64_t const sourceYEnd = (int64_t)mapGeo.mapH - cely - 1;
+			if (xStartWide < sourceXStart) xStartWide = sourceXStart;
+			if (yStartWide < sourceYStart) yStartWide = sourceYStart;
+			if (xEndWide > sourceXEnd) xEndWide = sourceXEnd;
+			if (yEndWide > sourceYEnd) yEndWide = sourceYEnd;
+		}
+		if (xStartWide > xEndWide || yStartWide > yEndWide) return;
+	}
+	int const xStart = (int)xStartWide;
+	int const yStart = (int)yStartWide;
+	int const xEnd = (int)xEndWide;
+	int const yEnd = (int)yEndWide;
+
+	// A map tile is always an unflipped 8x8 sprite. When its material, mappings,
+	// phase, and clip are ordinary, keep that invariant all the way into a tiny
+	// fixed kernel instead of rebuilding camera, clipping, sheet bounds,
+	// palette tables, and buffer mappings in the general spr() blitter for every
+	// cell. The guards preserve the mature path for every unusual PICO-8 mode.
+	static const uint8_t defaultDrawPalette[16] = {
+		0x10, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+		0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+	};
+	bool const useTileKernel = _mapTileKernelEnabled &&
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                         defined(FAKE08_GFX_CMD_CENSUS))
+		false &&
+#endif
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+		false &&
+#endif
+		_memory->hwState.screenDataMemMapping == 0x60 &&
+		_memory->hwState.spriteSheetMemMapping == 0 &&
+		_memory->hwState.colorBitmask == 0xff &&
+		memcmp(drawState.drawPaletteMap, defaultDrawPalette, 16) == 0 &&
+		(_mapPhasedTileKernelEnabled || ((baseX & 7) == 0));
+	uint8_t *const tileScreen = useTileKernel ? GetP8FrameBuffer() : nullptr;
+	uint8_t *const tileSheet = useTileKernel ? GetP8SpriteSheetBuffer() : nullptr;
 
 	for (int y = yStart; y <= yEnd; y++) {
+		int mapIndex = _mapDirectReadEnabled
+			? (cely + y) * mapGeo.mapW + celx + xStart
+			: 0;
 		for (int x = xStart; x <= xEnd; x++) {
-			uint8_t cell = mget(celx + x, cely + y);
-			if (cell && ((layer == 0) || (fget(cell) & layer))) {
-				spr(cell, sx + x * 8, sy + y * 8);
+			uint8_t cell;
+			if (_mapDirectReadEnabled) {
+				if (mapGeo.bigMap)
+					cell = _memory->userData[mapGeo.bigMapOffset + mapIndex];
+				else if (mapIndex < 4096)
+					cell = _memory->mapData[mapIndex];
+				else
+					cell = _memory->spriteSheetData[mapIndex];
+				++mapIndex;
+			} else {
+				int64_t const sourceX = (int64_t)celx + x;
+				int64_t const sourceY = (int64_t)cely + y;
+				cell = sourceX < INT_MIN || sourceX > INT_MAX ||
+				       sourceY < INT_MIN || sourceY > INT_MAX
+				     ? 0 : mget((int)sourceX, (int)sourceY);
+			}
+			if (cell && ((layer == 0) ||
+			    ((_mapDirectReadEnabled ? _memory->spriteFlags[cell]
+			                            : fget(cell)) & layer))) {
+				// The clipped cell is at most seven pixels outside the 128x128
+				// viewport, so reconstruct the API coordinate from that bounded
+				// screen position instead of overflowing sx + x*8.
+				int const screenX = (int)(baseX + (int64_t)x * 8);
+				int const screenY = (int)(baseY + (int64_t)y * 8);
+				int const destX = screenX + drawState.camera_x;
+				int const destY = screenY + drawState.camera_y;
+				if (useTileKernel && screenX >= drawState.clip_xb &&
+				    screenX + 8 <= drawState.clip_xe &&
+				    screenY >= drawState.clip_yb &&
+				    screenY + 8 <= drawState.clip_ye &&
+				    screenX >= 0 && screenX + 8 <= 128 &&
+				    screenY >= 0 && screenY + 8 <= 128) {
+					uint8_t const *src = tileSheet +
+						((cell >> 4) * 8 << 6) + ((cell & 15) << 2);
+					uint8_t *dst = tileScreen + (screenY << 6) + (screenX >> 1);
+					auto mergePair = [](uint8_t pair, uint8_t *out) {
+						uint8_t const present =
+							(pair & 0x0f ? 0x0f : 0) |
+							(pair & 0xf0 ? 0xf0 : 0);
+						if (present == 0xff) *out = pair;
+						else if (present) *out = (*out & ~present) | pair;
+					};
+					for (int row = 0; row < 8; ++row, src += 64, dst += 64) {
+						if ((screenX & 1) == 0) {
+							uint32_t pixels;
+							memcpy(&pixels, src, sizeof(pixels));
+							// One word store when all eight nibbles are opaque. The
+							// subtraction test detects a zero nibble in parallel.
+							if (((pixels - 0x11111111u) & ~pixels & 0x88888888u) == 0) {
+								memcpy(dst, &pixels, sizeof(pixels));
+							} else {
+								for (int i = 0; i < 4; ++i)
+									mergePair(src[i], dst + i);
+							}
+						} else {
+							// Eight source pixels straddle five destination bytes.
+							// Only the high nibble of the first and low nibble of
+							// the last belong to this tile.
+							mergePair((uint8_t)((src[0] & 0x0f) << 4), dst);
+							for (int i = 0; i < 3; ++i)
+								mergePair((uint8_t)((src[i] >> 4) |
+								                        (src[i + 1] << 4)), dst + i + 1);
+							mergePair((uint8_t)(src[3] >> 4), dst + 4);
+						}
+					}
+				} else {
+					spr(cell, destX, destY);
+				}
 			}
 		}
 	}
 }
 
 void Graphics::pal() {
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	flushCpuCommands();
+#endif
 	for (uint8_t c = 0; c < 16; c++) {
 		_memory->drawState.drawPaletteMap[c] = c;
 		_memory->drawState.screenPaletteMap[c] = c;
@@ -2050,6 +3446,9 @@ void Graphics::pal() {
 }
 
 void Graphics::pal(uint8_t p) {
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	if (p == 0) flushCpuCommands();
+#endif
 	for (uint8_t c = 0; c < 16; c++) {
 		if (p == 0) {
 			// Preserve transparency bit when resetting palette mapping
@@ -2064,6 +3463,9 @@ void Graphics::pal(uint8_t p) {
 			_memory->drawState.screenPaletteMap[c] = c;
 		}
 	}
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	if (p == 0) censusMarkRasterState(CensusStateAll);
+#endif
 }
 
 uint8_t Graphics::pal(uint8_t c0, uint8_t c1, uint8_t p){
@@ -2071,9 +3473,15 @@ uint8_t Graphics::pal(uint8_t c0, uint8_t c1, uint8_t p){
 	c0 &= 0x0f;
 	uint8_t prev = 0;
 	if (p == 0) {
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+		flushCpuCommands();
+#endif
 		//for draw palette we have to preserve the transparency bit
 		prev = _memory->drawState.drawPaletteMap[c0] & 0xf;
 		_memory->drawState.drawPaletteMap[c0] = (_memory->drawState.drawPaletteMap[c0] & 0x10) | (c1 & 0xf);
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+		censusMarkRasterState(CensusStateAll);
+#endif
 	} else if (p == 1) {
 		//0-15, or 127-143 allowed
 		prev = _memory->drawState.screenPaletteMap[c0] & 0xf;
@@ -2085,21 +3493,34 @@ uint8_t Graphics::pal(uint8_t c0, uint8_t c1, uint8_t p){
 }
 
 void Graphics::palt() {
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	flushCpuCommands();
+#endif
 	_memory->drawState.drawPaletteMap[0] |= 1UL << 4;
 	for (uint8_t c = 1; c < 16; c++) {
 		_memory->drawState.drawPaletteMap[c] &= ~(1UL << 4);
 	}
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusMarkRasterState(CensusStateAll);
+#endif
 }
 
 bool Graphics::palt(uint8_t c, bool t){
 	c = c & 15;
 	bool prev = _memory->drawState.drawPaletteMap[c] & 0xf0;
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	if (prev != t) flushCpuCommands();
+#endif
 	if (t) {
 		_memory->drawState.drawPaletteMap[c] |= 1UL << 4;
 	}
 	else {
 		_memory->drawState.drawPaletteMap[c] &= ~(1UL << 4);
 	}
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	censusMarkRasterState(CensusStateAll);
+#endif
 
 	return prev;
 }

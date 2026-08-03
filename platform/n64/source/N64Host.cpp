@@ -9,6 +9,12 @@
 #include "../../../source/filehelpers.h"
 
 #include "AudioRsp.h"
+#if defined(FAKE08_GFX_RSP_CMDS)
+#include "GraphicsRsp.h"
+#endif
+#if defined(FAKE08_LUA_TRACE_JIT)
+#include "LuaTraceJit.h"
+#endif
 
 #if defined(FAKE08_N64_REPLAY_COUNTER)
 extern "C" {
@@ -249,6 +255,15 @@ Host::Host(int windowWidth, int windowHeight) {
 
     rdpq_init();
     debugf("N64Host: rdpq_init done\n");
+
+#if defined(FAKE08_LUA_TRACE_JIT)
+    n64_lua_trace_jit_init();
+#endif
+
+#if defined(FAKE08_GFX_RSP_CMDS)
+    n64_graphics_rsp_init();
+    debugf("N64Host: RSP graphics overlay registered\n");
+#endif
 
     joypad_init();
     debugf("N64Host: joypad_init done\n");

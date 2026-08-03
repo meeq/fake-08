@@ -25,6 +25,45 @@
 #include "emojiconversion.h"
 #include "filehelpers.h"
 
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+#include "../platform/n64/source/GraphicsRsp.h"
+#endif
+
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+static inline void n64GraphicsMemoryRead(Graphics* graphics,
+                                         int addr, int len) {
+#if defined(FAKE08_GFX_CPU_CMDS)
+    graphics->cpuCommandMemoryRead(addr, len);
+#endif
+#if defined(FAKE08_GFX_RSP_CMDS)
+    uint32_t const regions = graphics->classifyMemoryRange(addr, len);
+    if (regions & GraphicsMemoryFramebuffer)
+        n64_graphics_rsp_sync_for_cpu();
+#endif
+#if defined(FAKE08_GFX_CMD_CENSUS)
+    graphics->n64CommandCensusMemoryRead(addr, len);
+#endif
+}
+
+static inline void n64GraphicsMemoryWrite(Graphics* graphics,
+                                          int addr, int len) {
+#if defined(FAKE08_GFX_CPU_CMDS)
+    graphics->cpuCommandMemoryWrite(addr, len);
+#endif
+#if defined(FAKE08_GFX_RSP_CMDS)
+    uint32_t const regions = graphics->classifyMemoryRange(addr, len);
+    if (regions & (GraphicsMemoryFramebuffer | GraphicsMemorySpriteSource |
+                   GraphicsMemoryMapping))
+        n64_graphics_rsp_sync_for_cpu();
+#endif
+#if defined(FAKE08_GFX_CMD_CENSUS)
+    graphics->n64CommandCensusMemoryWrite(addr, len);
+#endif
+}
+#endif
+
 #include "NoLabel.h"
 
 static fix32 vmInitialRandomSeed() {
@@ -42,6 +81,9 @@ static fix32 vmInitialRandomSeed() {
   #include <lauxlib.h>
   #include <fix32.h>
   #include <luaprof.h>
+#if defined(FAKE08_LUA_TRACE_LIVE)
+  #include <lvm.h>
+#endif
 //}
 
 // Most of the PICO-8 API is registered as a fast C function (LUA_TFCF), which
@@ -198,7 +240,11 @@ bool _initializeLuaState(lua_State* luaState) {
     lua_register_fast(luaState, "rectfill", rectfill);
     lua_register_fast(luaState, "rrect", rrect);
     lua_register_fast(luaState, "rrectfill", rrectfill);
-    lua_register(luaState, "print", print);
+#if defined(FAKE08_PRINT_FAST_OFF)
+    lua_register(luaState, "print", static_cast<lua_CFunction>(print));
+#else
+    lua_register_fast(luaState, "print", static_cast<lua_FastFunction>(print));
+#endif
     lua_register(luaState, "cursor", cursor);
     lua_register_fast(luaState, "spr", spr);
     lua_register_fast(luaState, "sspr", sspr);
@@ -472,6 +518,11 @@ bool Vm::loadCart(Cart* cart) {
     _cartdataKeyCount = 0;
     _currentCartdataKey = "";
 
+    // Reset replaces the framebuffer, including any deferred pixels from the
+    // outgoing cart. Do not replay those pixels into a now-stale mapping.
+#if defined(FAKE08_GFX_CPU_CMDS)
+    _graphics->discardCpuCommands();
+#endif
     //reset memory (may have to be more selective about zeroing out to be accurate?)
     _memory->Reset();
 
@@ -975,6 +1026,16 @@ void Vm::releaseCartLuaMemory() {
 }
 
 void Vm::CloseCart() {
+#if defined(FAKE08_GFX_CPU_CMDS)
+    // A closed cart has no presentation boundary at which its unfinished draw
+    // batch should become visible.
+    _graphics->discardCpuCommands();
+#endif
+#if defined(FAKE08_LUA_TRACE_LIVE)
+    // The Lua state outlives carts and its pool can recycle Proto addresses.
+    // Drop native identities before releasing the outgoing sandbox.
+    luaV_tracejit_reset();
+#endif
     if (_loadedCart){
         Logger_Write("deleting cart\n");
         delete _loadedCart;
@@ -1191,8 +1252,18 @@ void Vm::GameLoop() {
         #else
         // 128 frames ~= 2s at 60fps, matching Audio.cpp's dump cadence -- long
         // enough that a single GC spike doesn't dominate a report, short
-        // enough to see a cart's phases (title vs gameplay) separately.
-        if (_picoFrameCount % 128 == 0) luaprof_dump();
+        // enough to see a cart's phases (title vs gameplay) separately. Slow
+        // catalog probes can override this so a two-phase observer completes
+        // before the harness has collected its ordinary timing dumps.
+        #if defined(FAKE08_LUA_PROFILE_DUMP_FRAMES)
+        constexpr unsigned kLuaProfileDumpFrames =
+            FAKE08_LUA_PROFILE_DUMP_FRAMES;
+        #else
+        constexpr unsigned kLuaProfileDumpFrames = 128;
+        #endif
+        static_assert(kLuaProfileDumpFrames > 0,
+                      "Lua profile dump cadence must be positive");
+        if (_picoFrameCount % kLuaProfileDumpFrames == 0) luaprof_dump();
         #endif
         #endif
 
@@ -1200,6 +1271,12 @@ void Vm::GameLoop() {
         if (_picoFrameCount % 128 == 0) heapLog(_luaPool);
         #endif
 
+#if defined(FAKE08_GFX_CPU_CMDS)
+        _graphics->flushCpuCommands();
+#endif
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+        _graphics->n64CommandCensusEndFrame();
+#endif
         uint8_t* picoFb = GetPicoInteralFb();
         uint8_t* screenPaletteMap = GetScreenPaletteMap();
 
@@ -1414,10 +1491,20 @@ uint8_t Vm::vm_peek(int addr){
         return 0;
     }
 
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+    n64GraphicsMemoryRead(_graphics, addr, 1);
+#endif
     return _memory->data[addr];
 }
 
 int16_t Vm::vm_peek2(int addr){
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+    n64GraphicsMemoryRead(_graphics, addr, 2);
+#endif
     //zepto8
     int16_t bits = 0;
     for (int i = 0; i < 2; ++i)
@@ -1434,6 +1521,11 @@ int16_t Vm::vm_peek2(int addr){
 
 //note: this should return a 32 bit fixed point number
 fix32 Vm::vm_peek4(int addr){
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+    n64GraphicsMemoryRead(_graphics, addr, 4);
+#endif
     //zepto8
     int32_t bits = 0;
     for (int i = 0; i < 4; ++i)
@@ -1454,6 +1546,11 @@ void Vm::vm_poke(int addr, uint8_t value){
         return;
     }
     
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+    n64GraphicsMemoryWrite(_graphics, addr, 1);
+#endif
     _memory->data[addr] = value;
     _audio->notifyMemoryWrite(addr, 1);
 }
@@ -1463,6 +1560,11 @@ void Vm::vm_poke2(int addr, int16_t value){
         return;
     }
 
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+    n64GraphicsMemoryWrite(_graphics, addr, 2);
+#endif
     _memory->data[addr] = (uint8_t)value;
     _memory->data[addr + 1] = (uint8_t)(value >> 8);
     _audio->notifyMemoryWrite(addr, 2);
@@ -1474,6 +1576,11 @@ void Vm::vm_poke4(int addr, fix32 value){
         return;
     }
 
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+    n64GraphicsMemoryWrite(_graphics, addr, 4);
+#endif
     uint32_t ubits = (uint32_t)value.bits();
     _memory->data[addr + 0] = (uint8_t)ubits;
     _memory->data[addr + 1] = (uint8_t)(ubits >> 8);
@@ -1579,6 +1686,11 @@ void Vm::vm_reload(int destaddr, int sourceaddr, int len, Cart* cart){
     if (len <= 0) {
         return;
     }
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+    n64GraphicsMemoryWrite(_graphics, destaddr, len);
+#endif
     memcpy(&_memory->data[destaddr], &cart->CartRom.data[sourceaddr], len);
     _audio->notifyMemoryWrite(destaddr, len);
 }
@@ -1660,6 +1772,11 @@ void Vm::vm_reload(int destaddr, int sourceaddr, int len, string filename){
             //todo: see what kind of error pico 8 throws, emulate
             return;
         }
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+        n64GraphicsMemoryWrite(_graphics, destaddr, len);
+#endif
         memcpy(&_memory->data[destaddr], &rom->data[sourceaddr], len);
         _audio->notifyMemoryWrite(destaddr, len);
         return;
@@ -1676,6 +1793,11 @@ void Vm::vm_memset(int destaddr, uint8_t val, int len){
         return;
     }
 
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+    n64GraphicsMemoryWrite(_graphics, destaddr, len);
+#endif
     memset(&_memory->data[destaddr], val, len);
     _audio->notifyMemoryWrite(destaddr, len);
 
@@ -1691,6 +1813,12 @@ void Vm::vm_memcpy(int destaddr, int sourceaddr, int len){
         return;
     }
 
+#if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
+                        defined(FAKE08_GFX_CMD_CENSUS) || \
+                        defined(FAKE08_GFX_CPU_CMDS))
+    n64GraphicsMemoryRead(_graphics, sourceaddr, len);
+    n64GraphicsMemoryWrite(_graphics, destaddr, len);
+#endif
     memcpy(&_memory->data[destaddr], &_memory->data[sourceaddr], len);
     _audio->notifyMemoryWrite(destaddr, len);
 }
@@ -1850,6 +1978,9 @@ void Vm::vm_run() {
     }
 
     //should combine this with other memory reset code
+#if defined(FAKE08_GFX_CPU_CMDS)
+    _graphics->discardCpuCommands();
+#endif
     _memory->Reset();
 
     //seed rng

@@ -1,6 +1,7 @@
 #include <string>
 #include <vector>
 #include <tuple>
+#include <climits>
 
 #include "doctest.h"
 #include "../source/graphics.h"
@@ -2927,6 +2928,47 @@ TEST_CASE("graphics class behaves as expected") {
         buffer = graphics->GetP8FrameBuffer();
         CHECK_EQ(buffer, picoRam.userData + 0x6000);
     }
+    SUBCASE("Deferred graphics range classification follows active mappings") {
+        auto has = [&](int address, int length, GraphicsMemoryRegion region) {
+            return (graphics->classifyMemoryRange(address, length) & region) != 0;
+        };
+
+        // Reset defaults: sprites at 0x0000 and screen at 0x6000.
+        CHECK(has(0x0000, 1, GraphicsMemorySpriteSource));
+        CHECK_FALSE(has(0x0000, 1, GraphicsMemoryFramebuffer));
+        CHECK(has(0x7fff, 1, GraphicsMemoryFramebuffer));
+        CHECK_FALSE(has(0x8000, 1, GraphicsMemoryFramebuffer));
+        CHECK_EQ(graphics->classifyMemoryRange(0x6000, 0),
+                 (uint32_t)GraphicsMemoryNone);
+
+        CHECK(has(0x5f00, 0x10, GraphicsMemoryRasterState));
+        CHECK(has(0x5f10, 0x10, GraphicsMemoryScreenPalette));
+        CHECK_FALSE(has(0x5f10, 0x10, GraphicsMemoryRasterState));
+        CHECK(has(0x5f20, 1, GraphicsMemorySubmitState));
+        CHECK(has(0x5f31, 4, GraphicsMemoryRasterState));
+        CHECK(has(0x5f54, 2, GraphicsMemoryMapping));
+
+        // A range crossing a boundary reports every region it intersects.
+        uint32_t crossing = graphics->classifyMemoryRange(0x5f0f, 2);
+        CHECK((crossing & GraphicsMemoryRasterState) != 0);
+        CHECK((crossing & GraphicsMemoryScreenPalette) != 0);
+
+        // Upper mappings use their exact 256-byte-granular base, not a list
+        // of conventional 0x80/0xa0/0xc0/0xe0 values. Nearby 8 KiB windows
+        // can therefore alias and must report both roles.
+        picoRam.hwState.screenDataMemMapping = 0x81;
+        picoRam.hwState.spriteSheetMemMapping = 0x80;
+        CHECK(has(0x8100, 1, GraphicsMemoryFramebuffer));
+        CHECK(has(0x8100, 1, GraphicsMemorySpriteSource));
+        CHECK_FALSE(has(0xa100, 1, GraphicsMemoryFramebuffer));
+
+        // Unsupported mapping bytes follow the same ordinary-buffer fallback
+        // as GetP8FrameBuffer/GetP8SpriteSheetBuffer.
+        picoRam.hwState.screenDataMemMapping = 0x40;
+        picoRam.hwState.spriteSheetMemMapping = 0x40;
+        CHECK(has(0x6000, 1, GraphicsMemoryFramebuffer));
+        CHECK(has(0x0000, 1, GraphicsMemorySpriteSource));
+    }
     SUBCASE("Sprite rendering with upper memory mapping") {
         picoRam.hwState.spriteSheetMemMapping = 0xC0;
         
@@ -2980,6 +3022,79 @@ TEST_CASE("graphics class behaves as expected") {
     //general teardown
     delete graphics;
 }
+static void referenceRectFill(PicoRam &ram, uint8_t *screen,
+                              int x1, int y1, int x2, int y2, uint8_t color) {
+    auto &ds = ram.drawState;
+    x1 -= ds.camera_x; x2 -= ds.camera_x;
+    y1 -= ds.camera_y; y2 -= ds.camera_y;
+    if (x1 > x2) std::swap(x1, x2);
+    if (y1 > y2) std::swap(y1, y2);
+    uint16_t const pattern = (uint16_t)ds.fillPattern[0] |
+                             ((uint16_t)ds.fillPattern[1] << 8);
+    uint8_t const writeMask = ram.hwState.colorBitmask & 15;
+    uint8_t const readMask = ram.hwState.colorBitmask >> 4;
+    for (int y = y1; y <= y2; ++y) {
+        for (int x = x1; x <= x2; ++x) {
+            if (x < ds.clip_xb || x >= ds.clip_xe ||
+                y < ds.clip_yb || y >= ds.clip_ye)
+                continue;
+            int const bit = 15 - ((x & 3) + (y & 3) * 4);
+            bool const alt = ((pattern >> bit) & 1) != 0;
+            if (alt && (ds.fillPatternTransparencyBit & 1))
+                continue;
+            uint8_t c = alt ? color >> 4 : color & 15;
+            c = ds.drawPaletteMap[c & 15] & 15;
+            uint8_t *const p = &screen[(y << 6) | (x >> 1)];
+            uint8_t const old = (x & 1) ? *p >> 4 : *p & 15;
+            c = (old & ~writeMask) | (c & writeMask & readMask);
+            *p = (x & 1) ? (uint8_t)((*p & 0x0f) | (c << 4))
+                         : (uint8_t)((*p & 0xf0) | c);
+        }
+    }
+}
+
+TEST_CASE("rectfill packed paths match a pixel-by-pixel reference") {
+    std::string fontdata = get_font_data();
+    PicoRam picoRam;
+    picoRam.Reset();
+    Graphics graphics(fontdata, &picoRam);
+    uint8_t reference[128 * 64];
+    uint32_t rng = 0xF11108u;
+    auto next = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 16; };
+
+    for (int trial = 0; trial < 400; ++trial) {
+        for (size_t i = 0; i < sizeof(reference); ++i)
+            picoRam.screenBuffer[i] = (uint8_t)next();
+        memcpy(reference, picoRam.screenBuffer, sizeof(reference));
+
+        auto &ds = picoRam.drawState;
+        ds.camera_x = (int16_t)((int)(next() % 41) - 20);
+        ds.camera_y = (int16_t)((int)(next() % 41) - 20);
+        ds.clip_xb = next() % 80; ds.clip_xe = ds.clip_xb + 1 + next() % (128 - ds.clip_xb);
+        ds.clip_yb = next() % 80; ds.clip_ye = ds.clip_yb + 1 + next() % (128 - ds.clip_yb);
+        ds.fillPattern[0] = (trial % 4 == 0) ? 0 : (uint8_t)next();
+        ds.fillPattern[1] = (trial % 4 == 0) ? 0 : (uint8_t)next();
+        ds.fillPatternTransparencyBit = (uint8_t)(next() & 1);
+        for (int c = 0; c < 16; ++c)
+            ds.drawPaletteMap[c] = (uint8_t)(next() & 15);
+        picoRam.hwState.colorBitmask =
+            (trial % 3 != 0) ? 0xff : (uint8_t)next();
+
+        int const x1 = (int)(next() % 201) - 36;
+        int const y1 = (int)(next() % 201) - 36;
+        int const x2 = (int)(next() % 201) - 36;
+        int const y2 = (int)(next() % 201) - 36;
+        uint8_t const color = (uint8_t)next();
+        graphics.rectfill(x1, y1, x2, y2, color);
+        referenceRectFill(picoRam, reference, x1, y1, x2, y2, color);
+
+        INFO("trial " << trial << " rect " << x1 << ',' << y1 << " to "
+             << x2 << ',' << y2 << " mask "
+             << (int)picoRam.hwState.colorBitmask);
+        CHECK(memcmp(reference, picoRam.screenBuffer, sizeof(reference)) == 0);
+    }
+}
+
 // A naive per-pixel sprite blit with the same camera/clip/palette/bitmask
 // semantics as Graphics::copySpriteToScreen. The production blitter writes
 // two pixels per byte through several specialized inner loops; this is the
@@ -3440,3 +3555,494 @@ TEST_CASE("a poked clip rect cannot push a glyph outside the frame buffer") {
 
     delete graphics;
 }
+
+TEST_CASE("coarse sprite batches match ordered spr calls") {
+    std::string fontdata = get_font_data();
+    PicoRam referenceRam;
+    PicoRam batchRam;
+    referenceRam.Reset();
+    batchRam.Reset();
+    memset(referenceRam.userData, 0, sizeof(referenceRam.userData));
+    memset(batchRam.userData, 0, sizeof(batchRam.userData));
+    Graphics reference(fontdata, &referenceRam);
+    Graphics batch(fontdata, &batchRam);
+
+    uint32_t random = 0x31c7a295u;
+    for (unsigned i = 0; i < sizeof(referenceRam.spriteSheetData); ++i) {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        // Include transparent nibbles often enough to exercise masked pairs.
+        uint8_t const value = (uint8_t)(random & 0xff);
+        referenceRam.spriteSheetData[i] = value;
+        batchRam.spriteSheetData[i] = value;
+    }
+
+    Graphics::SpriteBatchItem const items[] = {
+        { 0, 0, 0 }, { 1, 7, 3 }, { 17, 31, 29 }, { 255, 120, 120 },
+        { 8, -5, 12 }, { 31, 125, 44 }, { -1, 70, 70 }, { 256, 50, 50 },
+    };
+    auto drawReference = [&]() {
+        for (auto const &item : items)
+            reference.spr(item.sprite, item.x, item.y,
+                          fix32(1), fix32(1), false, false);
+    };
+
+    SUBCASE("default material with camera and clipping") {
+        reference.camera(3, -2);
+        batch.camera(3, -2);
+        reference.clip(4, 5, 113, 109);
+        batch.clip(4, 5, 113, 109);
+        drawReference();
+        batch.drawSpriteBatch(items, sizeof(items) / sizeof(items[0]));
+        REQUIRE(memcmp(referenceRam.screenBuffer, batchRam.screenBuffer,
+                       sizeof(referenceRam.screenBuffer)) == 0);
+    }
+
+    SUBCASE("palette change uses canonical fallback") {
+        reference.pal(3, 12, 0);
+        batch.pal(3, 12, 0);
+        drawReference();
+        batch.drawSpriteBatch(items, sizeof(items) / sizeof(items[0]));
+        REQUIRE(memcmp(referenceRam.screenBuffer, batchRam.screenBuffer,
+                       sizeof(referenceRam.screenBuffer)) == 0);
+    }
+
+    SUBCASE("mapped framebuffer uses canonical fallback") {
+        referenceRam.hwState.screenDataMemMapping = 0x80;
+        batchRam.hwState.screenDataMemMapping = 0x80;
+        drawReference();
+        batch.drawSpriteBatch(items, sizeof(items) / sizeof(items[0]));
+        REQUIRE(memcmp(referenceRam.userData, batchRam.userData, 0x2000) == 0);
+    }
+
+    SUBCASE("large ordered run remains byte exact") {
+        Graphics::SpriteBatchItem many[384];
+        for (unsigned i = 0; i < 384; ++i) {
+            many[i].sprite = (int16_t)((i * 29) % 272 - 8);
+            many[i].x = (int16_t)((i * 43) % 176 - 24);
+            many[i].y = (int16_t)((i * 71) % 176 - 24);
+            reference.spr(many[i].sprite, many[i].x, many[i].y,
+                          fix32(1), fix32(1), false, false);
+        }
+        batch.drawSpriteBatch(many, 384);
+        REQUIRE(memcmp(referenceRam.screenBuffer, batchRam.screenBuffer,
+                       sizeof(referenceRam.screenBuffer)) == 0);
+    }
+}
+
+TEST_CASE("map fixed tile kernel matches general sprite rendering") {
+    std::string fontdata = get_font_data();
+    PicoRam immediateRam;
+    PicoRam batchRam;
+    immediateRam.Reset();
+    batchRam.Reset();
+    memset(immediateRam.userData, 0, sizeof(immediateRam.userData));
+    memset(batchRam.userData, 0, sizeof(batchRam.userData));
+    Graphics immediate(fontdata, &immediateRam);
+    Graphics fast(fontdata, &batchRam);
+    immediate.setMapTileKernelEnabled(false);
+    fast.setMapTileKernelEnabled(true);
+    fast.setMapPhasedTileKernelEnabled(true);
+
+    uint32_t random = 0xc83d9175u;
+    for (unsigned i = 0; i < sizeof(immediateRam.spriteSheetData); ++i) {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        immediateRam.spriteSheetData[i] = (uint8_t)random;
+        batchRam.spriteSheetData[i] = (uint8_t)random;
+    }
+    for (int cell = 0; cell < 256; ++cell) {
+        uint8_t const flags = (cell % 3 == 0) ? 5 : 2;
+        immediateRam.spriteFlags[cell] = flags;
+        batchRam.spriteFlags[cell] = flags;
+    }
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 128; ++x) {
+            uint8_t const cell = (uint8_t)((x * 19 + y * 37) & 255);
+            immediate.mset(x, y, cell);
+            fast.mset(x, y, cell);
+        }
+    }
+
+    SUBCASE("aligned default-material interior and clipped edges") {
+        immediate.camera(8, -8); fast.camera(8, -8);
+        immediate.clip(3, 7, 119, 108); fast.clip(3, 7, 119, 108);
+        immediate.map(0, 0, 0, 2, 128, 64, 1);
+        fast.map(0, 0, 0, 2, 128, 64, 1);
+        REQUIRE(memcmp(immediateRam.screenBuffer, batchRam.screenBuffer,
+                       sizeof(immediateRam.screenBuffer)) == 0);
+    }
+
+    SUBCASE("mapped alias takes the general fallback") {
+        immediateRam.hwState.screenDataMemMapping = 0;
+        batchRam.hwState.screenDataMemMapping = 0;
+        immediate.map(0, 0, 0, 0, 17, 17, 0);
+        fast.map(0, 0, 0, 0, 17, 17, 0);
+        REQUIRE(memcmp(immediateRam.spriteSheetData,
+                       batchRam.spriteSheetData, 0x2000) == 0);
+    }
+
+    SUBCASE("custom material and odd phase take the general fallback") {
+        immediate.camera(3, 5); fast.camera(3, 5);
+        immediate.pal(6, 12, 0); fast.pal(6, 12, 0);
+        immediate.map(0, 0, -4, 2, 20, 20, 0);
+        fast.map(0, 0, -4, 2, 20, 20, 0);
+        REQUIRE(memcmp(immediateRam.screenBuffer, batchRam.screenBuffer,
+                       sizeof(immediateRam.screenBuffer)) == 0);
+    }
+
+    SUBCASE("default material uses even and odd packed phases") {
+        for (int phase = 1; phase < 8; ++phase) {
+            memset(immediateRam.screenBuffer, 0x97,
+                   sizeof(immediateRam.screenBuffer));
+            memset(batchRam.screenBuffer, 0x97,
+                   sizeof(batchRam.screenBuffer));
+            immediate.camera(phase, 5); fast.camera(phase, 5);
+            immediate.clip(1, 3, 124, 119); fast.clip(1, 3, 124, 119);
+            immediate.map(0, 0, 0, 0, 20, 20, 0);
+            fast.map(0, 0, 0, 0, 20, 20, 0);
+            REQUIRE(memcmp(immediateRam.screenBuffer, batchRam.screenBuffer,
+                           sizeof(immediateRam.screenBuffer)) == 0);
+        }
+    }
+}
+
+TEST_CASE("map direct source traversal matches mget traversal") {
+    std::string fontdata = get_font_data();
+    PicoRam referenceRam;
+    PicoRam directRam;
+    referenceRam.Reset();
+    directRam.Reset();
+    memset(referenceRam.userData, 0, sizeof(referenceRam.userData));
+    memset(directRam.userData, 0, sizeof(directRam.userData));
+    Graphics reference(fontdata, &referenceRam);
+    Graphics direct(fontdata, &directRam);
+    reference.setMapDirectReadEnabled(false);
+    direct.setMapDirectReadEnabled(true);
+
+    uint32_t random = 0x3a821f47u;
+    for (unsigned i = 0; i < sizeof(referenceRam.spriteSheetData); ++i) {
+        random = random * 1664525u + 1013904223u;
+        referenceRam.spriteSheetData[i] = (uint8_t)random;
+        directRam.spriteSheetData[i] = (uint8_t)random;
+    }
+    for (int i = 0; i < 256; ++i) {
+        referenceRam.spriteFlags[i] = (uint8_t)(i * 37);
+        directRam.spriteFlags[i] = (uint8_t)(i * 37);
+    }
+
+    auto compareMap = [&](int celx, int cely, int sx, int sy,
+                          int celw, int celh, uint8_t layer) {
+        reference.map(celx, cely, sx, sy, celw, celh, layer);
+        direct.map(celx, cely, sx, sy, celw, celh, layer);
+        REQUIRE(memcmp(referenceRam.screenBuffer, directRam.screenBuffer,
+                       sizeof(referenceRam.screenBuffer)) == 0);
+        REQUIRE(memcmp(referenceRam.spriteSheetData,
+                       directRam.spriteSheetData, 0x2000) == 0);
+        REQUIRE(memcmp(referenceRam.userData, directRam.userData,
+                       sizeof(referenceRam.userData)) == 0);
+    };
+
+    SUBCASE("ordinary map clips source and destination bounds") {
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 128; ++x) {
+                uint8_t const cell = (uint8_t)(x * 11 + y * 23);
+                reference.mset(x, y, cell);
+                direct.mset(x, y, cell);
+            }
+        reference.camera(8, -3); direct.camera(8, -3);
+        reference.clip(2, 5, 121, 111); direct.clip(2, 5, 121, 111);
+        compareMap(-9, -7, -4, 1, 150, 90, 4);
+    }
+
+    SUBCASE("screen-as-map observes earlier writes in the same traversal") {
+        referenceRam.hwState.screenDataMemMapping = 0;
+        directRam.hwState.screenDataMemMapping = 0;
+        compareMap(0, 31, 0, 0, 17, 17, 0);
+    }
+
+    SUBCASE("large mapped map uses user-data geometry") {
+        referenceRam.hwState.mapMemMapping = 0x80;
+        directRam.hwState.mapMemMapping = 0x80;
+        referenceRam.hwState.widthOfTheMap = 64;
+        directRam.hwState.widthOfTheMap = 64;
+        for (unsigned i = 0; i < sizeof(referenceRam.userData); ++i) {
+            uint8_t const value = (uint8_t)(i * 13 + 7);
+            referenceRam.userData[i] = value;
+            directRam.userData[i] = value;
+        }
+        compareMap(57, 250, -8, -8, 30, 30, 2);
+    }
+
+    SUBCASE("extreme source origins remain empty without overflow") {
+        compareMap(INT_MIN, INT_MIN, 0, 0, 40, 40, 0);
+    }
+
+    SUBCASE("extreme destination origins clip without overflow") {
+        compareMap(0, 0, INT_MIN, INT_MIN, INT_MAX, INT_MAX, 0);
+        compareMap(0, 0, INT_MAX, INT_MAX, INT_MAX, INT_MAX, 0);
+    }
+}
+
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+TEST_CASE("API sprite phase separation preserves ordered graphics semantics") {
+    std::string fontdata = get_font_data();
+    PicoRam immediateRam;
+    PicoRam deferredRam;
+    immediateRam.Reset();
+    deferredRam.Reset();
+    Graphics immediate(fontdata, &immediateRam);
+    Graphics deferred(fontdata, &deferredRam);
+    immediate.setCpuCommandsEnabled(false);
+    deferred.setCpuCommandsEnabled(false);
+    immediate.setSpriteBatchEnabled(false);
+    deferred.setSpriteBatchEnabled(true);
+
+    uint32_t random = 0x5b17e321u;
+    for (unsigned i = 0; i < sizeof(immediateRam.spriteSheetData); ++i) {
+        random = random * 1664525u + 1013904223u;
+        immediateRam.spriteSheetData[i] = (uint8_t)(random >> 24);
+        deferredRam.spriteSheetData[i] = (uint8_t)(random >> 24);
+    }
+    auto sprite = [](Graphics& graphics, int n, int x, int y) {
+        graphics.spr(n, x, y, fix32(1), fix32(1), false, false);
+    };
+    auto same = [&]() {
+        deferred.flushCpuCommands();
+        REQUIRE(memcmp(immediateRam.screenBuffer, deferredRam.screenBuffer,
+                       sizeof(immediateRam.screenBuffer)) == 0);
+    };
+
+    SUBCASE("capacity chunks and frame-style flush remain ordered") {
+        for (int i = 0; i < 97; ++i) {
+            int const n = (i * 29) % 272 - 8;
+            int const x = (i * 43) % 176 - 24;
+            int const y = (i * 71) % 176 - 24;
+            sprite(immediate, n, x, y);
+            sprite(deferred, n, x, y);
+        }
+        CHECK(deferred.cpuCommandsPending() > 0);
+        same();
+    }
+
+    SUBCASE("camera clip and palette changes are ordering barriers") {
+        sprite(immediate, 1, 12, 13);
+        sprite(deferred, 1, 12, 13);
+        CHECK(deferred.cpuCommandsPending() > 0);
+        immediate.camera(4, -3); deferred.camera(4, -3);
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+        sprite(immediate, 2, 31, 22); sprite(deferred, 2, 31, 22);
+        immediate.clip(9, 7, 81, 73); deferred.clip(9, 7, 81, 73);
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+        sprite(immediate, 3, 44, 39); sprite(deferred, 3, 44, 39);
+        immediate.pal(6, 12, 0); deferred.pal(6, 12, 0);
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+        sprite(immediate, 4, 52, 48); sprite(deferred, 4, 52, 48);
+        immediate.palt(7, true); deferred.palt(7, true);
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+        same();
+    }
+
+    SUBCASE("framebuffer reads and sprite-source writes materialize first") {
+        sprite(immediate, 6, 20, 20); sprite(deferred, 6, 20, 20);
+        CHECK_EQ(immediate.pget(21, 21), deferred.pget(21, 21));
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+
+        sprite(immediate, 7, 40, 40); sprite(deferred, 7, 40, 40);
+        immediate.sset(56, 0, 13); deferred.sset(56, 0, 13);
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+        sprite(immediate, 7, 64, 40); sprite(deferred, 7, 64, 40);
+        same();
+    }
+
+    SUBCASE("extended sprites flush earlier default sprites") {
+        sprite(immediate, 8, 16, 17); sprite(deferred, 8, 16, 17);
+        immediate.spr(9, 27, 29, fix32(2), fix32(1), true, false);
+        deferred.spr(9, 27, 29, fix32(2), fix32(1), true, false);
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+        same();
+    }
+}
+#endif
+
+#if defined(FAKE08_GFX_CPU_CMDS)
+TEST_CASE("CPU-deferred solid graphics are byte-exact and obey barriers") {
+    std::string fontdata = get_font_data();
+    PicoRam immediateRam;
+    PicoRam deferredRam;
+    immediateRam.Reset();
+    deferredRam.Reset();
+    Graphics immediate(fontdata, &immediateRam);
+    Graphics deferred(fontdata, &deferredRam);
+    immediate.setCpuCommandsEnabled(false);
+    deferred.setCpuCommandsEnabled(true);
+
+    auto both = [&](auto operation) {
+        operation(immediate);
+        operation(deferred);
+    };
+    auto requireSameScreen = [&]() {
+        deferred.flushCpuCommands();
+        REQUIRE(memcmp(immediateRam.screenBuffer, deferredRam.screenBuffer,
+                       sizeof(immediateRam.screenBuffer)) == 0);
+    };
+
+    SUBCASE("mixed primitives and shape decomposition") {
+        both([](Graphics &g) { g.cls(1); });
+        both([](Graphics &g) { g.pset(3, 4, 12); });
+        both([](Graphics &g) { g.line(2, 7, 120, 7, 8); });
+        both([](Graphics &g) { g.line(13, 2, 13, 110, 9); });
+        both([](Graphics &g) { g.line(4, 5, 119, 97, 10); });
+        both([](Graphics &g) { g.rectfill(17, 13, 91, 66, 3); });
+        both([](Graphics &g) { g.rect(7, 8, 101, 79, 14); });
+        both([](Graphics &g) { g.circ(43, 51, 17, 5); });
+        both([](Graphics &g) { g.circfill(88, 42, 13, 6); });
+        both([](Graphics &g) { g.oval(8, 74, 55, 119, 11); });
+        both([](Graphics &g) { g.rrectfill(62, 76, 49, 38, 8, 2); });
+
+        // Camera and clip are consumed before submission, while mapped color
+        // is captured in each command. Later state changes cannot affect it.
+        both([](Graphics &g) { g.camera(9, -4); g.clip(11, 9, 93, 88); });
+        both([](Graphics &g) { g.pal(2, 15, 0); });
+        both([](Graphics &g) { g.rectfill(14, 6, 104, 92, 2); });
+        both([](Graphics &g) { g.camera(); g.clip(); g.pal(0); });
+        requireSameScreen();
+    }
+
+    SUBCASE("queue capacity and cls supersession") {
+        both([](Graphics &g) { g.cls(0); });
+        for (int i = 0; i < 700; ++i) {
+            int const x = (i * 37) & 127;
+            int const y = (i * 61) & 127;
+            uint8_t const color = (uint8_t)((i % 15) + 1);
+            immediate.pset(x, y, color);
+            deferred.pset(x, y, color);
+        }
+        CHECK(deferred.cpuCommandsPending() > 0);
+        both([](Graphics &g) { g.cls(4); });
+        CHECK_EQ(deferred.cpuCommandsPending(), 1u);
+        both([](Graphics &g) { g.rectfill(1, 1, 126, 126, 7); });
+        requireSameScreen();
+    }
+
+    SUBCASE("reset-style discard does not materialize dead pixels") {
+        deferredRam.screenBuffer[0] = 0x21;
+        deferred.pset(0, 0, 15);
+        CHECK(deferred.cpuCommandsPending() > 0);
+        deferred.discardCpuCommands();
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+        CHECK_EQ((int)deferredRam.screenBuffer[0], 0x21);
+    }
+
+    SUBCASE("reads, writes, and immediate fallback preserve ordering") {
+        both([](Graphics &g) { g.cls(0); g.rectfill(2, 2, 40, 40, 5); });
+        CHECK(deferred.cpuCommandsPending() > 0);
+        deferred.cpuCommandMemoryRead(0x6000, 1);
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+
+        // Patterned material is deliberately outside the first command ABI.
+        // Its immediate path must first materialize earlier solid commands.
+        both([](Graphics &g) { g.rectfill(50, 3, 80, 22, 9); });
+        both([](Graphics &g) { g.fillp(0x5a5a); });
+        both([](Graphics &g) { g.rectfill(10, 30, 100, 77, 0x2e); });
+        both([](Graphics &g) { g.fillp(0); });
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+
+        both([](Graphics &g) { g.pset(127, 127, 13); });
+        deferred.cpuCommandMemoryWrite(0x6000, 1);
+        CHECK_EQ(deferred.cpuCommandsPending(), 0u);
+        requireSameScreen();
+    }
+
+    SUBCASE("active upper-memory framebuffer mapping") {
+        immediateRam.hwState.screenDataMemMapping = 0x80;
+        deferredRam.hwState.screenDataMemMapping = 0x80;
+        both([](Graphics &g) { g.cls(3); g.rectfill(9, 10, 117, 101, 12); });
+        deferred.flushCpuCommands();
+        REQUIRE(memcmp(immediateRam.userData, deferredRam.userData, 0x2000) == 0);
+        CHECK(deferred.cpuCommandsPending() == 0);
+    }
+
+    SUBCASE("randomized ordered stream matches at observation barriers") {
+        uint32_t random = 0x8f21c3d5u;
+        auto next = [&]() {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            return random;
+        };
+        auto coordinate = [&]() { return (int)(next() % 196) - 34; };
+
+        both([](Graphics &g) { g.cls(0); });
+        for (int i = 0; i < 1200; ++i) {
+            int const x1 = coordinate(), y1 = coordinate();
+            int const x2 = coordinate(), y2 = coordinate();
+            uint8_t const color = (uint8_t)(next() & 15);
+            switch (next() % 10) {
+            case 0:
+                both([&](Graphics &g) { g.pset(x1, y1, color); });
+                break;
+            case 1:
+                both([&](Graphics &g) { g.line(x1, y1, x2, y2, color); });
+                break;
+            case 2:
+                both([&](Graphics &g) { g.rectfill(x1, y1, x2, y2, color); });
+                break;
+            case 3:
+                both([&](Graphics &g) { g.rect(x1, y1, x2, y2, color); });
+                break;
+            case 4:
+			{
+				int const radius = (int)(next() % 18);
+                both([&](Graphics &g) { g.circfill(x1, y1, radius, color); });
+                break;
+			}
+            case 5:
+			{
+				int const x = (int)(next() % 80);
+				int const y = (int)(next() % 80);
+				int const w = 1 + (int)(next() % 64);
+				int const h = 1 + (int)(next() % 64);
+                both([&](Graphics &g) { g.clip(x, y, w, h); });
+                break;
+			}
+            case 6:
+			{
+				int16_t const x = (int16_t)((int)(next() % 33) - 16);
+				int16_t const y = (int16_t)((int)(next() % 33) - 16);
+                both([&](Graphics &g) { g.camera(x, y); });
+                break;
+			}
+            case 7:
+			{
+				uint8_t const from = (uint8_t)(next() & 15);
+				uint8_t const to = (uint8_t)(next() & 15);
+                both([&](Graphics &g) { g.pal(from, to, 0); });
+                break;
+			}
+            case 8:
+			{
+				int const pattern = (next() & 1) ? 0x33cc : 0;
+                both([&](Graphics &g) { g.fillp(pattern); });
+                break;
+			}
+            default:
+                both([](Graphics &g) { g.clip(); g.camera(); g.fillp(0); });
+                break;
+            }
+
+            if ((i % 37) == 36) {
+                int const px = (int)(next() & 127);
+                int const py = (int)(next() & 127);
+                CHECK_EQ(immediate.pget(px, py), deferred.pget(px, py));
+                REQUIRE(memcmp(immediateRam.screenBuffer,
+                               deferredRam.screenBuffer,
+                               sizeof(immediateRam.screenBuffer)) == 0);
+            }
+        }
+        requireSameScreen();
+    }
+}
+#endif

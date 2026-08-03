@@ -24,7 +24,8 @@ include $(N64_INST)/include/n64.mk
 N64_ROM_SAVETYPE = sram256k
 
 FAKE08_INCLUDES = -I../../source -I../../libs/z8lua -I../../libs/simpleini \
-                  -I../../libs/miniz -I../../libs/lodepng
+                  -I../../libs/miniz -I../../libs/lodepng \
+                  -I../../platform/n64/source
 
 N64_CFLAGS += $(FAKE08_INCLUDES)
 N64_CXXFLAGS += $(FAKE08_INCLUDES)
@@ -90,6 +91,231 @@ N64_CFLAGS += -DFAKE08_LUA_FASTGETARRAY
 N64_CXXFLAGS += -DFAKE08_LUA_FASTGETARRAY
 endif
 
+# Experimental cart-specific Lua trace tier. Its compact C-lite compiler emits
+# one native handler call per supported bytecode and has precise interpreter
+# bailout state. Live bytecode redirection remains disabled until the replay
+# oracle covers the first hot-loop subset.
+ifdef LUA_TRACE_JIT
+N64_CFLAGS += -DFAKE08_LUA_TRACE_JIT
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_JIT
+endif
+
+ifdef LUA_TRACE_BENCH
+ifndef LUA_TRACE_JIT
+$(error LUA_TRACE_BENCH requires LUA_TRACE_JIT=1)
+endif
+N64_CFLAGS += -DFAKE08_LUA_TRACE_BENCH
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_BENCH
+endif
+
+ifdef LUA_TRACE_LIVE
+ifndef LUA_TRACE_JIT
+$(error LUA_TRACE_LIVE requires LUA_TRACE_JIT=1)
+endif
+N64_CFLAGS += -DFAKE08_LUA_TRACE_LIVE
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_LIVE
+# Runtime detection helpers sit ahead of the fixed interpreter window. Let
+# this opt-in experiment advance the VM instead of overlapping its anchor;
+# shipping remains at its measured cache color until the trace tier wins.
+LDFLAGS += --defsym=__fake08_relax_lua_layout=1
+LDFLAGS += --defsym=__fake08_lua_trace_layout=1
+endif
+
+ifdef LUA_TRACE_EXEC_OFF
+ifndef LUA_TRACE_LIVE
+$(error LUA_TRACE_EXEC_OFF requires LUA_TRACE_LIVE=1)
+endif
+N64_CFLAGS += -DFAKE08_LUA_TRACE_EXEC_OFF
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_EXEC_OFF
+endif
+
+ifdef LUA_TRACE_PSET_OFF
+ifndef LUA_TRACE_LIVE
+$(error LUA_TRACE_PSET_OFF requires LUA_TRACE_LIVE=1)
+endif
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_PSET_OFF
+endif
+
+ifdef LUA_TRACE_SETTABLE_OFF
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_SETTABLE_OFF
+endif
+
+ifdef LUA_TRACE_ARITH_OFF
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_ARITH_OFF
+endif
+
+ifdef LUA_TRACE_RECORDED_CALLS_OFF
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_RECORDED_CALLS_OFF
+endif
+
+# Matched-layout control for the coarse sprite-only trace batch. Both builds
+# retain the batch renderer and trace handlers; the control changes one mode
+# byte so any timing delta is not an I-cache relocation artifact.
+ifdef LUA_TRACE_SPRITE_BATCH_OFF
+ifndef LUA_TRACE_LIVE
+$(error LUA_TRACE_SPRITE_BATCH_OFF requires LUA_TRACE_LIVE=1)
+endif
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_SPRITE_BATCH_OFF
+endif
+
+ifdef LUA_TRACE_DATA_PAD
+N64_CXXFLAGS += -DFAKE08_LUA_TRACE_DATA_PAD=$(LUA_TRACE_DATA_PAD)
+endif
+
+# Matched-layout control for print's no-frame/no-allocation fast builtin.
+# Both implementations remain linked; this changes only sandbox registration.
+ifdef PRINT_FAST_OFF
+N64_CXXFLAGS += -DFAKE08_PRINT_FAST_OFF
+endif
+
+# Retain both print entry points in a full I-cache-period window so the
+# registration A/B is genuinely matched under --gc-sections. Moving the pair
+# within this window changes only their cache color; all later text/data stays
+# at the same address. Values are byte offsets and must be 32-byte aligned.
+PRINT_FAST_OFFSET ?= 0
+LDFLAGS += --defsym=__fake08_print_layout=1
+LDFLAGS += --defsym=__fake08_print_offset=$(PRINT_FAST_OFFSET)
+
+# Matched control for raw traversal of pal({...}) tables.  As above, both
+# variants retain both paths and differ only in one initialized data byte.
+ifdef PAL_TABLE_FAST_OFF
+N64_CFLAGS += -DFAKE08_PAL_TABLE_FAST_OFF
+N64_CXXFLAGS += -DFAKE08_PAL_TABLE_FAST_OFF
+endif
+
+# Matched control for direct array-part copies in table.unpack().  Both arms
+# retain the path and differ only in one initialized byte.
+ifdef UNPACK_FAST_OFF
+N64_CFLAGS += -DFAKE08_UNPACK_FAST_OFF
+N64_CXXFLAGS += -DFAKE08_UNPACK_FAST_OFF
+endif
+
+# Direct poke() writes which cannot overlap SFX RAM. Both paths remain in the
+# binary so this one-byte mode switch gives layout-identical A/B ROMs.
+ifdef POKE_DIRECT_OFF
+N64_CFLAGS += -DFAKE08_POKE_DIRECT_OFF
+N64_CXXFLAGS += -DFAKE08_POKE_DIRECT_OFF
+endif
+
+# Whole-rectangle clipping and packed-row fill. The volatile mode byte keeps
+# control/live code layout identical for I-cache-safe A/B measurements.
+ifdef RECT_SOLID_FAST_OFF
+N64_CFLAGS += -DFAKE08_RECT_SOLID_FAST_OFF
+N64_CXXFLAGS += -DFAKE08_RECT_SOLID_FAST_OFF
+endif
+
+# Precomputed full-mask pen state for diagonal Bresenham lines.
+ifdef LINE_DIRECT_FAST_OFF
+N64_CFLAGS += -DFAKE08_LINE_DIRECT_FAST_OFF
+N64_CXXFLAGS += -DFAKE08_LINE_DIRECT_FAST_OFF
+endif
+
+# Experimental RSP-owned PICO framebuffer probe. Solid spans and default
+# sprites are emitted as compact rspq commands; CPU readers synchronize only
+# at PICO-8 observation barriers. Catalog results keep this opt-in: stretched
+# and general-palette CPU blits still cause 8 KiB ownership transitions, and
+# long graphics commands increase audio's RSPQ wait.
+ifdef GFX_RSP_CMDS
+N64_CFLAGS += -DFAKE08_GFX_RSP_CMDS
+N64_CXXFLAGS += -DFAKE08_GFX_RSP_CMDS
+endif
+
+# CPU-deferred graphics prototype. Stage-1 measurements rejected its current
+# per-primitive record/replay policy (see docs/n64-performance-architecture.md),
+# so it remains opt-in research code. Both live and control ROMs contain the
+# same queue/replay code; GFX_CPU_CMDS_OFF changes only the initialized mode
+# byte so timing comparisons retain identical code and data layout.
+ifdef GFX_CPU_CMDS
+ifdef GFX_RSP_CMDS
+$(error GFX_CPU_CMDS and GFX_RSP_CMDS are alternative framebuffer owners)
+endif
+N64_CFLAGS += -DFAKE08_GFX_CPU_CMDS
+N64_CXXFLAGS += -DFAKE08_GFX_CPU_CMDS
+endif
+ifdef GFX_CPU_CMDS_OFF
+ifndef GFX_CPU_CMDS
+$(error GFX_CPU_CMDS_OFF requires GFX_CPU_CMDS=1)
+endif
+N64_CFLAGS += -DFAKE08_GFX_CPU_CMDS_OFF
+N64_CXXFLAGS += -DFAKE08_GFX_CPU_CMDS_OFF
+endif
+ifdef GFX_CPU_CMD_BYTES
+ifndef GFX_CPU_CMDS
+$(error GFX_CPU_CMD_BYTES requires GFX_CPU_CMDS=1)
+endif
+N64_CFLAGS += -DFAKE08_GFX_CPU_CMD_BYTES=$(GFX_CPU_CMD_BYTES)
+N64_CXXFLAGS += -DFAKE08_GFX_CPU_CMD_BYTES=$(GFX_CPU_CMD_BYTES)
+endif
+
+# Coarse default-sprite phase separation. Reuse the proven CPU command/barrier
+# plumbing, but leave rejected solid-primitive capture disabled unless the
+# caller explicitly requested GFX_CPU_CMDS as well. The control retains every
+# helper and changes only the initialized sprite mode byte.
+ifdef GFX_SPRITE_BATCH
+ifdef GFX_CPU_CMDS
+$(error GFX_SPRITE_BATCH and GFX_CPU_CMDS use alternative CPU queues)
+endif
+ifdef GFX_RSP_CMDS
+$(error GFX_SPRITE_BATCH and GFX_RSP_CMDS are alternative framebuffer owners)
+endif
+N64_CFLAGS += -DFAKE08_GFX_CPU_CMDS -DFAKE08_GFX_CPU_CMDS_OFF
+N64_CXXFLAGS += -DFAKE08_GFX_CPU_CMDS -DFAKE08_GFX_CPU_CMDS_OFF
+N64_CFLAGS += -DFAKE08_GFX_SPRITE_BATCH
+N64_CXXFLAGS += -DFAKE08_GFX_SPRITE_BATCH
+endif
+ifdef GFX_SPRITE_BATCH_OFF
+ifndef GFX_SPRITE_BATCH
+$(error GFX_SPRITE_BATCH_OFF requires GFX_SPRITE_BATCH=1)
+endif
+N64_CFLAGS += -DFAKE08_GFX_SPRITE_BATCH_OFF
+N64_CXXFLAGS += -DFAKE08_GFX_SPRITE_BATCH_OFF
+endif
+
+# Fixed default-material map tile kernel. The high-level map producer proves
+# the 8x8, unflipped geometry and prepares mappings/material once per call. It
+# is a shipping default; the matched control keeps it linked and changes only
+# its mode byte. RSP ownership, sprite deferral, and census builds disable it
+# internally so their ordering/accounting remains authoritative.
+ifdef MAP_TILE_KERNEL_OFF
+N64_CFLAGS += -DFAKE08_MAP_TILE_KERNEL_OFF
+N64_CXXFLAGS += -DFAKE08_MAP_TILE_KERNEL_OFF
+endif
+
+# Extend the fixed map kernel to arbitrary packed-pixel horizontal phases. The
+# control retains the code but restricts eligibility to the original 8-pixel
+# aligned path.
+ifdef MAP_PHASED_TILE_OFF
+N64_CFLAGS += -DFAKE08_MAP_PHASED_TILE_OFF
+N64_CXXFLAGS += -DFAKE08_MAP_PHASED_TILE_OFF
+endif
+
+# Hoist map geometry and source bounds once per map() call, then stream cells
+# directly in draw order. The off switch changes one initialized byte so its
+# timing control retains identical code and layout.
+ifdef MAP_DIRECT_READ_OFF
+N64_CFLAGS += -DFAKE08_MAP_DIRECT_READ_OFF
+N64_CXXFLAGS += -DFAKE08_MAP_DIRECT_READ_OFF
+endif
+
+# Stage-0 deferred-graphics workload census. The immediate renderer remains
+# authoritative; this only simulates command bytes, queue capacity, state
+# records, observation barriers, fallbacks, and safe coalescing. Pair with a
+# normal PROFILE level when using catalog_sweep.py so the runner retains its
+# ordinary progress/dump oracle.
+ifdef GFX_CMD_CENSUS
+N64_CFLAGS += -DFAKE08_GFX_CMD_CENSUS
+N64_CXXFLAGS += -DFAKE08_GFX_CMD_CENSUS
+# This observer adds substantial generic graphics text and does not produce
+# timing intended for shipping comparisons. Let the Lua window relax just as
+# detailed Lua observers do, so an unrelated hot-helper growth cannot make the
+# profiling ROM fail its shipping cache-color reservation at link time.
+LDFLAGS += --defsym=__fake08_relax_lua_layout=1
+endif
+ifdef GFX_CMD_CENSUS_DUMP_N
+N64_CFLAGS += -DFAKE08_GFX_CMD_CENSUS_DUMP_FRAMES=$(GFX_CMD_CENSUS_DUMP_N)
+N64_CXXFLAGS += -DFAKE08_GFX_CMD_CENSUS_DUMP_FRAMES=$(GFX_CMD_CENSUS_DUMP_N)
+endif
+
 # Lua profiling (libs/z8lua/luaprof.h). Step() is otherwise a single opaque
 # bucket in kProfileStep, which cannot tell a VM problem from a graphics
 # problem. Three levels, each perturbing a different thing -- don't read two
@@ -115,6 +341,10 @@ endif
 #   PROFILE_PAIRS=1 with PROFILE=2 or 5 ranks exact, statically adjacent
 #              opcode pairs. Its 11 KiB observer matrix is for selecting
 #              superinstructions; never compare its timing with shipping.
+#   PROFILE_LOOPS=1 with PROFILE=2 or 5 counts taken backward bytecode edges
+#              and ranks their static spans. This is the low-frequency probe
+#              for deciding whether a small per-cart trace compiler can cover
+#              enough dispatches to justify executable-code machinery.
 #
 # NOTE make does not track flag changes, so switching PROFILE levels -- or
 # turning it off -- needs a `make clean` first, or you get a ROM whose object
@@ -150,6 +380,14 @@ else
 $(error PROFILE_PAIRS requires PROFILE=2 or PROFILE=5)
 endif
 endif
+ifdef PROFILE_LOOPS
+ifneq ($(filter $(PROFILE),2 5),)
+N64_CFLAGS += -DLUA_PROFILE_LOOPS
+N64_CXXFLAGS += -DLUA_PROFILE_LOOPS
+else
+$(error PROFILE_LOOPS requires PROFILE=2 or PROFILE=5)
+endif
+endif
 ifdef PROFILE_ALL_OPS
 N64_CFLAGS += -DLUA_PROFILE_ALL_OPS
 N64_CXXFLAGS += -DLUA_PROFILE_ALL_OPS
@@ -157,6 +395,13 @@ endif
 ifeq ($(PROFILE),5)
 N64_CFLAGS += -DLUA_PROFILE_TABLES
 N64_CXXFLAGS += -DLUA_PROFILE_TABLES
+endif
+# Slow carts may not reach the normal 128-PICO-frame Lua dump before an
+# unattended catalog sample completes. A shorter observer cadence is useful
+# for multi-phase probes such as PROFILE_LOOPS; it changes logging only.
+ifdef PROFILE_DUMP_N
+N64_CFLAGS += -DFAKE08_LUA_PROFILE_DUMP_FRAMES=$(PROFILE_DUMP_N)
+N64_CXXFLAGS += -DFAKE08_LUA_PROFILE_DUMP_FRAMES=$(PROFILE_DUMP_N)
 endif
 endif
 
@@ -532,10 +777,19 @@ N64PLAT_SRCS = platform/n64/source/N64Host.cpp \
                platform/n64/source/n64_getopt_shim.c \
                platform/n64/source/AudioRsp.cpp
 
+ifdef LUA_TRACE_JIT
+N64PLAT_SRCS += platform/n64/source/LuaTraceJit.cpp
+endif
+
 # n64.mk's generic %.o: %.S rule auto-detects RSP ucode by filename prefix
 # ("rsp"*), so rsp_synth.S needs no special Makefile handling beyond being
 # listed as a source -- see AudioRsp.cpp's DEFINE_RSP_UCODE(rsp_synth).
 N64PLAT_ASM_SRCS = platform/n64/source/rsp_synth.S
+
+ifdef GFX_RSP_CMDS
+N64PLAT_SRCS += platform/n64/source/GraphicsRsp.cpp
+N64PLAT_ASM_SRCS += platform/n64/source/rsp_graphics.S
+endif
 
 CPP_SRCS = $(CORE_SRCS) $(LODEPNG_SRCS) $(filter %.cpp,$(N64PLAT_SRCS))
 C_SRCS = $(MINIZ_SRCS) $(SIMPLEINI_SRCS) $(filter %.c,$(N64PLAT_SRCS))

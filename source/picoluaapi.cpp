@@ -27,12 +27,80 @@ using namespace std;
 // frame. Behaviour is unchanged: anything the fast path does not handle falls
 // back to the real API. See libs/z8lua/luafastarg.h.
 #include <luafastarg.h>
+#include <ltable.h>
+#include <lvm.h>
+
+#if defined(__N64__)
+#define PRINT_ENTRY_SECTION(name) \
+    __attribute__((noinline, used, section(".lua_print." name)))
+#else
+#define PRINT_ENTRY_SECTION(name)
+#endif
 
 Graphics* _graphicsForLuaApi;
 Input* _inputForLuaApi;
 Vm* _vmForLuaApi;
 Audio* _audioForLuaApi;
 PicoRam* _ramForLuaApi;
+
+#if defined(__N64__)
+namespace {
+    volatile uint8_t g_palTableFastMode =
+#if defined(FAKE08_PAL_TABLE_FAST_OFF)
+        2;
+#else
+        1;
+#endif
+
+    volatile uint8_t g_pokeDirectMode =
+#if defined(FAKE08_POKE_DIRECT_OFF)
+        2;
+#else
+        1;
+#endif
+}
+#endif
+
+static inline bool rawTableNumber(const TValue* value, lua_Number* result) {
+    if (ttisnumber(value)) {
+        *result = nvalue(value);
+        return true;
+    }
+
+    TValue converted;
+    TValue const* number = luaV_tonumber(value, &converted);
+    if (number == nullptr)
+        return false;
+    *result = nvalue(number);
+    return true;
+}
+
+static void applyPaletteTable(Table* table, int16_t palette) {
+    // lua_next visits the array part first, then every occupied hash node.
+    // pal() neither mutates the Lua table nor invokes Lua, so walking those
+    // same storage arrays directly is safe and avoids 2 pushes, lua_next's
+    // key lookup, and four generic API conversions per palette entry.
+    for (int i = 0; i < table->sizearray; ++i) {
+        TValue const* value = &table->array[i];
+        lua_Number mapped;
+        if (!ttisnil(value) && rawTableNumber(value, &mapped))
+            _graphicsForLuaApi->pal((uint8_t)(i + 1), (uint8_t)mapped,
+                                    (uint8_t)palette);
+    }
+
+    for (int i = 0; i < sizenode(table); ++i) {
+        Node const* node = gnode(table, i);
+        TValue const* value = gval(node);
+        if (ttisnil(value))
+            continue;
+
+        lua_Number key, mapped;
+        if (rawTableNumber(gkey(node), &key) &&
+            rawTableNumber(value, &mapped))
+            _graphicsForLuaApi->pal((uint8_t)key, (uint8_t)mapped,
+                                    (uint8_t)palette);
+    }
+}
 
 void initPicoApi(PicoRam* memory, Graphics* graphics, Input* input, Vm* vm, Audio* audio){
     _graphicsForLuaApi = graphics;
@@ -349,7 +417,7 @@ int rrectfill(lua_State *L, StkId args, int nargs){
     return 0;
 }
 
-int print(lua_State *L){
+PRINT_ENTRY_SECTION("ordinary") int print(lua_State *L){
     int numArgs = lua_gettop(L);
     if (numArgs == 0){
         return 0;
@@ -410,6 +478,59 @@ int print(lua_State *L){
     lua_pushinteger(L, newx);
     return 1;
 }
+
+/* Common print calls need neither a Lua C frame nor a temporary std::string.
+ * Format numbers into caller-local storage instead of coercing the TValue to
+ * a GC string; the renderer consumes an explicit byte span and therefore
+ * preserves embedded P8SCII NUL/control bytes. */
+PRINT_ENTRY_SECTION("fast") int print(lua_State *L, StkId args, int nargs) {
+    (void)L;
+    if (nargs == 0) return 0;
+
+    const TValue* value = args;
+    const char* chars = "";
+    size_t length = 0;
+    char number[LUAI_MAXNUMBER2STR];
+    if (ttisnil(value)) {
+        chars = "[nil]";
+        length = 5;
+    } else if (ttisstring(value)) {
+        chars = svalue(value);
+        length = tsvalue(value)->len;
+    } else if (ttisnumber(value)) {
+        length = static_cast<size_t>(lua_number2str(number, nvalue(value)));
+        chars = number;
+    } else if (ttisboolean(value)) {
+        bool const truth = bvalue(value) != 0;
+        chars = truth ? "true" : "false";
+        length = truth ? 4 : 5;
+    } else if (ttisfunction(value)) {
+        chars = "[function]";
+        length = 10;
+    }
+
+    int newx;
+    if (nargs < 2) {
+        newx = printSpan(chars, length);
+    } else if (nargs == 2) {
+        _graphicsForLuaApi->color(static_cast<int>(fastarg_num(args, nargs, 2)));
+        newx = printSpan(chars, length);
+    } else if (nargs == 3) {
+        int const x = static_cast<int>(fastarg_num(args, nargs, 2));
+        int const y = static_cast<int>(fastarg_num(args, nargs, 3));
+        newx = printSpan(chars, length, x, y);
+    } else {
+        int const x = static_cast<int>(fastarg_num(args, nargs, 2));
+        int const y = static_cast<int>(fastarg_num(args, nargs, 3));
+        uint8_t const color = static_cast<uint8_t>(
+            static_cast<int>(fastarg_num(args, nargs, 4)));
+        newx = printSpan(chars, length, x, y, color);
+    }
+    setnvalue(args - 1, cast_num(newx));
+    return 1;
+}
+
+#undef PRINT_ENTRY_SECTION
 
 int spr(lua_State *L, StkId args, int nargs) {
     if (nargs < 3) {
@@ -649,6 +770,16 @@ int pal(lua_State *L) {
     if (lua_istable(L, 1)){
         if (numArgs > 1) {
             p = lua_tonumber(L,2);
+        }
+
+#if defined(__N64__)
+        if (g_palTableFastMode == 1) {
+#else
+        {
+#endif
+            StkId const first = luafast_addr(L, 1);
+            applyPaletteTable(hvalue(first), p);
+            return 0;
         }
 
         /* table is in the stack at index 't'.
@@ -1136,6 +1267,26 @@ int peek(lua_State *L) {
     return numToReturn;
 }
 
+static inline void pokeByte(unsigned int address, uint8_t value) {
+#if defined(__N64__) && !defined(FAKE08_GFX_RSP_CMDS)
+    /* The fast ABI has already converted poke's address to uint16_t.  Outside
+    ** SFX RAM no subsystem observes byte writes on the shipping CPU graphics
+    ** path, so avoid a Vm call plus the audio-overlap test. */
+    if (g_pokeDirectMode == 1 && address < 0x10000u &&
+        (address < 0x3200u || address >= 0x4300u)) {
+#if defined(FAKE08_GFX_CMD_CENSUS)
+        _graphicsForLuaApi->n64CommandCensusMemoryWrite((int)address, 1);
+#endif
+#if defined(FAKE08_GFX_CPU_CMDS)
+        _graphicsForLuaApi->cpuCommandMemoryWrite((int)address, 1);
+#endif
+        _ramForLuaApi->data[address] = value;
+        return;
+    }
+#endif
+    _vmForLuaApi->vm_poke((int)address, value);
+}
+
 int poke(lua_State *L, StkId args, int nargs) {
     int numArgs = nargs;
 
@@ -1145,7 +1296,7 @@ int poke(lua_State *L, StkId args, int nargs) {
         val = fastarg_num(args, nargs, 2);
     }
 
-    _vmForLuaApi->vm_poke(dest, val);
+    pokeByte(dest, val);
 
     if (numArgs > 2) {
         //pico 8 docs say up to 8192
@@ -1155,7 +1306,7 @@ int poke(lua_State *L, StkId args, int nargs) {
         }
         for(int i = 1; i <= effectiveNumArgs; i++) {
             val = fastarg_num(args, nargs, 2 + i);
-            _vmForLuaApi->vm_poke(dest + i, val);
+            pokeByte((unsigned int)dest + (unsigned int)i, val);
         }
     }
 

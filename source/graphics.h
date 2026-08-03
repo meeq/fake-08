@@ -7,9 +7,29 @@
 #include <fix32.h>
 using namespace z8;
 
+enum GraphicsMemoryRegion : uint32_t {
+	GraphicsMemoryNone          = 0,
+	GraphicsMemoryFramebuffer   = 1u << 0,
+	GraphicsMemorySpriteSource  = 1u << 1,
+	GraphicsMemorySubmitState   = 1u << 2,
+	GraphicsMemoryRasterState   = 1u << 3,
+	GraphicsMemoryScreenPalette = 1u << 4,
+	GraphicsMemoryMapping       = 1u << 5,
+};
+
 
 class Graphics {
 	public:
+	// Compact input for callers that have already proved a run consists only
+	// of ordinary spr(n,x,y) calls. Replaying a run through the canonical
+	// blitter in one phase avoids repeatedly thrashing between VM and graphics
+	// instruction footprints without changing sprite semantics.
+	struct SpriteBatchItem {
+		int16_t sprite;
+		int16_t x;
+		int16_t y;
+	};
+
 	// Map geometry derived from the two hwState bytes at 0x5f56/0x5f57.
 	// mget()/mset() used to rebuild all of this on every call, and map()
 	// calls mget() once per tile -- so one mapdraw paid one integer divide
@@ -39,8 +59,66 @@ class Graphics {
 	uint8_t fontSpriteData[128 * 64];
 
 	PicoRam* _memory;
+	uint8_t* GetP8FrameBufferRaw();
 
 	MapGeometry _mapGeometry;
+
+	bool _mapTileKernelEnabled = true;
+	bool _mapPhasedTileKernelEnabled = true;
+	bool _mapDirectReadEnabled = true;
+
+#if defined(FAKE08_GFX_CPU_CMDS)
+	enum CpuCommandType : uint8_t {
+		CpuCommandCls,
+		CpuCommandPset,
+		CpuCommandHLine,
+		CpuCommandVLine,
+		CpuCommandLine,
+		CpuCommandRectFill,
+	};
+
+	struct CpuCommand {
+		int16_t x1, y1, x2, y2;
+		uint8_t type;
+		uint8_t color;
+	};
+
+#if defined(FAKE08_GFX_CPU_CMD_BYTES)
+	static constexpr unsigned kCpuCommandBytes = FAKE08_GFX_CPU_CMD_BYTES;
+#else
+	static constexpr unsigned kCpuCommandBytes = 2048;
+#endif
+	static constexpr unsigned kCpuCommandCapacity =
+		kCpuCommandBytes / sizeof(CpuCommand);
+	static_assert(kCpuCommandCapacity > 0,
+	              "deferred graphics queue must hold at least one command");
+
+	alignas(16) CpuCommand _cpuCommands[kCpuCommandCapacity];
+	unsigned _cpuCommandCount = 0;
+	bool _cpuCommandsEnabled = false;
+	bool _cpuCommandReplay = false;
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	alignas(16) SpriteBatchItem _spriteCommands[32];
+	unsigned _spriteCommandCount = 0;
+	bool _spriteBatchEnabled = false;
+	bool _spriteBatchReplay = false;
+#endif
+
+	bool cpuSolidMaterial(uint8_t &mappedColor) const;
+	bool cpuQueueCommand(CpuCommandType type, int x1, int y1,
+	                     int x2, int y2, uint8_t color);
+	bool cpuQueueSolid(CpuCommandType type, int x1, int y1,
+	                  int x2, int y2);
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	bool cpuQueueSprite(int sprite, int x, int y);
+	void flushSpriteCommands();
+#endif
+	void cpuQueueCls(uint8_t color);
+	void cpuReplaySolidHLine(uint8_t *screen, int x1, int x2,
+	                         int y, uint8_t color);
+	void cpuReplaySolidVLine(uint8_t *screen, int y1, int y2,
+	                         int x, uint8_t color);
+#endif
 
 	void copySpriteToScreen(
 		uint8_t* spritebuffer,
@@ -98,6 +176,46 @@ class Graphics {
 	uint8_t* GetP8SpriteSheetBuffer();
 	uint8_t* GetScreenPaletteMap();
 
+	// Classify a PICO-8 address range against the *active* framebuffer and
+	// sprite mappings. Deferred renderers, RSP ownership, and profiling must
+	// all agree on these ranges; hard-coding 0x0000 and 0x6000 misses upper-RAM
+	// mappings and aliases. The returned value is a GraphicsMemoryRegion mask.
+	uint32_t classifyMemoryRange(int address, int length) const;
+
+#if defined(FAKE08_GFX_CPU_CMDS)
+	// CPU-deferred renderer controls and semantic barriers. Geometry is queued
+	// only for the compact solid/full-mask material; every other path flushes
+	// and continues through the existing immediate renderer.
+	void flushCpuCommands();
+	// Reset/cart transitions replace the destination wholesale. Dropping the
+	// pending batch is both semantically correct and avoids replaying dead work
+	// through a framebuffer mapping that Reset is about to replace.
+	void discardCpuCommands();
+	void cpuCommandMemoryRead(int address, int length);
+	void cpuCommandMemoryWrite(int address, int length);
+	void setCpuCommandsEnabled(bool enabled);
+	bool cpuCommandsEnabled() const { return _cpuCommandsEnabled; }
+	unsigned cpuCommandsPending() const {
+		return _cpuCommandCount
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+		     + _spriteCommandCount
+#endif
+		     ;
+	}
+#if defined(FAKE08_GFX_SPRITE_BATCH)
+	void setSpriteBatchEnabled(bool enabled);
+	bool spriteBatchEnabled() const { return _spriteBatchEnabled; }
+#endif
+#endif
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+	// Stage-0 command-stream simulation. These only account for hypothetical
+	// barriers; the immediate renderer remains authoritative and unchanged.
+	void n64CommandCensusMemoryRead(int address, int length);
+	void n64CommandCensusMemoryWrite(int address, int length);
+	void n64CommandCensusEndFrame();
+#endif
+
 	bool isColorTransparent(uint8_t color);
 	uint8_t getDrawPalMappedColor(uint8_t color);
 	uint8_t getScreenPalMappedColor(uint8_t color);
@@ -107,6 +225,12 @@ class Graphics {
 
 	void pset(int x, int y);
 	void pset(int x, int y, uint8_t col);
+#if defined(__N64__) && defined(FAKE08_LUA_TRACE_JIT)
+	// Guarded trace specialization for the overwhelmingly common numeric
+	// pset() fast-C call. Its definition lives with the generated-code handlers
+	// so the complete path has a stable VR4300 I-cache color.
+	void n64TracePset(int x, int y, bool hasColor, uint8_t col);
+#endif
 	uint8_t pget(int x, int y);
 
 	uint8_t color();
@@ -175,6 +299,7 @@ class Graphics {
 		fix32 h,
 		bool flip_x,
 		bool flip_y);
+	void drawSpriteBatch(const SpriteBatchItem* items, unsigned count);
 
 	void sspr(
         int sx,
@@ -207,6 +332,15 @@ class Graphics {
 
 	void map(int celx, int cely, int sx, int sy, int celw, int celh);
 	void map(int celx, int cely, int sx, int sy, int celw, int celh, uint8_t layer);
+	void setMapTileKernelEnabled(bool enabled) {
+		_mapTileKernelEnabled = enabled;
+	}
+	void setMapPhasedTileKernelEnabled(bool enabled) {
+		_mapPhasedTileKernelEnabled = enabled;
+	}
+	void setMapDirectReadEnabled(bool enabled) {
+		_mapDirectReadEnabled = enabled;
+	}
 
 	void pal();
 	void pal(uint8_t p);

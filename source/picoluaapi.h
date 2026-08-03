@@ -37,6 +37,7 @@ int rectfill(lua_State *L, StkId args, int nargs);
 int rrect(lua_State *L, StkId args, int nargs);
 int rrectfill(lua_State *L, StkId args, int nargs);
 int print(lua_State *L);
+int print(lua_State *L, StkId args, int nargs);
 int spr(lua_State *L, StkId args, int nargs);
 int sspr(lua_State *L, StkId args, int nargs);
 int fget(lua_State *L, StkId args, int nargs);

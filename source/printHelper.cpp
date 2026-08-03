@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <string>
 
 #include "printHelper.h"
@@ -7,20 +8,34 @@
 #include "vm.h"
 #include "Audio.h"
 
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+#include "../platform/n64/source/GraphicsRsp.h"
+#endif
+
 PicoRam* _ph_mem;
 Graphics* _ph_graphics;
 Vm* _ph_vm;
 Audio* _ph_audio;
 
-void hexStrToBytes(std::string hex, uint8_t byteBuff[]) {
-  char buff[3];
-  buff[2] = 0;
-  for (unsigned int i = 0; i < hex.length(); i += 2) {
-    buff[0] = hex[i];
-    buff[1] = hex[i+1];
-    uint8_t byte = (uint8_t) strtol(buff, NULL, 16);
-    byteBuff[i/2] = byte;
-  }
+static uint8_t hexDigit(uint8_t ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return 0;
+}
+
+static uint32_t parseHex(const char* text, size_t length) {
+    uint32_t value = 0;
+    for (size_t i = 0; i < length; ++i)
+        value = (value << 4) | hexDigit(static_cast<uint8_t>(text[i]));
+    return value;
+}
+
+static void hexStrToBytes(const char* hex, size_t length,
+                          uint8_t byteBuff[]) {
+    for (size_t i = 0; i + 1 < length; i += 2)
+        byteBuff[i / 2] = static_cast<uint8_t>((hexDigit(hex[i]) << 4) |
+                                               hexDigit(hex[i + 1]));
 }
 
 void initPrintHelper(PicoRam* memory, Graphics* graphics, Vm* vm, Audio* audio) {
@@ -75,11 +90,18 @@ int pow2(int power){
     return 0;
 }
 
-int print(std::string str) {
+int print(const std::string& str) {
+    return printSpan(str.data(), str.size());
+}
+
+int printSpan(const char* str, size_t length) {
     //todo: default is not 0,0?
     int x = _ph_mem->drawState.text_x;
     int y = _ph_mem->drawState.text_y;
     if (y >= 127) {
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+        n64_graphics_rsp_sync_for_cpu();
+#endif
         //Memcy screen to itself offset by how many lines needed (y + line height)
         int lineHeight = 6; // possibly need to check if bigger font?
         int linesToCopy = 127 - lineHeight; 
@@ -100,9 +122,12 @@ int print(std::string str) {
         //Memcpy buffy back to screen
 
     }
-	int result = print(str, x, y);
+	int result = printSpan(str, length, x, y);
 
     if (_ph_mem->drawState.text_y >= 127) {
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_CMDS)
+        n64_graphics_rsp_sync_for_cpu();
+#endif
         int lineHeight = 5; // possibly need to check if bigger font?
         int linesToCopy = 127 - lineHeight; 
         int startY = _ph_mem->drawState.text_y - linesToCopy; 
@@ -123,17 +148,23 @@ int print(std::string str) {
 	return result;
 }
 
-int print(std::string str, int x, int y) {
-	return print(str, x, y, _ph_mem->drawState.color);
+int print(const std::string& str, int x, int y) {
+	return printSpan(str.data(), str.size(), x, y);
 }
 
-int print(std::string str, int x, int y, uint8_t c) {
+int printSpan(const char* str, size_t length, int x, int y) {
+	return printSpan(str, length, x, y, _ph_mem->drawState.color);
+}
+
+int print(const std::string& str, int x, int y, uint8_t c) {
+	return printSpan(str.data(), str.size(), x, y, c);
+}
+
+int printSpan(const char* str, size_t length, int x, int y, uint8_t c) {
 	_ph_graphics->color(c);
 
 	_ph_mem->drawState.text_x = x;
 	_ph_mem->drawState.text_y = y;
-    int length = str.length();
-    
     int homeX = x;
     int homeY = y;
     int prevX = x;
@@ -325,12 +356,12 @@ int print(std::string str, int x, int y, uint8_t c) {
                 //it looks like they behave exactly the same... /shrug
                 charHeight = forceCharHeight > 0 ? forceCharHeight : 8;
                 if (commandChar == ':' || commandChar == ';') {
-                    std::string hexStr = str.substr(n+1, 16);
+                    const char* hexStr = str + n + 1;
                     n+=16;
-                    hexStrToBytes(hexStr, charBytes);
+                    hexStrToBytes(hexStr, 16, charBytes);
                 }
                 else {
-                    std::string binStr = str.substr(n+1, 8);
+                    const char* binStr = str + n + 1;
                     n+=8;
                     for(size_t i = 0; i < 8; i++) {
                         charBytes[i] = binStr[i];
@@ -387,29 +418,31 @@ int print(std::string str, int x, int y, uint8_t c) {
                 //no wraping after this print call (may be pico 8 bug?)
                 cancelWrap = true;
 
-                std::string addrHexStr = str.substr(n+1, 4);
+                const char* addrHexStr = str + n + 1;
                 n+=4;
-                int addr = (int)strtol(addrHexStr.c_str(), NULL, 16);
+                int addr = static_cast<int>(parseHex(addrHexStr, 4));
 
-                int size = length - n;
-                std::string binStr = str.substr(n + 1, size);
-                n+=size;
+                size_t size = n + 1 < length ? length - (n + 1) : 0;
+                const char* binStr = str + n + 1;
+                n += size;
 
                 for(size_t i = 0; i < size; i++) {
                     _ph_mem->data[addr + i] = binStr[i];
                 }
             }
             else if (commandChar == '@'){
-                std::string addrHexStr = str.substr(n+1, 4);
+                const char* addrHexStr = str + n + 1;
                 n+=4;
-                int addr = (int)strtol(addrHexStr.c_str(), NULL, 16);
+                int addr = static_cast<int>(parseHex(addrHexStr, 4));
 
-                std::string sizeHexStr = str.substr(n+1, 4);
+                const char* sizeHexStr = str + n + 1;
                 n+=4;
 
-                int size = (int)strtol(sizeHexStr.c_str(), NULL, 16);
+                size_t size = static_cast<size_t>(parseHex(sizeHexStr, 4));
+                size_t const remaining = n + 1 < length ? length - (n + 1) : 0;
+                size = std::min(size, remaining);
 
-                std::string binStr = str.substr(n + 1, size);
+                const char* binStr = str + n + 1;
                 n+= size;
 
                 for(size_t i = 0; i < size; i++) {
@@ -427,9 +460,10 @@ int print(std::string str, int x, int y, uint8_t c) {
                 uint8_t outlineColorChar = str[++n];
                 outlineColor = p0CharToNum(outlineColorChar);
 
-                std::string neighborsHexStr = str.substr(n+1, 2);
+                const char* neighborsHexStr = str + n + 1;
                 n+=2;
-                outlineNeighbors = (uint8_t)strtol(neighborsHexStr.c_str(), NULL, 16);
+                outlineNeighbors = static_cast<uint8_t>(
+                    parseHex(neighborsHexStr, 2));
             }
             else if (commandChar == 'u'){
                 underline = true;
