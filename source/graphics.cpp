@@ -198,6 +198,14 @@ struct GraphicsCommandCensus {
 	uint32_t psetMergeCandidates;
 	uint32_t rectMergeCandidates;
 	uint32_t sourceAliases;
+	uint32_t textRuns;
+	uint32_t textEligibleRuns;
+	uint32_t textBytes;
+	uint32_t textEligibleBytes;
+	uint32_t textGlyphs;
+	uint32_t textControls;
+	uint32_t textRows;
+	uint64_t textCpuTicks;
 	uint32_t pendingBlits;
 	uint8_t dirtyState;
 	uint32_t materialGeneration;
@@ -454,6 +462,17 @@ static void censusDump() {
 		(unsigned long)g_commandCensus.ops[CensusBlit].calls,
 		(unsigned long)g_commandCensus.ops[CensusBlit].eligible,
 		(unsigned long)g_commandCensus.unsupportedCalls);
+	Logger_Write(
+		"gfxcmd text: runs=%lu eligible=%lu bytes=%lu/%lu glyphs=%lu "
+		"rows=%lu controls=%lu cpu_ticks=%llu\n",
+		(unsigned long)g_commandCensus.textRuns,
+		(unsigned long)g_commandCensus.textEligibleRuns,
+		(unsigned long)g_commandCensus.textBytes,
+		(unsigned long)g_commandCensus.textEligibleBytes,
+		(unsigned long)g_commandCensus.textGlyphs,
+		(unsigned long)g_commandCensus.textRows,
+		(unsigned long)g_commandCensus.textControls,
+		(unsigned long long)g_commandCensus.textCpuTicks);
 	Logger_Write(
 		"gfxcmd fallbacks: text=%lu/%llu stretch=%lu/%llu shape=%lu/%llu "
 		"tline=%lu/%llu alias=%lu/%llu\n",
@@ -854,6 +873,20 @@ void Graphics::n64CommandCensusMemoryWrite(int address, int length) {
 		censusMarkSubmitState();
 	if (regions & GraphicsMemoryRasterState)
 		censusMarkRasterState(CensusStateAll);
+}
+
+void Graphics::n64CommandCensusText(uint32_t bytes, uint32_t glyphs,
+	uint32_t rows, uint32_t controls, uint32_t cpuTicks, bool eligible) {
+	++g_commandCensus.textRuns;
+	g_commandCensus.textBytes += bytes;
+	g_commandCensus.textGlyphs += glyphs;
+	g_commandCensus.textControls += controls;
+	g_commandCensus.textRows += rows;
+	g_commandCensus.textCpuTicks += cpuTicks;
+	if (eligible) {
+		++g_commandCensus.textEligibleRuns;
+		g_commandCensus.textEligibleBytes += bytes;
+	}
 }
 
 void Graphics::n64CommandCensusEndFrame() {

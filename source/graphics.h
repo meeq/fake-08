@@ -213,6 +213,9 @@ class Graphics {
 	// barriers; the immediate renderer remains authoritative and unchanged.
 	void n64CommandCensusMemoryRead(int address, int length);
 	void n64CommandCensusMemoryWrite(int address, int length);
+	void n64CommandCensusText(uint32_t bytes, uint32_t glyphs,
+	                         uint32_t rows, uint32_t controls,
+	                         uint32_t cpuTicks, bool eligible);
 	void n64CommandCensusEndFrame();
 #endif
 

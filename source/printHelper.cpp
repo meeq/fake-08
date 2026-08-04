@@ -12,6 +12,10 @@
 #include "../platform/n64/source/GraphicsRsp.h"
 #endif
 
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+#include <libdragon.h>
+#endif
+
 PicoRam* _ph_mem;
 Graphics* _ph_graphics;
 Vm* _ph_vm;
@@ -195,6 +199,27 @@ int printSpan(const char* str, size_t length, int x, int y, uint8_t c) {
         charHeight = _ph_mem->data[0x5602];
     }
 
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+    // M0 census only: keep this observer out of shipping builds. The scan is
+    // deliberately conservative. A run is eligible for the first RSP text
+    // kernel only when it contains ordinary glyph bytes and uses the default
+    // transparent font; control sequences are counted but never classified as
+    // RSP-safe here.
+    uint32_t const censusStart = TICKS_READ();
+    uint32_t censusBytes = 0;
+    uint32_t censusGlyphs = 0;
+    uint32_t censusControls = 0;
+    for (size_t i = 0; i < length; ++i) {
+        uint8_t const byte = static_cast<uint8_t>(str[i]);
+        if (byte == 0) break;
+        ++censusBytes;
+        if (byte < 0x10) ++censusControls;
+        else ++censusGlyphs;
+    }
+    bool const censusEligible = printMode == 0 && censusControls == 0 &&
+        charWidth == 4 && charHeight == 6;
+#endif
+
     uint8_t* drawPal = _ph_mem->drawState.drawPaletteMap;
 
     int framesBetweenChars = 0;
@@ -208,6 +233,13 @@ int printSpan(const char* str, size_t length, int x, int y, uint8_t c) {
         if (ch == 0) { // null stop printing
             _ph_mem->drawState.text_x=x;
             _ph_mem->drawState.text_y=y;
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+            _ph_graphics->n64CommandCensusText(
+                censusBytes, censusGlyphs, censusGlyphs * 5,
+                censusControls, TICKS_READ() - censusStart,
+                censusEligible);
+#endif
 
             return x;
         }
@@ -613,6 +645,13 @@ int printSpan(const char* str, size_t length, int x, int y, uint8_t c) {
     lineHeight = lineHeight > 0 ? lineHeight : cancelWrap ? 0 : 6;
 	//todo: auto scrolling
 	_ph_mem->drawState.text_y = y + lineHeight;
+
+#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+    _ph_graphics->n64CommandCensusText(
+        censusBytes, censusGlyphs, censusGlyphs * 5,
+        censusControls, TICKS_READ() - censusStart,
+        censusEligible);
+#endif
 
 	return x;
 }

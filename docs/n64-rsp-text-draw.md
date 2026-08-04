@@ -20,6 +20,17 @@ This is an optimization of the canonical packed PICO-8 framebuffer. It must
 not introduce a second framebuffer or make `pget`, `peek`/`poke`, aliases, or
 overlapping source/destination operations observe stale pixels.
 
+## M0 census result
+
+The observer is now implemented behind `GFX_CMD_CENSUS` and adds no work to
+shipping builds. In the LD45 direct-boot replay, after the startup blocks, each
+60-frame census window contained 60 ordinary text calls and 990 glyph bytes
+(16.5 glyphs/frame), all eligible for the first transparent-font subset. The
+same windows contained no control bytes and about 1.0--1.1 million VR4300
+cycles of measured `printSpan` work. This is sufficient workload to justify an
+M1 command, but the census must still run across the catalog before enabling
+it by default; text-heavy startup/menu frames are not the whole workload.
+
 ## Proposed command
 
 The existing `rsp_graphics` overlay already has ordered `FillRect` and
