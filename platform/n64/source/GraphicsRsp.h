@@ -16,9 +16,10 @@ bool n64_graphics_rsp_blit_sprite(const uint8_t* spriteSheet,
                                   int width, int height,
                                   bool flipX, bool flipY);
 // Queue an ordinary transparent-font text run. The caller has already
-// resolved camera, clipping, and palette mapping; the RSP owns only the
-// packed framebuffer rows for this command. Runs longer than the bounded
-// staging slot are rejected so a cart cannot monopolize the queue.
+// resolved camera, clipping, and palette mapping; the CPU expands the small
+// glyph rows and the RSP owns only packed framebuffer rows for this command.
+// Runs longer than the bounded staging slot are rejected so a cart cannot
+// monopolize the queue.
 bool n64_graphics_rsp_text_run(const char* text, uint32_t length,
                                uint8_t* framebuffer, int x, int y,
                                uint8_t foreground,

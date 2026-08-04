@@ -14,6 +14,8 @@ namespace {
     constexpr size_t kFramebufferBytes = 128 * 128 / 2;
     constexpr unsigned kTextSlotCount = 8;
     constexpr unsigned kTextSlotBytes = 64;
+    constexpr unsigned kTextGlyphRows = 5;
+    constexpr unsigned kTextGlyphSlotBytes = kTextSlotBytes * kTextGlyphRows;
     constexpr unsigned kCmdFillRect = 0;
     constexpr unsigned kCmdBlitSprite = 1;
     constexpr unsigned kCmdTextRun = 2;
@@ -35,11 +37,10 @@ namespace {
     uint8_t* s_rspFramebuffer;
     const uint8_t* s_rspSpriteSource;
     bool s_pending;
-    alignas(16) uint8_t s_textStaging[kTextSlotCount][kTextSlotBytes];
+    alignas(16) uint8_t s_textStaging[kTextSlotCount][kTextGlyphSlotBytes];
     alignas(16) TextParams s_textParams[kTextSlotCount];
     unsigned s_textSlotsInFlight;
     unsigned s_textSlot;
-    const uint8_t* s_textFontSource;
 
     void cacheWritebackInvalidateFramebuffer(uint8_t* framebuffer) {
         // PicoRam promises 8-byte alignment because the CPU presentation path
@@ -81,7 +82,6 @@ void n64_graphics_rsp_init() {
     s_overlayId = rspq_overlay_register(&rsp_graphics);
     s_textSlotsInFlight = 0;
     s_textSlot = 0;
-    s_textFontSource = nullptr;
 }
 
 bool n64_graphics_rsp_fill_rect(uint8_t* framebuffer,
@@ -163,7 +163,20 @@ bool n64_graphics_rsp_text_run(const char* text, uint32_t length,
     }
 
     unsigned const slot = s_textSlot;
-    std::memcpy(s_textStaging[slot], text, length);
+    for (unsigned row = 0; row < kTextGlyphRows; ++row) {
+        int const py = y + (int)row;
+        for (unsigned glyph = 0; glyph < length; ++glyph) {
+            unsigned char const ch = (unsigned char)text[glyph];
+            uint8_t bits = defaultFontBinaryData[ch * 8u + row];
+            for (unsigned col = 0; col < 4; ++col) {
+                int const px = x + (int)glyph * 4 + (int)col;
+                if (py < clipY0 || py > clipY1 ||
+                    px < clipX0 || px > clipX1)
+                    bits = (uint8_t)(bits & ~(uint8_t)(1u << col));
+            }
+            s_textStaging[slot][row * kTextSlotBytes + glyph] = bits;
+        }
+    }
     TextParams &params = s_textParams[slot];
     params.x = (int16_t)x;
     params.y = (int16_t)y;
@@ -174,18 +187,14 @@ bool n64_graphics_rsp_text_run(const char* text, uint32_t length,
     params.clipX1 = (uint8_t)clipX1;
     params.clipY1 = (uint8_t)clipY1;
     std::memset(params.reserved, 0, sizeof(params.reserved));
-    // The slots are 16-byte aligned. Write back the complete slot so a DMA
-    // implementation that rounds a transfer up to a cache line never sees a
-    // stale tail from a previous, longer string.
-    cacheWritebackRange(s_textStaging[slot], kTextSlotBytes);
+    // The slots are 16-byte aligned. Write back the complete expanded slot so
+    // a DMA implementation that rounds a transfer up to a cache line never
+    // sees a stale tail from a previous, longer string.
+    cacheWritebackRange(s_textStaging[slot], kTextGlyphSlotBytes);
     cacheWritebackRange(&params, sizeof(params));
-    if (s_textFontSource != defaultFontBinaryData) {
-        cacheWritebackRange(defaultFontBinaryData, 2048);
-        s_textFontSource = defaultFontBinaryData;
-    }
 
     rspq_write(s_overlayId, kCmdTextRun,
-               PhysicalAddr(framebuffer), PhysicalAddr(defaultFontBinaryData),
+               PhysicalAddr(framebuffer), 0,
                PhysicalAddr(s_textStaging[slot]), PhysicalAddr(&params));
     rspq_flush();
     s_pending = true;
@@ -244,9 +253,16 @@ namespace {
         n64_graphics_rsp_sync_for_cpu();
         bool const match = std::memcmp(s_textTestCpu, s_textTestRsp,
                                        kFramebufferBytes) == 0;
-        if (!match)
+        if (!match) {
+            size_t first = 0;
+            while (first < kFramebufferBytes &&
+                   s_textTestCpu[first] == s_textTestRsp[first])
+                ++first;
             debugf("RSP text diff FAIL case=%u x=%d y=%d color=%u clip=%d..%d,%d..%d\n",
                    caseNo, x, y, foreground, clipX0, clipX1, clipY0, clipY1);
+            debugf("RSP text diff first=%u cpu=%02x rsp=%02x\n",
+                   (unsigned)first, s_textTestCpu[first], s_textTestRsp[first]);
+        }
         return match;
     }
 }
@@ -276,6 +292,11 @@ void n64_graphics_rsp_text_selftest() {
             }
         }
     }
+    // Exercise the fixed-stride staging path with a short run as well as the
+    // full 64-character stress case above.
+    ++total;
+    if (textTestCase(kGlyphs, 7, 3, 4, 5, 0, 0, 127, 127, total))
+        ++passed;
     debugf("RSP text diff: %u/%u packed framebuffer cases match\n", passed, total);
 }
 #endif

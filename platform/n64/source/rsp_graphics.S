@@ -25,7 +25,7 @@ GRAPHICS_DEST_ROW: .ds.b 64
     .balign 8
 GRAPHICS_TEXT_PARAMS: .ds.b 16
     .balign 8
-GRAPHICS_TEXT_BYTES: .ds.b 64
+GRAPHICS_TEXT_BYTES: .ds.b 320
     .balign 8
 GRAPHICS_TEXT_ROW: .ds.b 64
 
@@ -175,37 +175,25 @@ GraphicsFillWriteback:
     # GraphicsCmd_TextRun
     #
     # Render a bounded ordinary transparent-font run. The CPU supplies
-    # post-camera coordinates, an inclusive clip rectangle, and mapped
-    # foreground color in a 16-byte parameter block. The font atlas uses
-    # z8lua's existing eight-byte-per-glyph rows; only the four-pixel
-    # standard glyph width is admitted by the CPU guard.
+    # post-camera coordinates, pre-clipped glyph rows, and mapped foreground
+    # color in a 16-byte parameter block. Only the four-pixel standard glyph
+    # width is admitted by the CPU guard.
     #
     # ARGS:
     #   a0: framebuffer physical address
-    #   a1: default font atlas physical address
-    #   a2: staged text physical address
+    #   a1: reserved (the CPU expands glyph rows)
+    #   a2: staged glyph-row physical address
     #   a3: TextParams physical address
     #############################################################
 GraphicsCmd_TextRun:
     move s7, a0                    # framebuffer base
-    move s6, a1                    # font atlas base
     move s5, a2                    # text source
-    move s4, a3                    # parameter source
+    move t6, a3                    # parameter source (DMA helpers use s4)
 
     # Fetch the fixed-size parameter block first.
-    move s0, s4
+    move s0, t6
     li   s4, %lo(GRAPHICS_TEXT_PARAMS)
     li   t0, DMA_SIZE(16, 1)
-    li   t1, 0
-    jal  DMAIn
-    nop
-
-    # Then stage the exact text length into DMEM. The command is bounded to
-    # 64 bytes by the CPU side, so this cannot wrap the scratch buffer.
-    lbu  t0, %lo(GRAPHICS_TEXT_PARAMS) + 4
-    move s0, s5
-    li   s4, %lo(GRAPHICS_TEXT_BYTES)
-    addiu t0, t0, -1
     li   t1, 0
     jal  DMAIn
     nop
@@ -226,14 +214,17 @@ GraphicsTextRow:
     sltu t7, t7, t8
     bnez t7, GraphicsTextNextRow
     nop
-    lbu  t7, 7(s4)                 # clip y0
-    sltu t7, t8, t7
-    bnez t7, GraphicsTextNextRow
+    # Fetch just this font row. Keeping each transfer <=64 bytes avoids
+    # coupling the command to large RSP DMA requests, and DMAIn's adjusted
+    # destination handles a non-8-byte-aligned source offset.
+    move  s0, s5
+    li    s4, %lo(GRAPHICS_TEXT_BYTES)
+    addiu t0, s1, -1
+    li    t1, 0
+    jal   DMAIn
     nop
-    lbu  t7, 9(s4)                 # clip y1
-    sltu t7, t7, t8
-    bnez t7, GraphicsTextNextRow
-    nop
+    move  s6, s4
+    li    s4, %lo(GRAPHICS_TEXT_PARAMS)
 
     # Load one complete packed framebuffer row. The byte-wide RSP operation
     # below preserves pixels outside glyph bits and both x parities.
@@ -253,11 +244,7 @@ GraphicsTextGlyph:
     sltu t0, t3, s1
     beqz t0, GraphicsTextWriteRow
     nop
-    addiu t0, t3, %lo(GRAPHICS_TEXT_BYTES)
-    lbu  t1, 0(t0)                 # glyph byte
-    sll  t2, t1, 3
-    addu t2, s6, t2
-    addu t2, t2, t9
+    addu t2, s6, t3
     lbu  t1, 0(t2)                 # font row bits
     li   t4, 0                     # glyph column
 
@@ -275,15 +262,6 @@ GraphicsTextPixel:
     sltu t2, t2, t0
     bnez t2, GraphicsTextNextPixel
     nop
-    lbu  t2, 6(s4)                 # clip x0
-    sltu t2, t0, t2
-    bnez t2, GraphicsTextNextPixel
-    nop
-    lbu  t2, 8(s4)                 # clip x1
-    sltu t2, t2, t0
-    bnez t2, GraphicsTextNextPixel
-    nop
-
     li   t2, 1
     sll  t2, t2, t4
     and  t2, t1, t2
@@ -326,6 +304,9 @@ GraphicsTextWriteRow:
     nop
 
 GraphicsTextNextRow:
+    # CPU staging uses a fixed 64-byte stride so shorter runs do not require
+    # repacking the five row slots for every command.
+    addiu s5, s5, 64
     addiu t9, t9, 1
     li   t0, 5
     sltu t0, t9, t0
