@@ -1,4 +1,8 @@
+interrupt
 set pagination off
+# Ares' GDB stub accepts classic hex memory writes but logs binary X packets
+# as Unknown-Command. Keep the table loader compatible with that stub.
+set remote binary-download off
 python
 import gdb
 import re
