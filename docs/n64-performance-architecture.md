@@ -37,6 +37,12 @@ shape decomposition turns one API operation into many 10-byte pixel/span
 records, while even carts with chunkier fills generally regress. The queue is
 therefore opt-in and is not a shipping optimization.
 
+The next graphics scope is documented in `docs/n64-rsp-text-draw.md`. It moves
+the submission unit up to a whole transparent text run: the RSP renders all
+glyphs into a destination row buffer and performs one DMA writeback per row.
+The design keeps the canonical framebuffer and existing CPU observation
+barriers; it does not revive the rejected per-pixel CPU queue.
+
 This changes the gate below. Another CPU queue should only be attempted if its
 submission unit removes substantial existing work, such as a high-level glyph,
 sprite batch, or typed Lua loop. The preferred next prototype is a typed batch

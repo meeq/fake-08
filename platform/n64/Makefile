@@ -100,6 +100,27 @@ N64_CFLAGS += -DFAKE08_LUA_TRACE_JIT
 N64_CXXFLAGS += -DFAKE08_LUA_TRACE_JIT
 endif
 
+# Profile-guided AOT sidecar probe/compiler ABI. This is intentionally opt-in:
+# E0 fingerprints loaded Proto objects; the first E1 adapter only redirects
+# the exact audited LD45 `ease` helper after its fingerprint guard passes.
+ifdef LUA_AOT
+N64_CFLAGS += -DFAKE08_LUA_AOT
+N64_CXXFLAGS += -DFAKE08_LUA_AOT
+endif
+
+# E2 cart adapter: replace only the fingerprinted LD45 updatesaw function.
+# This is an audited, opt-in LD45 measurement tier; unexpected table shapes
+# return without updating rather than claiming general Lua fallback semantics.
+# Keep it separate from E1 so normal AOT smoke builds never change entity
+# semantics accidentally.
+ifdef LUA_AOT_E2
+ifndef LUA_AOT
+$(error LUA_AOT_E2 requires LUA_AOT=1)
+endif
+N64_CFLAGS += -DFAKE08_LUA_AOT_E2
+N64_CXXFLAGS += -DFAKE08_LUA_AOT_E2
+endif
+
 ifdef LUA_TRACE_BENCH
 ifndef LUA_TRACE_JIT
 $(error LUA_TRACE_BENCH requires LUA_TRACE_JIT=1)
@@ -366,6 +387,10 @@ endif
 ifdef PROFILE
 N64_CFLAGS += -DLUA_PROFILE
 N64_CXXFLAGS += -DLUA_PROFILE
+# Observer builds may grow the Lua hot section beyond the shipping 16 KiB
+# window. Mark that layout explicitly so the linker can relax only the
+# observer assertion; live trace experiments retain the hard shipping guard.
+LDFLAGS += --defsym=__fake08_profile_layout=1
 # The detailed observers expand helpers collected ahead of luaV_execute. Let
 # those images advance past the shipping cache-color reservation instead of
 # making the linker move backwards. PROFILE=4 deliberately has no such helper
@@ -802,6 +827,10 @@ N64PLAT_SRCS = platform/n64/source/N64Host.cpp \
 
 ifdef LUA_TRACE_JIT
 N64PLAT_SRCS += platform/n64/source/LuaTraceJit.cpp
+endif
+
+ifdef LUA_AOT
+N64PLAT_SRCS += platform/n64/source/N64LuaAot.cpp
 endif
 
 # n64.mk's generic %.o: %.S rule auto-detects RSP ucode by filename prefix

@@ -29,6 +29,10 @@
 #include "../platform/n64/source/GraphicsRsp.h"
 #endif
 
+#if defined(__N64__) && defined(FAKE08_LUA_AOT)
+#include "../platform/n64/source/N64LuaAot.h"
+#endif
+
 #if defined(__N64__) && (defined(FAKE08_GFX_RSP_CMDS) || \
                         defined(FAKE08_GFX_CMD_CENSUS) || \
                         defined(FAKE08_GFX_CPU_CMDS))
@@ -840,6 +844,13 @@ bool Vm::Step(){
     }
     else
     {
+#if defined(__N64__) && defined(FAKE08_LUA_AOT)
+        // __z8_run_cart only creates the coroutine. The cart sandbox and its
+        // lifecycle closures are materialized when __z8_tick first resumes
+        // that coroutine, so probe after this completed tick rather than at
+        // vm_run time (which would correctly find zero prototypes).
+        n64_lua_aot_probe_state(_luaState);
+#endif
         int tickResult = (int)lua_tonumber(_luaState, -1);
         ret = tickResult >= 0;
         // If __z8_tick returned -1, it means there was an error (already handled in Lua)
@@ -1046,6 +1057,9 @@ void Vm::CloseCart() {
     // The Lua state outlives carts and its pool can recycle Proto addresses.
     // Drop native identities before releasing the outgoing sandbox.
     luaV_tracejit_reset();
+#endif
+#if defined(__N64__) && defined(FAKE08_LUA_AOT)
+    n64_lua_aot_reset();
 #endif
     if (_loadedCart){
         Logger_Write("deleting cart\n");

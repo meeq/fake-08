@@ -178,7 +178,13 @@ SECTIONS {
    ASSERT(DEFINED(__fake08_lua_execute_pad)
           ? (__fake08_lua_execute_pad & 31) == 0 : 1,
           "LUA_EXEC_ICACHE_PAD must be a 32-byte I-cache-line multiple")
-   ASSERT(__lua_hot_end - __lua_hot_begin <= 0x4000,
+   /* Detailed PROFILE=2/5 observers add a counter update to every dispatch
+    * and are intentionally allowed to exceed the shipping cache window. They
+    * are count probes, not timing candidates; keeping the assertion for the
+    * normal layout preserves the hard shipping I$ budget while allowing the
+    * instrumented ROM to link and report its interval. */
+   ASSERT(DEFINED(__fake08_profile_layout)
+          || (__lua_hot_end - __lua_hot_begin <= 0x4000),
           "Lua hot region outgrew the VR4300's 16 KiB I-cache")
    ASSERT((__fake08_print_offset & 31) == 0,
           "PRINT_FAST_OFFSET must be a 32-byte I-cache-line multiple")
