@@ -571,6 +571,18 @@ N64_CXXFLAGS += -DFAKE08_AUDIO_OSC_KERNEL -DFAKE08_AUDIO_RSP_EVENTS
 N64_RSPASFLAGS += -DFAKE08_AUDIO_OSC_KERNEL
 endif
 
+# Fill-local resident audio context. The RSP loads both damp-filter blocks
+# once, consumes the existing event/fused chunks while they remain resident in
+# DMEM, and writes the state back once at fill completion. This is deliberately
+# an opt-in arm: DMEM is shared by RSP overlays, so the resident lifetime ends
+# at the audio-fill boundary rather than pretending to survive arbitrary RSPQ
+# traffic.
+ifdef AUDIO_RSP_RESIDENT
+N64_CFLAGS += -DFAKE08_AUDIO_OSC_KERNEL -DFAKE08_AUDIO_RSP_EVENTS -DFAKE08_AUDIO_RSP_RESIDENT
+N64_CXXFLAGS += -DFAKE08_AUDIO_OSC_KERNEL -DFAKE08_AUDIO_RSP_EVENTS -DFAKE08_AUDIO_RSP_RESIDENT
+N64_RSPASFLAGS += -DFAKE08_AUDIO_OSC_KERNEL -DFAKE08_AUDIO_RSP_RESIDENT
+endif
+
 # Layout-matched control for the event-owned steady-lane state shortcut. Both
 # builds contain the boundary pre-advance, global music-clock placement and
 # early-exit code; this flag changes only a nonzero byte in .data. It therefore

@@ -915,6 +915,17 @@ namespace {
     static_assert(sizeof(ChainDescriptor) == 48,
                   "must match the RSP fused-chain descriptor");
 
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    // Resident builds reuse the retired standalone command bodies (command 1
+    // and command 3) so the oscillator overlay stays within its 4 KiB IMEM.
+    // `packed` is shifted by 16 in the RSP; bit 14 is reserved for the
+    // fill-local resident arm.
+    constexpr uint32_t kSynthCmdResidentBegin = 1;
+    constexpr uint32_t kSynthCmdResidentEnd = 3;
+    constexpr uint32_t kResidentPackedFlag = 1u << 30;
+    bool s_residentFillQueued = false;
+#endif
+
 #if defined(FAKE08_AUDIO_RSP_EVENTS)
     // One descriptor per control-rate span. Four independent time-vector
     // voices fit naturally in one 64-byte DMA. SynthCmd_FusedChain expands the
@@ -1655,6 +1666,21 @@ N64AudioRspChunk n64_audio_rsp_begin_chunk(z8::filter *const *f1,
         s_liveStateInBlocks = true;
     }
 
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    // The first chunk is the safe point at which the CPU-authored filter
+    // blocks are complete. Queue the resident prologue before any fused tail;
+    // all following chunks in this fill then reuse the two DMEM blocks until
+    // fill_end queues the matching state writeback.
+    if (s_eventFillActive && !s_residentFillQueued) {
+        rspq_highpri_begin();
+        rspq_write(s_synthOverlayId, kSynthCmdResidentBegin,
+            (uint32_t)PhysicalAddr(s_liveDamp1),
+            (uint32_t)PhysicalAddr(s_liveDamp2));
+        rspq_highpri_end();
+        s_residentFillQueued = true;
+    }
+#endif
+
     if (s_liveStageNext >= kLiveStageChunks) {
         // Wrapped: the slot about to be reused may still be in flight. Only
         // three chunks can be in flight because this ring deliberately fits
@@ -1807,6 +1833,10 @@ void n64_audio_rsp_submit_chunk(N64AudioRspChunk chunk,
         ((uint32_t)chunk.reverbMask << 16)
         | ((uint32_t)distortB << 12) | ((uint32_t)distortA << 8)
         | (uint32_t)len;
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    if (s_eventFillActive)
+        desc.packed |= kResidentPackedFlag;
+#endif
     // An active oscillator sidecar runs at the head of SynthCmd_FusedChain.
     // Its physical address occupies the low 24 bits; the high byte carries
     // its destination channel and bit 16 of its starting phase.
@@ -2177,6 +2207,19 @@ void n64_audio_rsp_fill_end(z8::filter *const *f1, z8::filter *const *f2) {
                 "RSP event fill recorded %zu/%zu frames",
                 s_eventFrameNext, s_eventFramesExpected);
 
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+        // Close the DMEM-resident filter lifetime after the final fused chunk
+        // has been queued. The end command is ordered after every preceding
+        // high-priority audio command and before event_wait's single fence.
+        if (s_residentFillQueued) {
+            rspq_highpri_begin();
+            rspq_write(s_synthOverlayId, kSynthCmdResidentEnd,
+                (uint32_t)PhysicalAddr(s_liveDamp1),
+                (uint32_t)PhysicalAddr(s_liveDamp2), 0, 0);
+            rspq_highpri_end();
+        }
+#endif
+
         // Every chunk was submitted as soon as its CPU front half completed.
         // Leave the tail in flight across Draw; event_wait owns the one final
         // barrier and returns the authoritative filter state to the CPU.
@@ -2237,6 +2280,9 @@ void n64_audio_rsp_reset() {
     s_eventFillActive = false;
     s_eventFillPending = false;
     s_eventFramesExpected = s_eventFrameNext = 0;
+#endif
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    s_residentFillQueued = false;
 #endif
     if (s_liveReverbRing)
         std::memset(s_liveReverbRing, 0,
@@ -2370,6 +2416,9 @@ bool n64_audio_rsp_event_wait() {
     live_sync_out(s_eventPendingF1, s_eventPendingF2);
     s_liveStageNext = 0;
     s_eventFillPending = false;
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    s_residentFillQueued = false;
+#endif
 
     if (kVerifyLiveChunks) live_verify_fill();
 

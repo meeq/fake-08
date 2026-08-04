@@ -87,6 +87,14 @@ SYNTH_WAVE_BUFFER: .ds.b (SYNTH_WAVE_SAMPLES * 2 * 2)
     .align 4
 BIQUAD_BLOCK: .ds.b BIQUAD_BLOCK_SIZE
 
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    # The resident arm keeps both damp filters in DMEM across the sequence of
+    # fused chunks making up one fill. The ordinary path reuses BIQUAD_BLOCK
+    # for each filter, so this second copy is only present in the experiment.
+    .align 4
+BIQUAD_BLOCK2: .ds.b BIQUAD_BLOCK_SIZE
+#endif
+
     # One dampen amount per sample per lane. This cannot borrow
     # SYNTH_WAVE_BUFFER the way the sample block does -- it is live at the same
     # time as the samples, in the same loop -- so it is the one buffer here
@@ -100,6 +108,12 @@ BIQUAD_DAMP_BUFFER: .ds.b (SYNTH_BIQUAD_SAMPLES * 2 * 2 * 8)
     # existing 1KB buffer, so fusion consumes no additional DMEM.
 #define CHAIN_DESC_BUFFER (BIQUAD_DAMP_BUFFER + 512)
 #define OSC_DESC_BUFFER   (CHAIN_DESC_BUFFER + 48)
+
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    # `packed` is shifted right by 16 into fp. Bit 14 is outside the
+    # reverb/oscillator metadata currently used by the fused chain.
+#define SYNTH_PACK_RESIDENT 0x4000
+#endif
 
     .align 4
 MIX_OUT_BUFFER: .ds.b (SYNTH_MIX_SAMPLES * 4)
@@ -152,10 +166,25 @@ SynthCmd_Passthrough:
     #############################################################
 SynthCmd_TestFixedMul:
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    # Resident prologue (reusing the retired command-1 body in oscillator
+    # builds): a0/a1 are the two authoritative filter blocks.
+    move s0, a0
+    li s4, %lo(BIQUAD_BLOCK)
+    jal DMAIn
+    li t0, BIQUAD_BLOCK_SIZE - 1
+    move s0, a1
+    li s4, %lo(BIQUAD_BLOCK2)
+    jal DMAIn
+    li t0, BIQUAD_BLOCK_SIZE - 1
+    j RSPQ_Loop
+    nop
+#else
     # The fused chain and live oscillator oracles cover this multiply shape.
     # Retain the command ID, not the superseded standalone test body.
     j RSPQ_Loop
     nop
+#endif
 #else
     move s0, a0
     li s4, %lo(TESTMUL_BUFFER)
@@ -1429,10 +1458,27 @@ SynthOscTimeReturn:
 
 SynthCmd_BiquadBlock:
 #if defined(FAKE08_AUDIO_OSC_KERNEL)
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    # Resident epilogue (reusing the retired command-3 body): a0/a1 are the
+    # two authoritative filter blocks and only their state tails are written.
+    move s0, a0
+    addi s0, s0, BIQUAD_STATE_OFFSET
+    li s4, %lo(BIQUAD_BLOCK + BIQUAD_STATE_OFFSET)
+    jal DMAOut
+    li t0, BIQUAD_STATE_SIZE - 1
+    move s0, a1
+    addi s0, s0, BIQUAD_STATE_OFFSET
+    li s4, %lo(BIQUAD_BLOCK2 + BIQUAD_STATE_OFFSET)
+    jal DMAOut
+    li t0, BIQUAD_STATE_SIZE - 1
+    j RSPQ_Loop
+    nop
+#else
     # Live audio enters the in-DMEM SynthChainBiquad helper below. Keeping a
     # second DMA-in/DMA-out command for startup-only tests wastes scarce IMEM.
     j RSPQ_Loop
     nop
+#endif
 #else
     move s7, a2
     move s8, a3
@@ -1850,10 +1896,33 @@ SynthChainBiquad:
     move k1, ra
     move s5, a0
 
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    # Resident fills keep filter blocks in DMEM across the sequence of fused
+    # chunks. The two call sites pass 24/28 in a3; use that existing selector
+    # to choose the first or second resident block without growing the ABI.
+    andi t0, fp, SYNTH_PACK_RESIDENT
+    beqz t0, SynthChainBiquadLoadRdram
+    nop
+    li t4, %lo(BIQUAD_BLOCK)
+    li t0, 28
+    bne a3, t0, SynthChainBiquadBlockReady
+    nop
+    li t4, %lo(BIQUAD_BLOCK2)
+SynthChainBiquadBlockReady:
+    move s1, t4
+    b SynthChainBiquadBlockLoaded
+    nop
+SynthChainBiquadLoadRdram:
+#endif
     move s0, s5
     li s4, %lo(BIQUAD_BLOCK)
     jal DMAIn
     li t0, BIQUAD_BLOCK_SIZE - 1
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    move s1, s4
+#endif
+
+SynthChainBiquadBlockLoaded:
 
     # A null plane still advances the biquad's delay line exactly, but skips
     # the DMA and the zero-weight lerp. This is the common PICO-8 path: damp
@@ -1894,7 +1963,12 @@ SynthChainBiquadEffectScatter:
 SynthChainBiquadEffectsReady:
 #endif
 
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    # The effect scatter above uses t4 as scratch; restore the selected block.
+    move t4, s1
+#else
     li t4, %lo(BIQUAD_BLOCK)
+#endif
     lqv vc1h,  0x00,t4
     lqv vc1l,  0x10,t4
     lqv vc2h,  0x20,t4
@@ -1970,7 +2044,11 @@ SynthChainBiquadStore:
     bgtz t8, SynthChainBiquadLoop
     nop
 
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    move t4, s1
+#else
     li t4, %lo(BIQUAD_BLOCK)
+#endif
     sqv vlih,  0xA0,t4
     sqv vlil,  0xB0,t4
     sqv vllih, 0xC0,t4
@@ -1980,10 +2058,18 @@ SynthChainBiquadStore:
     sqv vlloh, 0x100,t4
     sqv vllol, 0x110,t4
 
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+    andi t0, fp, SYNTH_PACK_RESIDENT
+    bnez t0, SynthChainBiquadResidentDone
+    nop
+#endif
     addi s0, s5, BIQUAD_STATE_OFFSET
     li s4, %lo(BIQUAD_BLOCK + BIQUAD_STATE_OFFSET)
     jal DMAOut
     li t0, BIQUAD_STATE_SIZE - 1
+#if defined(FAKE08_AUDIO_RSP_RESIDENT)
+SynthChainBiquadResidentDone:
+#endif
     jr k1
     nop
 
