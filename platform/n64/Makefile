@@ -801,6 +801,11 @@ N64_CFLAGS += -DFAKE08_N64_REPLAY_COUNTER -DFAKE08_N64_REPLAY_CONTRACT
 N64_CXXFLAGS += -DFAKE08_N64_REPLAY_COUNTER -DFAKE08_N64_REPLAY_CONTRACT
 endif
 
+ifdef REPLAY_TABLE
+N64_CFLAGS += -DFAKE08_N64_REPLAY_TABLE
+N64_CXXFLAGS += -DFAKE08_N64_REPLAY_TABLE
+endif
+
 # Also emit controller transitions in n64-ares replay-record format. A trace
 # build necessarily includes the counter that coordinates recording/playback.
 ifdef REPLAY_TRACE

@@ -29,6 +29,17 @@ volatile int8_t g_n64_replay_sy = 0;
 // recorded game timeline; the helper writes n last when it arms the span.
 volatile uint16_t g_n64_replay_n = 0xffff;
 volatile uint32_t g_n64_replay_seq = 0;
+#if defined(FAKE08_N64_REPLAY_TABLE)
+struct N64ReplayTableEvent {
+    uint32_t frame;
+    uint32_t input;
+};
+// The table is loaded once by the host debugger while the first poll is
+// parked.  Thereafter the guest selects events locally; no per-transition
+// debugger rendezvous can perturb the replay or the timing profile.
+volatile N64ReplayTableEvent g_n64_replay_table[1024];
+volatile uint32_t g_n64_replay_table_count = 0xffffffffu;
+#endif
 __attribute__((noinline)) void n64_replay_sync() {
     asm volatile("" ::: "memory");
 }
@@ -388,6 +399,11 @@ void Host::waitForTargetFps() {
 
 InputState_t Host::scanInput() {
 #if defined(FAKE08_N64_REPLAY_COUNTER)
+#if defined(FAKE08_N64_REPLAY_TABLE)
+    while (g_n64_replay_table_count == 0xffffffffu) {
+        wait_ms(1);
+    }
+#else
 #if defined(FAKE08_N64_REPLAY_CONTRACT)
     // A replay build deliberately parks before poll 1. The contract writer
     // can attach after ares' readiness probes, arm the first span, and then
@@ -397,6 +413,7 @@ InputState_t Host::scanInput() {
         // emulator-side event processing alive while gdb is attaching.
         wait_ms(1);
     }
+#endif
 #endif
     // n64-ares stops at joypad_poll's entry. Increment immediately before the
     // call so the value it observes and the value recorded after return name
@@ -410,6 +427,30 @@ InputState_t Host::scanInput() {
     joypad_inputs_t inputs = joypad_get_inputs(JOYPAD_PORT_1);
 
 #if defined(FAKE08_N64_REPLAY_CONTRACT)
+#if defined(FAKE08_N64_REPLAY_TABLE)
+    static uint32_t replayTableCursor = 0;
+    static uint16_t previousTableRaw = 0;
+    uint16_t replayRaw = held.raw;
+    uint32_t const replayTableCount = g_n64_replay_table_count;
+    if (replayTableCount != 0xffffffffu && replayTableCount != 0) {
+        while (replayTableCursor + 1 < replayTableCount
+               && g_n64_replay_poll >= g_n64_replay_table[replayTableCursor + 1].frame) {
+            ++replayTableCursor;
+        }
+        if (g_n64_replay_poll >= g_n64_replay_table[0].frame) {
+            N64ReplayTableEvent const event = {
+                g_n64_replay_table[replayTableCursor].frame,
+                g_n64_replay_table[replayTableCursor].input,
+            };
+            replayRaw = event.input & 0xffff;
+            inputs.stick_x = (int8_t)(event.input >> 16);
+            inputs.stick_y = (int8_t)(event.input >> 24);
+            held.raw = replayRaw;
+            pressed.raw = replayRaw & (uint16_t)~previousTableRaw;
+            previousTableRaw = replayRaw;
+        }
+    }
+#else
     // The replay helper arms absolute input spans. Between spans input is
     // forced neutral; at a span boundary the hook lets gdb arm the next one
     // while the CPU is stopped before this poll is consumed.
@@ -449,6 +490,7 @@ InputState_t Host::scanInput() {
     } else {
         previousReplayRaw = 0;
     }
+#endif
 #endif
 
 #if defined(FAKE08_N64_REPLAY_TRACE)
