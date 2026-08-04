@@ -331,6 +331,10 @@ def run_one(
     rom = run_dir / "fake08-directboot.z64"
     shutil.copy2(info["image"], rom)
     settings = run_dir / "settings.bml"
+    # Ares treats a missing settings override as a fatal launcher error on
+    # current macOS builds. Touch the per-run file before passing it so the
+    # requested command-line settings can be applied to a clean profile.
+    settings.touch()
     args = [
         str(ares), "--system", "Nintendo 64", "--no-file-prompt",
         # ISViewer/debugf output only reaches stdout in Homebrew Mode, and
