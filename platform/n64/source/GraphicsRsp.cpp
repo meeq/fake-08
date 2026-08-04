@@ -194,6 +194,92 @@ bool n64_graphics_rsp_text_run(const char* text, uint32_t length,
     return true;
 }
 
+#if defined(FAKE08_GFX_RSP_TEXT_TEST)
+namespace {
+    alignas(16) uint8_t s_textTestCpu[kFramebufferBytes];
+    alignas(16) uint8_t s_textTestRsp[kFramebufferBytes];
+
+    void textTestRenderCpu(const char* text, unsigned length,
+                           uint8_t* framebuffer, int x, int y,
+                           uint8_t foreground,
+                           int clipX0, int clipY0,
+                           int clipX1, int clipY1) {
+        for (unsigned row = 0; row < 5; ++row) {
+            int const py = y + (int)row;
+            if (py < 0 || py > 127 || py < clipY0 || py > clipY1)
+                continue;
+            for (unsigned glyph = 0; glyph < length; ++glyph) {
+                uint8_t const bits = defaultFontBinaryData[
+                    (unsigned char)text[glyph] * 8u + row];
+                for (unsigned col = 0; col < 4; ++col) {
+                    int const px = x + (int)glyph * 4 + (int)col;
+                    if (px < 0 || px > 127 || px < clipX0 || px > clipX1 ||
+                        !(bits & (uint8_t)(1u << col)))
+                        continue;
+                    uint8_t &dst = framebuffer[py * 64 + px / 2];
+                    if (px & 1)
+                        dst = (uint8_t)((dst & 0x0f) | (foreground << 4));
+                    else
+                        dst = (uint8_t)((dst & 0xf0) | foreground);
+                }
+            }
+        }
+    }
+
+    bool textTestCase(const char* text, unsigned length, int x, int y,
+                      uint8_t foreground,
+                      int clipX0, int clipY0, int clipX1, int clipY1,
+                      unsigned caseNo) {
+        for (size_t i = 0; i < kFramebufferBytes; ++i) {
+            uint8_t const value = (uint8_t)((i * 37u + caseNo * 11u + 0x5a) & 0xff);
+            s_textTestCpu[i] = value;
+            s_textTestRsp[i] = value;
+        }
+        textTestRenderCpu(text, length, s_textTestCpu, x, y, foreground,
+                          clipX0, clipY0, clipX1, clipY1);
+        if (!n64_graphics_rsp_text_run(text, length, s_textTestRsp, x, y,
+                                       foreground, clipX0, clipY0,
+                                       clipX1, clipY1))
+            return false;
+        n64_graphics_rsp_sync_for_cpu();
+        bool const match = std::memcmp(s_textTestCpu, s_textTestRsp,
+                                       kFramebufferBytes) == 0;
+        if (!match)
+            debugf("RSP text diff FAIL case=%u x=%d y=%d color=%u clip=%d..%d,%d..%d\n",
+                   caseNo, x, y, foreground, clipX0, clipX1, clipY0, clipY1);
+        return match;
+    }
+}
+
+void n64_graphics_rsp_text_selftest() {
+    static const char kGlyphs[] = {
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+        0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
+        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f
+    };
+    unsigned passed = 0;
+    unsigned total = 0;
+    for (int x : {-3, 0, 1, 5, 123}) {
+        for (int y : {-2, 0, 1, 120, 126}) {
+            for (uint8_t color = 0; color < 16; ++color) {
+                for (int clip : {0, 1, 31, 64, 127}) {
+                    ++total;
+                    if (textTestCase(kGlyphs, sizeof(kGlyphs), x, y, color,
+                                     clip, clip, 127, 127, total))
+                        ++passed;
+                }
+            }
+        }
+    }
+    debugf("RSP text diff: %u/%u packed framebuffer cases match\n", passed, total);
+}
+#endif
+
 void n64_graphics_rsp_sync_for_cpu() {
     if (!s_pending)
         return;

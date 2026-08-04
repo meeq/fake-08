@@ -361,6 +361,17 @@ N64_CFLAGS += -DFAKE08_GFX_RSP_TEXT
 N64_CXXFLAGS += -DFAKE08_GFX_RSP_TEXT
 endif
 
+# Run the packed-framebuffer RSP text oracle once during host setup. This is
+# intentionally separate from GFX_RSP_TEXT so a diagnostic build cannot leak
+# into shipping or performance measurements.
+ifdef GFX_RSP_TEXT_TEST
+ifndef GFX_RSP_TEXT
+$(error GFX_RSP_TEXT_TEST requires GFX_RSP_TEXT=1)
+endif
+N64_CFLAGS += -DFAKE08_GFX_RSP_TEXT_TEST
+N64_CXXFLAGS += -DFAKE08_GFX_RSP_TEXT_TEST
+endif
+
 # Lua profiling (libs/z8lua/luaprof.h). Step() is otherwise a single opaque
 # bucket in kProfileStep, which cannot tell a VM problem from a graphics
 # problem. Three levels, each perturbing a different thing -- don't read two

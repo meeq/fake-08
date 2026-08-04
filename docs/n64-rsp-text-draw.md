@@ -44,6 +44,11 @@ cases, 29,187 assertions). Ares startup/replay smoke runs did not report an
 RSP assertion, but the framebuffer differential gate below is still required
 before treating the command as correctness-proven or default-ready.
 
+For hardware/emulator validation, `GFX_RSP_TEXT_TEST=1` adds a startup oracle:
+it renders patterned packed framebuffers through both the CPU reference and
+the RSP command, then compares after an explicit sync. It is diagnostic-only
+and is never enabled by the normal build.
+
 ## Command shape
 
 The existing `rsp_graphics` overlay already has ordered `FillRect` and

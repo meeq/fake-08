@@ -24,4 +24,7 @@ bool n64_graphics_rsp_text_run(const char* text, uint32_t length,
                                uint8_t foreground,
                                int clipX0, int clipY0,
                                int clipX1, int clipY1);
+#if defined(FAKE08_GFX_RSP_TEXT_TEST)
+void n64_graphics_rsp_text_selftest();
+#endif
 void n64_graphics_rsp_sync_for_cpu();

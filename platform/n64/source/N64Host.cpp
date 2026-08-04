@@ -263,6 +263,9 @@ Host::Host(int windowWidth, int windowHeight) {
 #if defined(FAKE08_GFX_RSP_CMDS)
     n64_graphics_rsp_init();
     debugf("N64Host: RSP graphics overlay registered\n");
+#if defined(FAKE08_GFX_RSP_TEXT_TEST)
+    n64_graphics_rsp_text_selftest();
+#endif
 #endif
 
     joypad_init();
