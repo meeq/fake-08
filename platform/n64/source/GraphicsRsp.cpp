@@ -2,20 +2,44 @@
 
 #include <cassert>
 #include <cstddef>
+#include <cstring>
 
 #include <libdragon.h>
+
+#include "fontdata.h"
 
 DEFINE_RSP_UCODE(rsp_graphics);
 
 namespace {
     constexpr size_t kFramebufferBytes = 128 * 128 / 2;
+    constexpr unsigned kTextSlotCount = 8;
+    constexpr unsigned kTextSlotBytes = 64;
     constexpr unsigned kCmdFillRect = 0;
     constexpr unsigned kCmdBlitSprite = 1;
+    constexpr unsigned kCmdTextRun = 2;
+
+    struct TextParams {
+        int16_t x;
+        int16_t y;
+        uint8_t length;
+        uint8_t foreground;
+        uint8_t clipX0;
+        uint8_t clipY0;
+        uint8_t clipX1;
+        uint8_t clipY1;
+        uint8_t reserved[4];
+    } __attribute__((packed, aligned(4)));
+    static_assert(sizeof(TextParams) == 16, "text params must be one DMA line");
 
     uint32_t s_overlayId;
     uint8_t* s_rspFramebuffer;
     const uint8_t* s_rspSpriteSource;
     bool s_pending;
+    alignas(16) uint8_t s_textStaging[kTextSlotCount][kTextSlotBytes];
+    alignas(16) TextParams s_textParams[kTextSlotCount];
+    unsigned s_textSlotsInFlight;
+    unsigned s_textSlot;
+    const uint8_t* s_textFontSource;
 
     void cacheWritebackInvalidateFramebuffer(uint8_t* framebuffer) {
         // PicoRam promises 8-byte alignment because the CPU presentation path
@@ -55,6 +79,9 @@ namespace {
 void n64_graphics_rsp_init() {
     rspq_init();
     s_overlayId = rspq_overlay_register(&rsp_graphics);
+    s_textSlotsInFlight = 0;
+    s_textSlot = 0;
+    s_textFontSource = nullptr;
 }
 
 bool n64_graphics_rsp_fill_rect(uint8_t* framebuffer,
@@ -116,6 +143,57 @@ bool n64_graphics_rsp_blit_sprite(const uint8_t* spriteSheet,
     return true;
 }
 
+bool n64_graphics_rsp_text_run(const char* text, uint32_t length,
+                               uint8_t* framebuffer, int x, int y,
+                               uint8_t foreground,
+                               int clipX0, int clipY0,
+                               int clipX1, int clipY1) {
+    if (text == nullptr || framebuffer == nullptr || length == 0 ||
+        length > kTextSlotBytes || x < -127 || x > 127 ||
+        y < -127 || y > 127)
+        return false;
+    if (clipX0 < 0 || clipY0 < 0 || clipX1 > 127 || clipY1 > 127 ||
+        clipX0 > clipX1 || clipY0 > clipY1)
+        return false;
+
+    claimFramebuffer(framebuffer);
+    if (s_textSlotsInFlight == kTextSlotCount) {
+        n64_graphics_rsp_sync_for_cpu();
+        s_textSlotsInFlight = 0;
+    }
+
+    unsigned const slot = s_textSlot;
+    std::memcpy(s_textStaging[slot], text, length);
+    TextParams &params = s_textParams[slot];
+    params.x = (int16_t)x;
+    params.y = (int16_t)y;
+    params.length = (uint8_t)length;
+    params.foreground = foreground & 0x0f;
+    params.clipX0 = (uint8_t)clipX0;
+    params.clipY0 = (uint8_t)clipY0;
+    params.clipX1 = (uint8_t)clipX1;
+    params.clipY1 = (uint8_t)clipY1;
+    std::memset(params.reserved, 0, sizeof(params.reserved));
+    // The slots are 16-byte aligned. Write back the complete slot so a DMA
+    // implementation that rounds a transfer up to a cache line never sees a
+    // stale tail from a previous, longer string.
+    cacheWritebackRange(s_textStaging[slot], kTextSlotBytes);
+    cacheWritebackRange(&params, sizeof(params));
+    if (s_textFontSource != defaultFontBinaryData) {
+        cacheWritebackRange(defaultFontBinaryData, 2048);
+        s_textFontSource = defaultFontBinaryData;
+    }
+
+    rspq_write(s_overlayId, kCmdTextRun,
+               PhysicalAddr(framebuffer), PhysicalAddr(defaultFontBinaryData),
+               PhysicalAddr(s_textStaging[slot]), PhysicalAddr(&params));
+    rspq_flush();
+    s_pending = true;
+    ++s_textSlotsInFlight;
+    s_textSlot = (s_textSlot + 1) % kTextSlotCount;
+    return true;
+}
+
 void n64_graphics_rsp_sync_for_cpu() {
     if (!s_pending)
         return;
@@ -127,6 +205,7 @@ void n64_graphics_rsp_sync_for_cpu() {
     rspq_syncpoint_wait(done);
     cacheInvalidateFramebuffer(s_rspFramebuffer);
     s_pending = false;
+    s_textSlotsInFlight = 0;
     s_rspFramebuffer = nullptr;
     s_rspSpriteSource = nullptr;
 }

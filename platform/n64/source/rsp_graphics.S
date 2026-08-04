@@ -8,6 +8,7 @@
 RSPQ_BeginOverlayHeader
     RSPQ_DefineCommand GraphicsCmd_FillRect, 12
     RSPQ_DefineCommand GraphicsCmd_BlitSprite, 16
+    RSPQ_DefineCommand GraphicsCmd_TextRun, 16
 RSPQ_EndOverlayHeader
 
 RSPQ_EmptySavedState
@@ -21,6 +22,12 @@ GRAPHICS_ROW_BUFFER: .ds.b 80
 GRAPHICS_SPRITE_ROW: .ds.b 64
     .balign 8
 GRAPHICS_DEST_ROW: .ds.b 64
+    .balign 8
+GRAPHICS_TEXT_PARAMS: .ds.b 16
+    .balign 8
+GRAPHICS_TEXT_BYTES: .ds.b 64
+    .balign 8
+GRAPHICS_TEXT_ROW: .ds.b 64
 
     .text
 
@@ -159,6 +166,170 @@ GraphicsFillWriteback:
     addiu s1, s1, 1
     sltu t0, s2, s1
     beqz t0, GraphicsFillRow
+    nop
+
+    j RSPQ_Loop
+    nop
+
+    #############################################################
+    # GraphicsCmd_TextRun
+    #
+    # Render a bounded ordinary transparent-font run. The CPU supplies
+    # post-camera coordinates, an inclusive clip rectangle, and mapped
+    # foreground color in a 16-byte parameter block. The font atlas uses
+    # z8lua's existing eight-byte-per-glyph rows; only the four-pixel
+    # standard glyph width is admitted by the CPU guard.
+    #
+    # ARGS:
+    #   a0: framebuffer physical address
+    #   a1: default font atlas physical address
+    #   a2: staged text physical address
+    #   a3: TextParams physical address
+    #############################################################
+GraphicsCmd_TextRun:
+    move s7, a0                    # framebuffer base
+    move s6, a1                    # font atlas base
+    move s5, a2                    # text source
+    move s4, a3                    # parameter source
+
+    # Fetch the fixed-size parameter block first.
+    move s0, s4
+    li   s4, %lo(GRAPHICS_TEXT_PARAMS)
+    li   t0, DMA_SIZE(16, 1)
+    li   t1, 0
+    jal  DMAIn
+    nop
+
+    # Then stage the exact text length into DMEM. The command is bounded to
+    # 64 bytes by the CPU side, so this cannot wrap the scratch buffer.
+    lbu  t0, %lo(GRAPHICS_TEXT_PARAMS) + 4
+    move s0, s5
+    li   s4, %lo(GRAPHICS_TEXT_BYTES)
+    addiu t0, t0, -1
+    li   t1, 0
+    jal  DMAIn
+    nop
+
+    li   s4, %lo(GRAPHICS_TEXT_PARAMS)
+    lh   s3, 0(s4)                 # x
+    lh   s2, 2(s4)                 # y
+    lbu  s1, 4(s4)                 # text length
+    lbu  s0, 5(s4)                 # mapped foreground nibble
+    li   t9, 0                     # font row
+
+GraphicsTextRow:
+    # Skip rows outside the inclusive clip rectangle or the screen.
+    addu t8, s2, t9
+    bltz t8, GraphicsTextNextRow
+    nop
+    li   t7, 127
+    sltu t7, t7, t8
+    bnez t7, GraphicsTextNextRow
+    nop
+    lbu  t7, 7(s4)                 # clip y0
+    sltu t7, t8, t7
+    bnez t7, GraphicsTextNextRow
+    nop
+    lbu  t7, 9(s4)                 # clip y1
+    sltu t7, t7, t8
+    bnez t7, GraphicsTextNextRow
+    nop
+
+    # Load one complete packed framebuffer row. The byte-wide RSP operation
+    # below preserves pixels outside glyph bits and both x parities.
+    sll  t0, t8, 6
+    addu s0, s7, t0
+    li   s4, %lo(GRAPHICS_TEXT_ROW)
+    li   t0, DMA_SIZE(64, 1)
+    li   t1, 0
+    jal  DMAIn
+    nop
+
+    li   s4, %lo(GRAPHICS_TEXT_PARAMS)
+    lbu  s0, 5(s4)                 # restore foreground after DMA helper
+    li   t3, 0                     # glyph index
+
+GraphicsTextGlyph:
+    sltu t0, t3, s1
+    beqz t0, GraphicsTextWriteRow
+    nop
+    addiu t0, t3, %lo(GRAPHICS_TEXT_BYTES)
+    lbu  t1, 0(t0)                 # glyph byte
+    sll  t2, t1, 3
+    addu t2, s6, t2
+    addu t2, t2, t9
+    lbu  t1, 0(t2)                 # font row bits
+    li   t4, 0                     # glyph column
+
+GraphicsTextPixel:
+    li   t0, 4
+    sltu t0, t4, t0
+    beqz t0, GraphicsTextNextGlyph
+    nop
+    sll  t0, t3, 2
+    addu t0, t0, s3
+    addu t0, t0, t4               # destination x
+    bltz t0, GraphicsTextNextPixel
+    nop
+    li   t2, 127
+    sltu t2, t2, t0
+    bnez t2, GraphicsTextNextPixel
+    nop
+    lbu  t2, 6(s4)                 # clip x0
+    sltu t2, t0, t2
+    bnez t2, GraphicsTextNextPixel
+    nop
+    lbu  t2, 8(s4)                 # clip x1
+    sltu t2, t2, t0
+    bnez t2, GraphicsTextNextPixel
+    nop
+
+    li   t2, 1
+    sll  t2, t2, t4
+    and  t2, t1, t2
+    beqz t2, GraphicsTextNextPixel
+    nop
+    srl  t2, t0, 1
+    addiu t2, t2, %lo(GRAPHICS_TEXT_ROW)
+    lbu  t5, 0(t2)
+    andi t6, t0, 1
+    beqz t6, GraphicsTextLowNibble
+    nop
+    andi t5, t5, 0x0f
+    sll  t6, s0, 4
+    or   t5, t5, t6
+    sb   t5, 0(t2)
+    b    GraphicsTextNextPixel
+    nop
+GraphicsTextLowNibble:
+    andi t5, t5, 0xf0
+    or   t5, t5, s0
+    sb   t5, 0(t2)
+
+GraphicsTextNextPixel:
+    addiu t4, t4, 1
+    b    GraphicsTextPixel
+    nop
+
+GraphicsTextNextGlyph:
+    addiu t3, t3, 1
+    b    GraphicsTextGlyph
+    nop
+
+GraphicsTextWriteRow:
+    sll  t0, t8, 6
+    addu s0, s7, t0
+    li   s4, %lo(GRAPHICS_TEXT_ROW)
+    li   t0, DMA_SIZE(64, 1)
+    li   t1, 0
+    jal  DMAOut
+    nop
+
+GraphicsTextNextRow:
+    addiu t9, t9, 1
+    li   t0, 5
+    sltu t0, t9, t0
+    bnez t0, GraphicsTextRow
     nop
 
     j RSPQ_Loop

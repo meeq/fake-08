@@ -12,7 +12,8 @@
 #include "../platform/n64/source/GraphicsRsp.h"
 #endif
 
-#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
+#if defined(__N64__) && (defined(FAKE08_GFX_CMD_CENSUS) || \
+                         defined(FAKE08_GFX_RSP_TEXT))
 #include <libdragon.h>
 #endif
 
@@ -199,28 +200,60 @@ int printSpan(const char* str, size_t length, int x, int y, uint8_t c) {
         charHeight = _ph_mem->data[0x5602];
     }
 
-#if defined(__N64__) && defined(FAKE08_GFX_CMD_CENSUS)
-    // M0 census only: keep this observer out of shipping builds. The scan is
-    // deliberately conservative. A run is eligible for the first RSP text
-    // kernel only when it contains ordinary glyph bytes and uses the default
-    // transparent font; control sequences are counted but never classified as
-    // RSP-safe here.
+#if defined(__N64__) && (defined(FAKE08_GFX_CMD_CENSUS) || \
+                         defined(FAKE08_GFX_RSP_TEXT))
+    // Shared candidate scan for the M0 observer and the opt-in M1 kernel. A
+    // run is eligible only when it contains ordinary glyph bytes and uses the
+    // default transparent font; control sequences are counted but never
+    // classified as RSP-safe here.
+#if defined(FAKE08_GFX_CMD_CENSUS)
     uint32_t const censusStart = TICKS_READ();
+#endif
     uint32_t censusBytes = 0;
     uint32_t censusGlyphs = 0;
     uint32_t censusControls = 0;
+    bool censusWideGlyph = false;
     for (size_t i = 0; i < length; ++i) {
         uint8_t const byte = static_cast<uint8_t>(str[i]);
         if (byte == 0) break;
         ++censusBytes;
         if (byte < 0x10) ++censusControls;
-        else ++censusGlyphs;
+        else {
+            ++censusGlyphs;
+            if (byte >= 0x80) censusWideGlyph = true;
+        }
     }
     bool const censusEligible = printMode == 0 && censusControls == 0 &&
-        charWidth == 4 && charHeight == 6;
+        charWidth == 4 && charHeight == 6 && !censusWideGlyph &&
+        censusBytes <= 64;
 #endif
 
     uint8_t* drawPal = _ph_mem->drawState.drawPaletteMap;
+
+#if defined(__N64__) && defined(FAKE08_GFX_RSP_TEXT)
+    if (censusEligible && censusGlyphs != 0) {
+        int const drawX = x - _ph_mem->drawState.camera_x;
+        int const drawY = y - _ph_mem->drawState.camera_y;
+        int const clipX0 = _ph_mem->drawState.clip_xb;
+        int const clipY0 = _ph_mem->drawState.clip_yb;
+        int const clipX1 = _ph_mem->drawState.clip_xe - 1;
+        int const clipY1 = _ph_mem->drawState.clip_ye - 1;
+        uint8_t const mappedColor = drawPal[fgColor & 0x0f];
+        uint8_t* const framebuffer = _ph_graphics->GetP8FrameBuffer();
+        if (n64_graphics_rsp_text_run(
+                str, censusBytes, framebuffer, drawX, drawY, mappedColor,
+                clipX0, clipY0, clipX1, clipY1)) {
+            _ph_mem->drawState.text_y = y + 6;
+#if defined(FAKE08_GFX_CMD_CENSUS)
+            _ph_graphics->n64CommandCensusText(
+                censusBytes, censusGlyphs, censusGlyphs * 5,
+                censusControls, TICKS_READ() - censusStart,
+                censusEligible);
+#endif
+            return x + (int)censusGlyphs * 4;
+        }
+    }
+#endif
 
     int framesBetweenChars = 0;
     int framesToPause = 0;

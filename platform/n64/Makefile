@@ -351,6 +351,16 @@ N64_CFLAGS += -DFAKE08_GFX_CMD_CENSUS_DUMP_FRAMES=$(GFX_CMD_CENSUS_DUMP_N)
 N64_CXXFLAGS += -DFAKE08_GFX_CMD_CENSUS_DUMP_FRAMES=$(GFX_CMD_CENSUS_DUMP_N)
 endif
 
+# First RSP text command: ordinary transparent default-font runs only. Keep
+# this separate from the census until differential and replay gates pass.
+ifdef GFX_RSP_TEXT
+ifndef GFX_RSP_CMDS
+$(error GFX_RSP_TEXT requires GFX_RSP_CMDS=1)
+endif
+N64_CFLAGS += -DFAKE08_GFX_RSP_TEXT
+N64_CXXFLAGS += -DFAKE08_GFX_RSP_TEXT
+endif
+
 # Lua profiling (libs/z8lua/luaprof.h). Step() is otherwise a single opaque
 # bucket in kProfileStep, which cannot tell a VM problem from a graphics
 # problem. Three levels, each perturbing a different thing -- don't read two

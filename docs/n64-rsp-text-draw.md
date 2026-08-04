@@ -1,6 +1,6 @@
 # RSP-owned text and draw commands
 
-Status: scoped prototype, 2026-08-03
+Status: opt-in prototype, 2026-08-03
 
 ## Why this is the next graphics lever
 
@@ -31,7 +31,20 @@ cycles of measured `printSpan` work. This is sufficient workload to justify an
 M1 command, but the census must still run across the catalog before enabling
 it by default; text-heavy startup/menu frames are not the whole workload.
 
-## Proposed command
+## M1 implementation
+
+`GFX_RSP_CMDS=1 GFX_RSP_TEXT=1` now enables a bounded `TextRun` overlay command.
+It stages up to 64 ordinary P8SCII bytes in one of eight write-back-safe RDRAM
+slots, keeps the default 2 KiB font atlas resident, and renders five glyph rows
+per covered framebuffer row in DMEM. The command is deliberately opt-in: the
+shipping build and all unsupported print modes remain on the CPU path.
+
+The implementation builds cleanly and the host suite remains green (106 test
+cases, 29,187 assertions). Ares startup/replay smoke runs did not report an
+RSP assertion, but the framebuffer differential gate below is still required
+before treating the command as correctness-proven or default-ready.
+
+## Command shape
 
 The existing `rsp_graphics` overlay already has ordered `FillRect` and
 `BlitSprite` commands. Add a third command for the first narrow text subset:
@@ -112,10 +125,10 @@ without changing behavior.
 
 ### M1: transparent ordinary text
 
-Implement the command and differential-test every glyph at both x parities,
-all clip edges, all 16 foreground colors, transparent pixels, and framebuffer
-aliases. Compare the packed framebuffer after an explicit RSP sync against the
-CPU renderer.
+The opt-in command is implemented. Differential-test every glyph at both x
+parities, all clip edges, all 16 foreground colors, transparent pixels, and
+framebuffer aliases. Compare the packed framebuffer after an explicit RSP sync
+against the CPU renderer before enabling it for shipping.
 
 ### M2: real strings and barriers
 
