@@ -558,9 +558,17 @@ def main() -> int:
         staged = stage_images(carts, pads, Path(stage), os.cpu_count() or 4,
                               make_args, out / "build-artifacts")
         work = [(cart, pad) for pad in pads for cart in carts]
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=args.jobs
-        ) as pool:
+        # LaunchServices on macOS is not thread-safe: starting an Ares app
+        # from a ThreadPoolExecutor worker can return exit-1 before the app
+        # has written a byte of its log, even though the same command works
+        # from the main thread.  The default smoke path is serial, so keep it
+        # on the main thread; explicit --jobs N still gets parallel Ares
+        # instances for users who have validated that mode on their host.
+        if args.jobs == 1:
+            futures = None
+            completed = ((cart, pad, None) for cart, pad in work)
+        else:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs)
             futures = {
                 pool.submit(
                     run_one, cart, pad, staged[(cart, pad)],
@@ -569,18 +577,35 @@ def main() -> int:
                 ): (cart, pad)
                 for cart, pad in work
             }
-            by_key: dict = {}
-            for done, future in enumerate(
-                concurrent.futures.as_completed(futures), 1
-            ):
-                cart, pad = futures[future]
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    result = {
-                        "title": cart.stem, "cart": str(cart), "pad": pad,
-                        "status": f"error: {exc}", "dumps_used": 0,
-                    }
+            completed = ((
+                *futures[future], future
+            ) for future in concurrent.futures.as_completed(futures))
+
+        by_key: dict = {}
+        try:
+            for done, item in enumerate(completed, 1):
+                if futures is None:
+                    cart, pad, future = item
+                    try:
+                        result = run_one(
+                            cart, pad, staged[(cart, pad)],
+                            args.ares.resolve(), out, args.dumps, args.warmup,
+                            args.timeout, not args.show_ares,
+                        )
+                    except Exception as exc:
+                        result = {
+                            "title": cart.stem, "cart": str(cart), "pad": pad,
+                            "status": f"error: {exc}", "dumps_used": 0,
+                        }
+                else:
+                    cart, pad, future = item
+                    try:
+                        result = future.result()
+                    except Exception as exc:
+                        result = {
+                            "title": cart.stem, "cart": str(cart), "pad": pad,
+                            "status": f"error: {exc}", "dumps_used": 0,
+                        }
                 by_key[(cart, pad)] = result
                 if result["status"] != "ok":
                     had_failures = True
@@ -596,6 +621,9 @@ def main() -> int:
                     f"fps={metric(result, 'fps')}",
                     flush=True,
                 )
+        finally:
+            if futures is not None:
+                pool.shutdown(wait=True)
     return 1 if had_failures else 0
 
 
